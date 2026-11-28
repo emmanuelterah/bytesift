@@ -694,17 +694,19 @@ was already in the operating system's cache:
 | How the file was read | Chrome | Edge |
 | --- | --- | --- |
 | Native command-line tool, for comparison | 2,223 MB/s | 2,223 MB/s |
-| `stream()`, 8 workers | 1,940 MB/s | 1,265 MB/s |
-| `slice().arrayBuffer()` in 4 MB pieces, 8 workers | 1,700 MB/s | 719 MB/s |
-| `FileReaderSync`, 8 workers | 1,438 MB/s | 893 MB/s |
-| `stream()`, 1 worker | 1,054 MB/s | 320 MB/s |
+| `stream()`, 8 workers | 2,175 MB/s | 1,967 MB/s |
+| `slice().arrayBuffer()` in 4 MB pieces, 8 workers | 1,341 MB/s | 729 MB/s |
+| `FileReaderSync`, 8 workers | 1,394 MB/s | 1,126 MB/s |
+| `stream()`, 1 worker | 951 MB/s | 295 MB/s |
 
 All figures are the typical (median) of 10 runs. Three things came out of it:
 
-- **Reading through the browser costs less than I feared.** Chrome's best
-  method reaches about 87% of the native tool's speed.
-- **Streams are the better way to index.** `stream()` beat 4 MB slices in
-  both browsers, and in Edge it was also far steadier. So shards now read
+- **Reading through the browser costs very little.** With streams, Chrome
+  reaches about 98% of the native tool's speed, and Edge about 88%.
+- **Streams are the better way to index.** `stream()` beat 4 MB slices by 62%
+  in Chrome and by more than 2.5 times in Edge, and it was steadier too:
+  Chrome's stream runs all finished within 441–514 ms, while Edge's slice
+  runs ranged from 1.2 to 2.7 seconds. So shards now read
   their slice as a stream. Measured through the app itself on a 512 MB file
   in a test environment, indexing got faster in every engine I could run:
   from 582 to 979 MB/s in Chromium, 338 to 452 MB/s in Firefox, and 384 to
@@ -714,10 +716,12 @@ All figures are the typical (median) of 10 runs. Three things came out of it:
   every combination I measured, so it is no longer a fallback for slow file
   reading. Stored copies are used only where they're needed: for gzip files.
 
-Edge was slower and noisier than Chrome on the same machine, although both
-use the same engine, which points to background activity during that run
-rather than the browser itself. A clean re-run would firm up the Edge figures
-but wouldn't change the decision, since streams won in both.
+These are from a second, clean run. In a first run, Edge was much slower
+than Chrome on the same machine although both use the same engine, which
+pointed to background activity rather than the browser. The re-run confirmed
+it: Edge's stream speed rose from 1,265 to 1,967 MB/s, while its slices stayed
+slow and erratic. Both runs pointed the same way, and the first is kept in the
+git history of `benchmarks/results/`.
 
 ## Risks
 

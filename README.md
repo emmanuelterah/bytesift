@@ -8,7 +8,7 @@ parts it needs, when it needs them.
 
 > **Where things stand:** the first milestone is done. Files open, get indexed
 > using every CPU core, and scroll smoothly however large they are. In Chrome,
-> reading a file reaches about 87% of native speed. Next comes logfmt and CSV
+> reading a file reaches about 98% of native speed. Next comes logfmt and CSV
 > support, then searching. I've written up the full design in
 > `docs/ARCHITECTURE.md`.
 
