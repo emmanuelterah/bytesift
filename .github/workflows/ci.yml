@@ -1,3 +1,4 @@
+# Runs every automatic check from CONTRIBUTING.md on each push and pull request.
 name: CI
 
 on:
@@ -6,7 +7,15 @@ on:
   pull_request:
 
 jobs:
+  rules:
+    name: Line length
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/check-line-length.sh
+
   rust:
+    name: Rust
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,9 +26,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p bytesift-wasm --target wasm32-unknown-unknown -- -D warnings
       - run: cargo test --workspace
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
 
   web:
+    name: Web app
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +42,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - uses: jetli/wasm-pack-action@v0.4.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -36,6 +53,7 @@ jobs:
       - working-directory: web
         run: |
           npm ci
+          npm audit --audit-level=high
           npm run wasm
           npm run build
-      # M4: Playwright end-to-end in Chromium, Firefox and WebKit.
+      # M4: end-to-end tests in Chromium, Firefox and WebKit with Playwright.
