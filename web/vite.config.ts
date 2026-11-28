@@ -41,7 +41,11 @@ function cspMeta(): Plugin {
 function gitCommit(): string {
   try {
     // A fixed command with no shell, so nothing from outside can change it.
-    return execFileSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
+    // git's own error output is discarded: a missing commit is handled below.
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
   } catch {
     // No git, or not a checkout (for example, a downloaded source archive).
     return "unknown";
