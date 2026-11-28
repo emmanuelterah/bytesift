@@ -1,0 +1,99 @@
+# bytesift
+
+I'm building bytesift so you can open and search very large log files in
+your browser, without uploading them anywhere. Drop in a multi-gigabyte file of JSON lines,
+logfmt or CSV, gzipped or not, and you can start scrolling through it in
+seconds. The file stays on your disk the whole time; the browser only reads the
+parts it needs, when it needs them.
+
+> **Where things stand:** I'm on the first milestone. Files open, get indexed
+> using every CPU core, and scroll smoothly however large they are. Searching
+> comes in the third milestone. I've written up the full design in
+> `docs/ARCHITECTURE.md`.
+
+## How it works, briefly
+
+When you open a file, bytesift splits it into one slice per CPU core and hands
+each slice to its own background worker. Each worker runs the same engine,
+written in Rust and compiled to WebAssembly, and builds a small index of where
+its lines start. For an 8-million-line file, that index is about 1 MB.
+Nothing else is kept in memory: when you scroll, bytesift reads just those
+lines from disk.
+
+```text
+The page (what you see)
+   │
+Coordinator (holds the file, splits it, combines answers)
+   │
+Workers × one per core (each indexes and reads its own slice)
+   │
+Your log file, read in place
+```
+
+Two details make this work at any size. The log view does its own scrolling,
+because browsers can't draw an element tall enough for tens of millions of
+lines. And the workers share nothing, so bytesift needs no special server
+set-up and runs from any static web host.
+
+## Your data stays yours
+
+Every build includes a security policy that tells the browser to block the
+page from sending data anywhere. The stats bar also counts the page's network
+requests after it has loaded. Open any file and it should still say 0, which
+you can confirm in your browser's developer tools.
+
+## What's in this repository
+
+| Folder | What it holds |
+| --- | --- |
+| `crates/bytesift-core` | The engine: recognising file formats, finding lines, and (later) searching |
+| `crates/bytesift-wasm` | The small layer that connects the engine to the browser |
+| `crates/bytesift-cli` | The same engine as a command-line tool |
+| `crates/bytesift-gen` | A generator for realistic sample log files |
+| `web/` | The web app and its background workers |
+| `benchmarks/` | Speed tests and their results |
+| `docs/` | How bytesift works, in detail |
+
+## Running it yourself
+
+You'll need Rust (installed with rustup, plus the `wasm32-unknown-unknown`
+target), Node 22 or later, and wasm-pack (`cargo install wasm-pack`).
+
+```sh
+# Run the engine's tests and checks
+cargo test --workspace
+cargo clippy --workspace --all-targets
+
+# Make a 500 MB sample log file. The same seed always gives the same file.
+cargo run --release -p bytesift-gen -- --size-mb 500 --seed 42 --out sample.jsonl
+
+# Index it from the command line, to compare with the browser later
+cargo run --release -p bytesift-cli -- index sample.jsonl
+
+# Start the web app
+cd web
+npm install
+npm run wasm      # builds the engine for the browser
+npm run dev       # starts a local server on port 5173
+```
+
+`npm run build` produces the finished site in `web/dist/`, and
+`npm run preview` serves it locally. Use the preview to check the security
+policy, because the development server doesn't apply it.
+
+## Browsers
+
+bytesift works in current desktop versions of Chrome, Edge, Firefox and
+Safari, and only uses features all four support.
+
+## What's next
+
+1. **Foundations** (current). Project set-up, the workers, the line index,
+   gzip support and custom scrolling. Finished once I've measured how fast
+   Chrome, Firefox and Safari can read a local file.
+2. **Indexing and viewing.** Support for logfmt and CSV, and keeping the most
+   useful fields in memory so searches on them are instant.
+3. **Searching.** A search language, fast answers from memory, quick text
+   search across all cores, and a histogram of matches over time.
+4. **Polish and proof.** A sample outage to investigate, an in-browser speed
+   test, saved indexes, and automated tests in all three browser engines.
