@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fails if any source line is longer than MAX characters (default 100).
-# Checks every tracked or new, non-ignored source file. Lockfiles and
-# generated files are skipped because no one writes them by hand.
+# Checks every tracked or new, non-ignored source file. Lockfiles, generated
+# files and saved speed-test results are skipped: no one writes them by hand.
 set -euo pipefail
 
 MAX="${MAX:-100}"
@@ -9,7 +9,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 files=$(git ls-files --cached --others --exclude-standard -- \
   '*.rs' '*.ts' '*.tsx' '*.js' '*.mjs' '*.css' '*.html' '*.toml' '*.json' '*.yml' '*.yaml' '*.sh' \
-  ':!:*.lock' ':!:**/package-lock.json')
+  ':!:*.lock' ':!:**/package-lock.json' ':!:benchmarks/results/**')
 
 status=0
 for f in $files; do
