@@ -55,8 +55,11 @@ export default function App() {
         <span class="text-sm text-zinc-500">
           Local-first log analysis. Nothing leaves this tab.
         </span>
+        <a class="ml-auto text-sm text-zinc-400 hover:text-sky-400" href="./bench.html">
+          Speed test
+        </a>
         <button
-          class="ml-auto rounded-md bg-sky-600 px-3 py-1.5 text-sm font-medium text-white
+          class="rounded-md bg-sky-600 px-3 py-1.5 text-sm font-medium text-white
             hover:bg-sky-500"
           onClick={() => picker.click()}
         >
