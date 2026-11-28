@@ -1,0 +1,110 @@
+# ─────────────────────────────────────────────────────────────
+# Private working area
+# Put anything that should never be public here: planning notes,
+# original specs, drafts, interview prep, scratch data. The folder
+# name says nothing about what is inside it.
+# ─────────────────────────────────────────────────────────────
+/private/
+/notes/
+/scratch/
+*.private.*
+*.local.*
+*.local
+
+# ─────────────────────────────────────────────────────────────
+# Secrets and credentials (none are needed today; this is a guard)
+# ─────────────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+.npmrc
+.yarnrc.yml
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
+*.keystore
+secrets.*
+credentials.*
+.netrc
+# Hosting/deploy CLIs keep account and project ids here
+.vercel/
+.netlify/
+.firebase/
+.wrangler/
+
+# ─────────────────────────────────────────────────────────────
+# Editor and tool workspace state
+# (local settings, session history, machine paths)
+# ─────────────────────────────────────────────────────────────
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.cursor/
+.cursorrules
+.aider*
+.continue/
+.copilot/
+.vscode/
+.idea/
+*.code-workspace
+*.swp
+*~
+
+# ─────────────────────────────────────────────────────────────
+# OS files (can carry usernames and folder names)
+# ─────────────────────────────────────────────────────────────
+.DS_Store
+.AppleDouble
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ─────────────────────────────────────────────────────────────
+# Build output
+# ─────────────────────────────────────────────────────────────
+/target/
+node_modules/
+web/dist/
+web/src/wasm/pkg/
+*.tsbuildinfo
+coverage/
+playwright-report/
+test-results/
+
+# Debug logs from tools (can contain absolute paths and env values)
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ─────────────────────────────────────────────────────────────
+# Log data
+# This is a log analyzer, so real logs will end up in this folder.
+# Never commit any: they can hold IPs, user ids and tokens.
+# Only small synthetic fixtures under tests/fixtures are allowed.
+# ─────────────────────────────────────────────────────────────
+*.log
+*.jsonl
+*.ndjson
+*.logfmt
+*.gz
+*.zst
+*.csv
+benchmarks/data/
+!**/tests/fixtures/**
+!**/fixtures/*.jsonl
+!**/fixtures/*.log
+!**/fixtures/*.csv
+!**/fixtures/*.logfmt
+
+# Raw benchmark runs can include hostnames and hardware details;
+# commit only the curated summaries in benchmarks/results/.
+benchmarks/raw/
+
+# One-time setup files (move them into place, then delete the folder)
+/setup/
