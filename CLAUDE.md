@@ -1,0 +1,138 @@
+# Working on bytesift with a coding agent
+
+This file is for coding agents (Claude Code and similar) and the people
+directing them. It says where things are, how to check your work, and what
+must never break. The binding rules are in `CONTRIBUTING.md`; this file doesn't
+replace them, it points the way.
+
+bytesift is a browser-based log analyzer. A Rust engine, compiled to
+WebAssembly, indexes multi-gigabyte log files in parallel workers. The file
+never leaves the user's machine. `docs/ARCHITECTURE.md` explains how it works.
+
+## Read before changing anything
+
+1. `CONTRIBUTING.md`: the rules every change must follow.
+2. The section of `docs/ARCHITECTURE.md` that covers what you're changing.
+3. The code you're about to change, and the tests next to it.
+
+Before relying on a browser feature, a library function or a performance
+assumption, look it up and confirm it. Every browser bytesift targets must
+support a feature before it's used: current Chrome, Edge, Firefox and Safari,
+inside workers where that matters. If something can't be confirmed, say so
+rather than guess.
+
+## Where code goes
+
+bytesift uses a ports-and-adapters design. Decide which layer a change
+belongs to before writing it.
+
+| Layer | Path | What belongs there |
+| --- | --- | --- |
+| Core | `crates/bytesift-core` | All decisions: formats, record boundaries, indexing, searching. Works only on data it's handed. No files, clock, network or browser APIs |
+| Browser adapter | `crates/bytesift-wasm` | Type conversion between JavaScript and the core. No logic |
+| CLI adapter | `crates/bytesift-cli` | File reading and printing around the core. No logic |
+| Workers | `web/src/workers` | Reading bytes, starting shards, routing messages |
+| Messages | `web/src/protocol/messages.ts` | Every message type between page, coordinator and shards |
+| Page | `web/src/engine.ts`, `web/src/ui`, `web/src/App.tsx` | Display and input only. Never touches log bytes |
+| Sample data | `crates/bytesift-gen` | Deterministic log generator |
+
+If logic starts to appear in an adapter, move it into the core. If the core
+starts to need something from outside, add a trait (a port) in the core and
+implement it in an adapter.
+
+## Commands
+
+Run from the repository root unless noted.
+
+```bash
+# Rust: format, lint (native and browser target), test
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p bytesift-wasm --target wasm32-unknown-unknown -- -D warnings
+cargo test --workspace
+
+# Every source line at most 100 characters
+./scripts/check-line-length.sh
+
+# Web app (from web/)
+npm run wasm        # rebuild the engine after any change to a Rust crate
+npm run typecheck
+npm run build       # production build, with the security policy applied
+npm run preview     # serve that build locally
+
+# Sample data
+cargo run --release -p bytesift-gen -- --size-mb 100 --seed 42 --out sample.jsonl
+```
+
+## Done means all of this passes
+
+- `cargo fmt --all --check`, both `cargo clippy` commands and `cargo test`
+- `./scripts/check-line-length.sh`
+- `npm run typecheck` and `npm run build`
+- For anything that touches the web app: open a generated sample in
+  `npm run preview` (not `npm run dev`, which doesn't apply the security
+  policy). Lines must load at the top, the middle and the end. The browser
+  console must have no errors. The stats bar must show 0 network requests.
+
+Report what you actually ran and what it showed. If a check couldn't be run,
+say so; don't describe it as passing.
+
+## Rules that are easy to miss
+
+These are all in `CONTRIBUTING.md`. They're repeated here because agents tend
+to get them wrong.
+
+- **No `unwrap`, `expect`, `panic!`, `todo!` or `unsafe` outside tests.** Return
+  errors with `?`. Never silence a lint with `#[allow]` to get past this.
+- **Every function and type gets a doc comment** that says what it does and its
+  effect (what it returns, changes or writes, and when it fails). Keep it to
+  one to three lines, and describe only what the code really does today.
+- **Error messages say what failed and what to do,** and never include text
+  from the user's log file.
+- **Batch every boundary crossing.** One message, one disk read and one engine
+  call per page of lines, never one per line.
+- **Settle every race explicitly.** Replies to old requests are ignored, using
+  the session in the coordinator and the generation number in the page. Newer
+  work cancels older work.
+- **Saved data in the browser's storage** is written under a named lock (with
+  a time limit) and flushed before its "complete" marker is written. It is
+  reused only if the marker checks out.
+- **Log text is shown as text only.** Never use `innerHTML`, `eval` or
+  `new Function`.
+- **The security policy in `web/vite.config.ts` may only get stricter.**
+- **No new dependency without a stated reason.** Each one is a security and
+  maintenance cost.
+
+## Things specific to this codebase
+
+- **Record rule.** `NewlineIndexer` and `find_records` in
+  `crates/bytesift-core/src/index.rs` must agree on what a record is (non-blank,
+  trailing `\r` dropped). Change one and you must change the other. The test
+  `locate_then_find_records_round_trips_every_row` guards this.
+- **Generated engine bindings.** `web/src/wasm/pkg` is built output and is not
+  committed. After changing anything a Rust crate exposes to JavaScript, run
+  `npm run wasm` before type-checking the web app.
+- **Two TypeScript settings.** Code in `web/src/workers` is checked with worker
+  types and can't use page-only APIs. The rest of `web/src` uses page types.
+  Shared types live in `web/src/protocol`.
+- **No constant inline styles.** Solid turns constant `style={{…}}` values into
+  a `style` attribute, which the production security policy blocks. Put fixed
+  sizes in CSS classes; only values that change may use `style`.
+- **Byte offsets cross into JavaScript as `f64`.** That's exact up to 2^53, so
+  keep it that way rather than switching to `u32`.
+- **The generator's output is pinned by a test.** If you change it on purpose,
+  update `PINNED_FINGERPRINT` in `crates/bytesift-gen/src/lib.rs` and say why
+  in the commit message.
+- **`.cargo/config.toml` turns on WebAssembly SIMD.** Don't remove it: the fast
+  search paths depend on it.
+
+## Writing docs and commits
+
+- Docs are written in first person, in plain language, with technical terms
+  explained the first time they appear. They never link to outside websites;
+  if something is worth knowing, it is written down here.
+- Commit messages: a short summary in sentence case, then a body saying what
+  changed and why. Split unrelated changes into separate commits.
+- Don't add AI attribution or co-author lines to commits or pull requests.
+- Never commit secrets or real log files. `.gitignore` covers the common cases,
+  but check what you're adding.
