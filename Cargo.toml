@@ -2,8 +2,9 @@
 resolver = "2"
 members = [
     "crates/bytesift-core",
-    "crates/bytesift-gen",
+    "crates/bytesift-wasm",
     "crates/bytesift-cli",
+    "crates/bytesift-gen",
 ]
 
 [workspace.package]

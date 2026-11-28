@@ -1,0 +1,17 @@
+[package]
+name = "bytesift-wasm"
+description = "wasm-bindgen surface of bytesift-core, one instance per shard worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytesift-core.workspace = true
+wasm-bindgen = "0.2"
+
+[package.metadata.wasm-pack.profile.release]
+# Keep wasm-opt on; its default flags are fine for size and speed.
+wasm-opt = ["-O3", "--enable-simd", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
