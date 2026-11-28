@@ -1,0 +1,13 @@
+[package]
+name = "bytesift-cli"
+description = "Native bytesift: index and inspect log files, and the native side of the benchmarks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "bytesift"
+path = "src/main.rs"
+
+[dependencies]
+bytesift-core.workspace = true
