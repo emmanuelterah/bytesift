@@ -9,8 +9,6 @@ import { Shard, findRecords } from "../wasm/pkg/bytesift_wasm.js";
 import { startEngine } from "./wasm";
 import { ROW_TEXT_LIMIT, type ShardEvent, type ShardRequest } from "../protocol/messages";
 
-/** Bytes read per chunk while indexing. 8 shards x 4 MB keeps buffers at 32 MB. */
-const CHUNK_BYTES = 4 * 1024 * 1024;
 /** Smallest read when fetching lines. */
 const MIN_WINDOW_BYTES = 64 * 1024;
 /**
@@ -63,8 +61,14 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
 };
 
 /**
- * Starts the engine and indexes this shard's whole range, reading 4 MB at a time.
- * Reports progress while reading and an `indexed` summary at the end.
+ * Starts the engine and indexes this shard's whole range as one stream.
+ * Reports progress while reading and an `indexed` summary at the end. Throws if
+ * the bytes received don't match the range, which means the file changed.
+ *
+ * A stream was measured faster than reading fixed 4 MB slices in Chrome and
+ * Edge (see benchmarks/results). The browser picks the piece sizes: about
+ * 64 KB in Chrome and Firefox and 512 KB in Safari's engine, so memory in
+ * flight stays small.
  */
 async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Promise<void> {
   const engine = await startEngine(request.module);
@@ -78,16 +82,28 @@ async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Pro
     averageRecordBytes: request.averageRecordBytes,
   };
 
+  const expected = request.end - request.start;
+  const reader = request.file.slice(request.start, request.end).stream().getReader();
+  let bytesDone = 0;
   let lastReport = 0;
-  for (let pos = request.start; pos < request.end; pos += CHUNK_BYTES) {
-    const stop = Math.min(pos + CHUNK_BYTES, request.end);
-    index.push(new Uint8Array(await request.file.slice(pos, stop).arrayBuffer()));
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    index.push(value);
+    bytesDone += value.length;
     const now = performance.now();
-    if (now - lastReport > PROGRESS_EVERY_MS || stop === request.end) {
+    if (now - lastReport > PROGRESS_EVERY_MS) {
       lastReport = now;
-      send({ type: "progress", shard: request.shard, bytesDone: stop - request.start });
+      send({ type: "progress", shard: request.shard, bytesDone });
     }
   }
+  if (bytesDone !== expected) {
+    throw new Error(
+      `Read ${bytesDone} of ${expected} bytes. The file changed while it was being read; ` +
+        "open it again.",
+    );
+  }
+  send({ type: "progress", shard: request.shard, bytesDone });
   index.finish();
   send({
     type: "indexed",
