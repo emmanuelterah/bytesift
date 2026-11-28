@@ -1,186 +1,216 @@
-//! Sparse checkpoint index over newline-delimited records (JSONL, logfmt).
+//! Finding records in newline-separated files (JSON lines, logfmt).
 //!
-//! Instead of storing every record's `[start, end]` (16 bytes/record), the
-//! index stores the absolute byte offset of every 64th record. Row `r` is found
-//! by reading from `checkpoints[r / 64]` and skipping `r % 64` records, which
-//! touches at most a few KB. For 8M records that is ~1 MB instead of 128 MB.
+//! Instead of remembering where every record starts (16 bytes each), the index
+//! remembers where every 64th record starts. To reach any other record it jumps
+//! to the nearest saved position and walks forward, reading a few KB at most.
+//! For 8 million records the index is about 1 MB instead of 128 MB.
 //!
-//! Record rule (shared by indexing and lookup, so they can never disagree):
-//! a record is a maximal run of bytes between `\n` separators that is not
-//! empty and not just `\r`. Blank lines are skipped and do not get row numbers.
+//! One rule defines a record, and both indexing and reading follow it: a record
+//! is the text between two line breaks that is neither empty nor only `\r`.
+//! Blank lines are skipped and get no row number. A trailing `\r` is not part of
+//! the record.
 
+use core::ops::Range;
 use memchr::memchr_iter;
 
-/// One checkpoint every this many records.
+/// A saved position is kept for every this many records.
 pub const CHECKPOINT_EVERY: u64 = 64;
 
 /// The finished index for one shard's byte range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparseIndex {
-    /// Absolute byte offset of records 0, 64, 128, ...
+    /// Byte offsets, from the start of the file, of records 0, 64, 128, ...
     pub checkpoints: Vec<u64>,
-    /// Number of non-blank records in the range.
+    /// Number of records in the range.
     pub records: u64,
-    /// Absolute start of the indexed range.
+    /// Offset of the first byte of the range.
     pub start: u64,
-    /// Absolute end (exclusive) of the indexed range.
+    /// Offset just past the last byte of the range.
     pub end: u64,
 }
 
 impl SparseIndex {
-    /// Where to start reading for `row`, and how many records to skip there.
+    /// Finds where to start reading for shard-local `row`.
+    /// Returns the nearest saved offset at or before it and how many records to
+    /// skip from there, or `None` if `row` is past the last record.
     pub fn locate(&self, row: u64) -> Option<(u64, u32)> {
         if row >= self.records {
             return None;
         }
-        let cp = (row / CHECKPOINT_EVERY) as usize;
-        Some((self.checkpoints[cp], (row % CHECKPOINT_EVERY) as u32))
+        let checkpoint = usize::try_from(row / CHECKPOINT_EVERY).ok()?;
+        let offset = *self.checkpoints.get(checkpoint)?;
+        // The remainder is below CHECKPOINT_EVERY (64), so it always fits.
+        let skip = u32::try_from(row % CHECKPOINT_EVERY).ok()?;
+        Some((offset, skip))
     }
 
-    /// Heap bytes used by the index itself.
+    /// Returns how many bytes of memory the saved offsets occupy.
     pub fn heap_bytes(&self) -> usize {
-        self.checkpoints.capacity() * std::mem::size_of::<u64>()
+        self.checkpoints.capacity() * core::mem::size_of::<u64>()
     }
 }
 
-/// Streaming indexer: feed consecutive chunks of one shard's range with
-/// [`push`](Self::push), then call [`finish`](Self::finish).
+/// Builds a [`SparseIndex`] from the consecutive chunks of one byte range.
 ///
-/// Only absolute offsets are tracked, so a record split across two chunks
-/// needs no residual buffer here. (Field extraction in M2 will carry one.)
+/// Feed chunks in order with [`push`](Self::push), then call
+/// [`finish`](Self::finish). Only offsets are tracked, so a record split across
+/// two chunks needs no copying.
 #[derive(Debug)]
 pub struct NewlineIndexer {
+    /// Offset of the first byte of the range.
     start: u64,
-    /// Absolute offset of the first byte of the next chunk.
-    base: u64,
-    /// Absolute offset where the currently open record began.
+    /// Offset of the first byte of the next chunk.
+    next_chunk_at: u64,
+    /// Offset where the record currently being read began.
     record_start: u64,
-    /// Whether the open record so far is only `\r` (or empty).
-    open_is_blank: bool,
+    /// Whether the record being read is, so far, empty or only `\r`.
+    record_is_blank: bool,
+    /// Records completed so far.
     records: u64,
+    /// Saved offsets so far.
     checkpoints: Vec<u64>,
 }
 
 impl NewlineIndexer {
-    /// `start` must be the absolute offset of a record boundary.
+    /// Starts an index for a range beginning at `start`.
+    /// `start` must be the first byte of a record (or of the file).
     pub fn new(start: u64) -> Self {
         Self {
             start,
-            base: start,
+            next_chunk_at: start,
             record_start: start,
-            open_is_blank: true,
+            record_is_blank: true,
             records: 0,
             checkpoints: Vec::new(),
         }
     }
 
-    /// Pre-size the checkpoint vector from an estimate, so it never doubles.
+    /// Starts an index like [`new`](Self::new), reserving room for about
+    /// `estimated_records` records so the offset list is allocated once.
     pub fn with_estimated_records(start: u64, estimated_records: u64) -> Self {
-        let mut s = Self::new(start);
-        s.checkpoints
-            .reserve((estimated_records / CHECKPOINT_EVERY + 1) as usize);
-        s
+        let mut indexer = Self::new(start);
+        let slots = estimated_records / CHECKPOINT_EVERY + 1;
+        indexer
+            .checkpoints
+            .reserve(usize::try_from(slots).unwrap_or(0));
+        indexer
     }
 
+    /// Reads the next chunk of the range and records every record that ends in it.
     pub fn push(&mut self, chunk: &[u8]) {
-        let mut seg_from = 0usize;
-        for nl in memchr_iter(b'\n', chunk) {
-            if self.open_is_blank && !is_blank(&chunk[seg_from..nl]) {
-                self.open_is_blank = false;
+        let mut segment_start = 0;
+        for newline in memchr_iter(b'\n', chunk) {
+            let segment = chunk.get(segment_start..newline).unwrap_or_default();
+            if self.record_is_blank && !is_blank(segment) {
+                self.record_is_blank = false;
             }
-            if !self.open_is_blank {
-                self.close_record();
+            if !self.record_is_blank {
+                self.complete_record();
             }
-            self.record_start = self.base + nl as u64 + 1;
-            self.open_is_blank = true;
-            seg_from = nl + 1;
+            self.record_start = self.next_chunk_at + newline as u64 + 1;
+            self.record_is_blank = true;
+            segment_start = newline + 1;
         }
-        if self.open_is_blank && !is_blank(&chunk[seg_from..]) {
-            self.open_is_blank = false;
+        let tail = chunk.get(segment_start..).unwrap_or_default();
+        if self.record_is_blank && !is_blank(tail) {
+            self.record_is_blank = false;
         }
-        self.base += chunk.len() as u64;
+        self.next_chunk_at += chunk.len() as u64;
     }
 
-    fn close_record(&mut self) {
+    /// Counts the record that just ended, saving its offset if it is a checkpoint.
+    fn complete_record(&mut self) {
         if self.records % CHECKPOINT_EVERY == 0 {
             self.checkpoints.push(self.record_start);
         }
         self.records += 1;
     }
 
-    /// Records closed so far (the open tail record is not counted yet).
+    /// Returns how many records have been completed so far.
+    /// A record still waiting for its line break is not counted yet.
     pub fn records_so_far(&self) -> u64 {
         self.records
     }
 
-    /// Bytes consumed so far.
+    /// Returns how many bytes have been read so far.
     pub fn bytes_so_far(&self) -> u64 {
-        self.base - self.start
+        self.next_chunk_at - self.start
     }
 
+    /// Completes the index. A last record with no final line break is counted.
+    /// Unused reserved memory is released.
     pub fn finish(mut self) -> SparseIndex {
-        if !self.open_is_blank {
-            self.close_record();
+        if !self.record_is_blank {
+            self.complete_record();
         }
         self.checkpoints.shrink_to_fit();
         SparseIndex {
             checkpoints: self.checkpoints,
             records: self.records,
             start: self.start,
-            end: self.base,
+            end: self.next_chunk_at,
         }
     }
 }
 
-/// True if `seg` is empty or only `\r` bytes (CRLF line endings, blank lines).
-#[inline]
-fn is_blank(seg: &[u8]) -> bool {
-    seg.iter().all(|&b| b == b'\r')
+/// Returns true if `segment` is empty or only `\r` bytes.
+fn is_blank(segment: &[u8]) -> bool {
+    segment.iter().all(|&b| b == b'\r')
 }
 
-/// Strip one trailing `\r`.
-#[inline]
-fn trim_cr(rec: &[u8]) -> &[u8] {
-    rec.strip_suffix(b"\r").unwrap_or(rec)
-}
-
-/// Return the `n`-th non-blank record in `buf`, using the same rule as the
-/// indexer. `buf` must start at a record boundary (a checkpoint offset).
-///
-/// Returns `None` if `buf` ends before the record is complete; the caller
-/// should read more bytes and retry. Pass `at_eof = true` when `buf` runs to
-/// the end of the shard, so a final record without `\n` is accepted.
-pub fn nth_record(buf: &[u8], n: u32, at_eof: bool) -> Option<&[u8]> {
-    let mut seen = 0u32;
-    let mut from = 0usize;
-    for nl in memchr_iter(b'\n', buf) {
-        let seg = &buf[from..nl];
-        if !is_blank(seg) {
-            if seen == n {
-                return Some(trim_cr(seg));
-            }
-            seen += 1;
-        }
-        from = nl + 1;
+/// Returns `segment` without one trailing `\r`, as a range within its buffer.
+fn trim_cr(range: Range<usize>, buf: &[u8]) -> Range<usize> {
+    let ends_with_cr = range.end > range.start && buf.get(range.end - 1) == Some(&b'\r');
+    if ends_with_cr {
+        range.start..range.end - 1
+    } else {
+        range
     }
-    if at_eof {
-        let seg = &buf[from..];
-        if !is_blank(seg) && seen == n {
-            return Some(trim_cr(seg));
-        }
-    }
-    None
 }
 
-/// Offset of the first record start in `window`, for snapping a shard's
-/// nominal start to a record boundary.
+/// Finds records in `buf`, which must start at a record boundary.
 ///
-/// `window` must begin one byte *before* the nominal start, so that a nominal
-/// start that already sits right after a `\n` is kept. At file offset 0 pass
-/// `at_file_start = true` and a window starting at 0. Returns `None` if the
-/// window holds no `\n` (read a bigger window).
+/// Skips the first `skip` records, then returns the byte ranges of up to `max`
+/// records that follow, in order, without line breaks or trailing `\r`.
+/// A last record with no line break after it is included only when `at_end` is
+/// true, meaning `buf` runs to the end of the range. Fewer than `max` ranges
+/// with `at_end` false means `buf` was too short: read more and call again.
+pub fn find_records(buf: &[u8], skip: u32, max: usize, at_end: bool) -> Vec<Range<usize>> {
+    let mut found = Vec::with_capacity(max.min(1024));
+    if max == 0 {
+        return found;
+    }
+    let mut to_skip = skip;
+    let mut segment_start = 0;
+    let mut take = |range: Range<usize>, found: &mut Vec<Range<usize>>| {
+        if is_blank(buf.get(range.clone()).unwrap_or_default()) {
+            return;
+        }
+        if to_skip > 0 {
+            to_skip -= 1;
+        } else {
+            found.push(trim_cr(range, buf));
+        }
+    };
+    for newline in memchr_iter(b'\n', buf) {
+        take(segment_start..newline, &mut found);
+        if found.len() == max {
+            return found;
+        }
+        segment_start = newline + 1;
+    }
+    if at_end {
+        take(segment_start..buf.len(), &mut found);
+    }
+    found
+}
+
+/// Finds the first record start in `window`, to move a shard boundary onto one.
 ///
-/// The returned offset is relative to the window.
+/// `window` must begin one byte before the proposed boundary, so a boundary that
+/// already follows a line break stays where it is. Pass `at_file_start` for a
+/// boundary at offset 0. Returns the start as an offset within `window`, or
+/// `None` if `window` contains no line break (read a larger window).
 pub fn first_record_start(window: &[u8], at_file_start: bool) -> Option<usize> {
     if at_file_start {
         return Some(0);
@@ -206,6 +236,13 @@ mod tests {
             v.extend_from_slice(format!("{{\"i\":{i}}}\n").as_bytes());
         }
         v
+    }
+
+    fn texts<'a>(buf: &'a [u8], ranges: &[Range<usize>]) -> Vec<&'a str> {
+        ranges
+            .iter()
+            .map(|r| std::str::from_utf8(&buf[r.clone()]).unwrap())
+            .collect()
     }
 
     #[test]
@@ -234,36 +271,60 @@ mod tests {
     }
 
     #[test]
-    fn locate_then_nth_record_round_trips_every_row() {
+    fn locate_then_find_records_round_trips_every_row() {
         let mut data = lines(500);
-        // Sprinkle blank lines and CRLF to exercise the shared rule.
-        // Insert right after the 10th line so no record is split.
+        // Insert blank and CRLF-blank lines right after the 10th line.
         let at = memchr_iter(b'\n', &data).nth(9).unwrap() + 1;
         data.splice(at..at, b"\n\r\n".iter().copied());
         let ix = index_in_chunks(&data, 13);
         assert_eq!(ix.records, 500);
         for row in 0..ix.records {
             let (off, skip) = ix.locate(row).unwrap();
-            let rec = nth_record(&data[off as usize..], skip, true).unwrap();
-            let s = std::str::from_utf8(rec).unwrap();
-            assert!(
-                s.starts_with("{\"i\":") && s.ends_with('}'),
-                "row {row}: {s}"
+            let buf = &data[off as usize..];
+            let found = find_records(buf, skip, 1, true);
+            assert_eq!(
+                texts(buf, &found),
+                vec![format!("{{\"i\":{row}}}")],
+                "row {row}"
             );
         }
         assert!(ix.locate(500).is_none());
     }
 
     #[test]
-    fn nth_record_asks_for_more_bytes_when_cut() {
-        assert_eq!(nth_record(b"a\nbbb", 1, false), None);
-        assert_eq!(nth_record(b"a\nbbb", 1, true), Some(&b"bbb"[..]));
+    fn find_records_returns_a_whole_page_in_one_call() {
+        let data = lines(300);
+        let ix = index_in_chunks(&data, 4096);
+        let (off, skip) = ix.locate(70).unwrap();
+        let buf = &data[off as usize..];
+        let found = find_records(buf, skip, 200, true);
+        assert_eq!(found.len(), 200);
+        let got = texts(buf, &found);
+        assert_eq!(got[0], "{\"i\":70}");
+        assert_eq!(got[199], "{\"i\":269}");
+    }
+
+    #[test]
+    fn find_records_trims_cr_and_skips_blank_lines() {
+        let buf = b"a\r\n\r\n\nb\r\nc";
+        assert_eq!(
+            texts(buf, &find_records(buf, 0, 10, true)),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(texts(buf, &find_records(buf, 1, 10, true)), vec!["b", "c"]);
+    }
+
+    #[test]
+    fn find_records_holds_back_a_cut_record() {
+        assert_eq!(find_records(b"a\nbbb", 0, 5, false).len(), 1);
+        assert_eq!(find_records(b"a\nbbb", 0, 5, true).len(), 2);
+        assert!(find_records(b"a\nb\n", 0, 0, true).is_empty());
     }
 
     #[test]
     fn first_record_start_snaps_forward() {
-        // window starts one byte before the nominal start
-        assert_eq!(first_record_start(b"\nabc\n", false), Some(1)); // already aligned
+        // The window starts one byte before the proposed boundary.
+        assert_eq!(first_record_start(b"\nabc\n", false), Some(1));
         assert_eq!(first_record_start(b"xabc\ndef", false), Some(5));
         assert_eq!(first_record_start(b"no newline", false), None);
         assert_eq!(first_record_start(b"abc", true), Some(0));

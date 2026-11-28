@@ -11,3 +11,6 @@ name = "bytesift-gen"
 path = "src/main.rs"
 
 [dependencies]
+
+[lints]
+workspace = true

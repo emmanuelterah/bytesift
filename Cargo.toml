@@ -18,6 +18,20 @@ bytesift-core = { path = "crates/bytesift-core" }
 bytesift-gen = { path = "crates/bytesift-gen" }
 memchr = "2.7"
 
+# Rules from CONTRIBUTING.md that the compiler and Clippy can enforce.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+missing_docs_in_private_items = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
 [profile.release]
 opt-level = 3
 lto = true

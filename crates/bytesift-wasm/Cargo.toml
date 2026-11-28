@@ -16,3 +16,6 @@ wasm-bindgen = "0.2"
 [package.metadata.wasm-pack.profile.release]
 # Keep wasm-opt on; its default flags are fine for size and speed.
 wasm-opt = ["-O3", "--enable-simd", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
+
+[lints]
+workspace = true

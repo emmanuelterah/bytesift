@@ -1,0 +1,3 @@
+# Keep code lines at or under 100 characters (CONTRIBUTING.md, rule 5).
+max_width = 100
+edition = "2021"

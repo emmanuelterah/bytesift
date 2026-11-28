@@ -1,16 +1,12 @@
-//! bytesift-core: record scanning, sparse indexing and (later) querying.
+//! The bytesift engine: recognising log formats and finding records.
 //!
-//! This crate has no WASM or browser dependencies, so everything here is
-//! tested and benchmarked natively. `bytesift-wasm` is a thin binding layer.
-//!
-//! Module map (see docs/ARCHITECTURE.md):
-//! - [`format`]  — format sniffing; per-format adapters arrive in M2
-//! - [`index`]   — sparse checkpoint index over record boundaries
-//! - `columns`   — hot-field columns (M2)
-//! - `query`     — parser, planner, evaluator (M3)
+//! This crate is the core of a ports-and-adapters design. It works only on
+//! data it is handed and never reads files, the clock or the network, so it
+//! runs the same natively and in the browser. `bytesift-wasm` and
+//! `bytesift-cli` are adapters that feed it.
 
 pub mod format;
 pub mod index;
 
 pub use format::{is_gzip, sniff, Format};
-pub use index::{first_record_start, nth_record, NewlineIndexer, SparseIndex, CHECKPOINT_EVERY};
+pub use index::{find_records, first_record_start, NewlineIndexer, SparseIndex, CHECKPOINT_EVERY};

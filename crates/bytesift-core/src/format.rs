@@ -1,16 +1,23 @@
-//! Format sniffing. Each format gets a full `FormatAdapter` (record
-//! boundaries + field extraction) in M2; M1 only needs to tell them apart.
+//! Recognising which log format a file is in.
+//!
+//! Each format gets its own record and field rules in M2. For now the engine
+//! only needs to tell the formats apart.
 
+/// The log formats bytesift recognises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
+    /// One JSON object per line.
     Jsonl,
+    /// One line of `key=value` pairs per record.
     Logfmt,
+    /// Comma-separated values with a header row.
     Csv,
-    /// Unstructured text: full-text search only.
+    /// Anything else. Searchable as plain text only.
     Text,
 }
 
 impl Format {
+    /// Returns the format's short name, as used by the web app.
     pub fn as_str(self) -> &'static str {
         match self {
             Format::Jsonl => "jsonl",
@@ -21,20 +28,17 @@ impl Format {
     }
 }
 
-/// gzip magic bytes.
+/// Returns true if `head` starts with the two bytes that mark a gzip file.
 pub fn is_gzip(head: &[u8]) -> bool {
     head.starts_with(&[0x1f, 0x8b])
 }
 
-/// Guess the format from the first ~1 MB of (decompressed) data.
+/// Guesses the format from the start of a file (about 1 MB is plenty).
 ///
-/// Looks at up to 50 non-blank lines:
-/// - JSONL if at least 90% start with `{` and end with `}`
-/// - logfmt if at least 90% contain 2+ `key=value` tokens
-/// - CSV if the first line and at least 90% of the rest share the same
-///   non-zero comma count (quoted multi-line fields may break this; the user
-///   can override)
-/// - otherwise Text
+/// Looks at up to 50 non-blank lines, ignoring the last one, which is usually
+/// cut short. Returns JSON lines if at least 90% look like `{…}` objects,
+/// logfmt if 90% have two or more `key=value` pairs, CSV if 90% of rows have as
+/// many commas as the header, and plain text otherwise.
 pub fn sniff(sample: &[u8]) -> Format {
     let lines: Vec<&[u8]> = sample
         .split(|&b| b == b'\n')
@@ -42,60 +46,58 @@ pub fn sniff(sample: &[u8]) -> Format {
         .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
         .take(50)
         .collect();
-    // The last line of a sample is usually cut mid-record; ignore it if we have plenty.
-    let lines = if lines.len() > 2 {
-        &lines[..lines.len() - 1]
-    } else {
-        &lines[..]
+    let lines = match lines.len() {
+        0 => return Format::Text,
+        1 | 2 => &lines[..],
+        n => lines.get(..n - 1).unwrap_or_default(),
     };
-    if lines.is_empty() {
-        return Format::Text;
-    }
     let n = lines.len();
-    let at_least_90 = |hits: usize| hits * 10 >= n * 9;
+    let at_least_90_percent = |hits: usize| hits * 10 >= n * 9;
 
-    let json_hits = lines
-        .iter()
-        .filter(|l| {
-            let t = l.trim_ascii();
-            t.first() == Some(&b'{') && t.last() == Some(&b'}')
-        })
-        .count();
-    if at_least_90(json_hits) {
+    let json_hits = lines.iter().filter(|l| looks_like_json_object(l)).count();
+    if at_least_90_percent(json_hits) {
         return Format::Jsonl;
     }
 
     let logfmt_hits = lines.iter().filter(|l| logfmt_pairs(l) >= 2).count();
-    if at_least_90(logfmt_hits) {
+    if at_least_90_percent(logfmt_hits) {
         return Format::Logfmt;
     }
 
-    let commas = |l: &&[u8]| l.iter().filter(|&&b| b == b',').count();
-    let header_commas = commas(&lines[0]);
-    if header_commas > 0 && n > 1 {
-        let same = lines[1..]
+    if let Some((header, rows)) = lines.split_first() {
+        let header_commas = comma_count(header);
+        let matching = rows
             .iter()
-            .filter(|l| commas(l) == header_commas)
+            .filter(|r| comma_count(r) == header_commas)
             .count();
-        if same * 10 >= (n - 1) * 9 {
+        if header_commas > 0 && !rows.is_empty() && matching * 10 >= rows.len() * 9 {
             return Format::Csv;
         }
     }
     Format::Text
 }
 
-/// Count `key=value` tokens whose key is an identifier-ish run.
+/// Returns true if `line`, ignoring surrounding spaces, starts with `{` and ends with `}`.
+fn looks_like_json_object(line: &[u8]) -> bool {
+    let t = line.trim_ascii();
+    t.first() == Some(&b'{') && t.last() == Some(&b'}')
+}
+
+/// Returns how many commas `line` contains.
+fn comma_count(line: &[u8]) -> usize {
+    line.iter().filter(|&&b| b == b',').count()
+}
+
+/// Returns how many space-separated `key=value` pairs `line` has, where the key
+/// is letters, digits, `_`, `.` or `-`.
 fn logfmt_pairs(line: &[u8]) -> usize {
     line.split(|&b| b == b' ')
-        .filter(|tok| {
-            if let Some(eq) = tok.iter().position(|&b| b == b'=') {
-                eq > 0
-                    && tok[..eq]
-                        .iter()
-                        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
-            } else {
-                false
-            }
+        .filter(|token| match token.iter().position(|&b| b == b'=') {
+            Some(eq) if eq > 0 => token
+                .iter()
+                .take(eq)
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')),
+            _ => false,
         })
         .count()
 }

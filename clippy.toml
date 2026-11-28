@@ -1,0 +1,5 @@
+# Tests may stop loudly on failure; app and library code may not
+# (CONTRIBUTING.md, rule 7).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
