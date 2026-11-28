@@ -40,6 +40,7 @@ belongs to before writing it.
 | Messages | `web/src/protocol/messages.ts` | Every message type between page, coordinator and shards |
 | Page | `web/src/engine.ts`, `web/src/ui`, `web/src/App.tsx` | Display and input only. Never touches log bytes |
 | Sample data | `crates/bytesift-gen` | Deterministic log generator |
+| Speed test | `web/src/bench`, `web/src/workers/readBench.ts` | File-reading speed test page (`bench.html`) |
 
 If logic starts to appear in an adapter, move it into the core. If the core
 starts to need something from outside, add a trait (a port) in the core and

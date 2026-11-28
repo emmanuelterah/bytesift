@@ -82,10 +82,14 @@ npm run dev       # starts a local server on port 5173
 `npm run preview` serves it locally. Use the preview to check the security
 policy, because the development server doesn't apply it.
 
+The app also has a speed test page (linked from its header) that measures how
+fast your browser reads a local file. `benchmarks/README.md` explains how to
+run it and where to save the results.
+
 ## Browsers
 
-bytesift works in current desktop versions of Chrome, Edge, Firefox and
-Safari, and only uses features all four support.
+bytesift works in desktop Chrome and Edge 108 or later, Firefox 114 or later,
+and Safari 16.4 or later, and only uses features all four support.
 
 ## What's next
 

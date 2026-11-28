@@ -151,6 +151,7 @@ bytesift/
 │  ├─ src/ui/            what you see on screen
 │  ├─ src/workers/       the coordinator and the shards
 │  ├─ src/protocol/      the messages they send each other
+│  ├─ src/bench/         the file-reading speed test page (bench.html)
 │  └─ src/baseline/      a plain TypeScript engine, for fair speed tests (M4)
 ├─ scripts/             checks run by CI, like the line-length check
 ├─ benchmarks/           speed tests and their results
@@ -535,21 +536,37 @@ content is never written to the browser console or included in error messages.
 ## Browser support
 
 bytesift aims at the current desktop versions of Chrome, Edge, Firefox and
-Safari, and uses only features all four have:
+Safari, and uses only features all four have. I checked the first version of
+each browser to support each feature against MDN's compatibility data and
+caniuse in November 2026:
 
-| Feature | What bytesift uses it for |
-| --- | --- |
-| WebAssembly, with its fast vector instructions | Running the Rust engine quickly |
-| Workers, including workers started by another worker | The coordinator and the shards |
-| Reading part of a file (`Blob.slice`) | Reading any piece of the log file on demand |
-| Built-in gzip decompression | Opening gzipped files |
-| Private file storage, writable from workers | Unpacked copies, samples, saved indexes |
-| Storage quota and persistence checks | Knowing how much room there is, and keeping it |
+| Feature | What bytesift uses it for | Chrome, Edge | Firefox | Safari |
+| --- | --- | --- | --- | --- |
+| WebAssembly vector instructions (SIMD) | Running the engine's fast search paths | 91 | 89 | 16.4 |
+| Workers that load modules | The coordinator and the shards | 80 | 114 | 15 |
+| Built-in gzip decompression | Opening gzipped files | 80 | 113 | 16.4 |
+| Writing private storage from a worker, with synchronous calls | Unpacked copies, samples, saved indexes | 108 | 111 | 16.4 |
+| Named locks (Web Locks) | One writer at a time for stored copies | 69 | 96 | 15.4 |
 
-As far as I can tell, this means roughly Chrome and Edge 102 or later, Firefox 114 or
-later and Safari 16.4 or later. Those minimum versions haven't been verified
-yet; that is part of M1, and from M4 automated tests will run in all three
-browser engines.
+So the minimums are **Chrome and Edge 108, Firefox 114 and Safari 16.4**.
+
+Chrome is the subtle one. It first offered the private-storage write handle
+in version 102, but until version 108 some of its calls (closing, flushing,
+resizing) were asynchronous. bytesift calls them synchronously, as the final
+standard says, so on Chrome 102 to 107 a write could be marked complete
+before it really was. That's why the minimum is 108, not 102.
+
+Safari has one open question. The coordinator starts the shards from inside a
+worker. WebKit's bug tracker has reports of this failing in Safari 16.4 and
+16.5, and a 2026 report of module workers started inside workers failing when
+a service worker controls the page, which matters for offline support in M4.
+It works in the WebKit 26.6 engine I tested with, so current Safari looks
+fine, but until it is tried on real older Safari versions, treat 16.4 as the
+minimum for the features and not yet as a promise for the whole app. If it
+turns out to fail, the fix is for the page to start the shards and hand each
+one a direct line to the coordinator.
+
+From M4, automated tests run in all three browser engines.
 
 I've left some things out on purpose: shared memory between workers (it needs
 special server headers), Chrome's own file-picker API (other browsers don't
@@ -671,7 +688,7 @@ browsers. That's why I measure it in M1, before building anything on top of it.
 
 | What could go wrong | What it would mean | What I'd do |
 | --- | --- | --- |
-| One browser reads local files slowly (say, under 300 MB/s) | Slower indexing and text search there | Lean on searches answered from memory; try reading from the private-storage copy if that turns out faster |
+| One browser reads local files slowly (say, under 300 MB/s) | Slower indexing and text search there | Measure it with the speed test; lean on searches answered from memory; switch read method or read from the private-storage copy if either proves faster |
 | A browser mishandles gzip files made of several joined pieces | Rotated log files open only partly | Test such files in every browser; if needed, unpack them with my own Rust code instead |
 | Not enough private storage for a large unpacked gzip file | Big compressed files can't be opened | Check the space first, say clearly how much is needed, and let people clear old copies |
 | The CSV guess is often wrong on unusual files | Some shards redo their work | The check makes the result correct regardless; if too many shards redo, fall back to counting quotes first |
@@ -682,6 +699,14 @@ browsers. That's why I measure it in M1, before building anything on top of it.
 ## Yet to decide
 
 These are choices I haven't made yet, and what each one depends on.
+
+**How the shards read the file.** Shards read with `slice().arrayBuffer()`, 4 MB
+at a time. The speed test also times reading with `stream()` and with
+`FileReaderSync`. In a first run on a cloud test machine, `stream()` was the
+fastest in all three engines, sometimes nearly twice as fast. That machine
+had the file in memory, so it proves nothing about real disks. I'll decide
+once the speed test has been run on real machines in Chrome, Firefox and
+Safari, and switch only if the gain holds up there.
 
 **How many shards a file should get.** Right now files under 32 MB get one
 shard and everything else gets one per core. A smoother rule, scaling the
