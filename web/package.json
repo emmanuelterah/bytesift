@@ -2,6 +2,7 @@
   "name": "bytesift-web",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "wasm": "wasm-pack build ../crates/bytesift-wasm --release --target web --out-dir ../../web/src/wasm/pkg --no-pack",

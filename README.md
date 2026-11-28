@@ -97,3 +97,9 @@ Safari, and only uses features all four support.
    search across all cores, and a histogram of matches over time.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
    test, saved indexes, and automated tests in all three browser engines.
+
+## License
+
+bytesift is open source under the MIT License. You're free to use, change and
+share it, including in commercial work, as long as the copyright notice stays
+with it. The full text is in `LICENSE`.

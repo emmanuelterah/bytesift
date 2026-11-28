@@ -4,6 +4,7 @@ description = "Deterministic synthetic log generator for bytesift demos and benc
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "bytesift-gen"
