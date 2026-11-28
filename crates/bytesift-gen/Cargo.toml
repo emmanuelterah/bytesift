@@ -1,0 +1,12 @@
+[package]
+name = "bytesift-gen"
+description = "Deterministic synthetic log generator for bytesift demos and benchmarks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "bytesift-gen"
+path = "src/main.rs"
+
+[dependencies]
