@@ -4,7 +4,7 @@ This is my write-up of how bytesift is put together and why I built it this
 way. I've tried to make it readable start to finish by someone new to the
 project, and still useful as a reference afterwards. Where something is
 planned but not built yet, I've noted the milestone it belongs to in brackets,
-like (M2).
+like (M2). The rules every change has to follow are in `CONTRIBUTING.md`.
 
 ## What bytesift is for
 
@@ -152,6 +152,7 @@ bytesift/
 │  ├─ src/workers/       the coordinator and the shards
 │  ├─ src/protocol/      the messages they send each other
 │  └─ src/baseline/      a plain TypeScript engine, for fair speed tests (M4)
+├─ scripts/             checks run by CI, like the line-length check
 ├─ benchmarks/           speed tests and their results
 └─ docs/                 this document
 ```
@@ -249,8 +250,23 @@ file clearly will not fit, and stops cleanly if it runs out of room partway.
 
 It also asks the browser to keep this storage rather than clear it when space
 runs low. Each unpacked copy is labelled with the original file's name, size
-and modification time, and marked complete only when finished, so opening the
-same gzipped file again skips the unpacking.
+and modification time, so opening the same gzipped file again skips the
+unpacking.
+
+Writing these copies follows the same all-or-nothing rules a database would:
+
+- The data is written and flushed first. Only then is a small "complete"
+  marker written next to it, recording the copy's size and a format version. A
+  copy without a matching marker is never used, so a half-written copy can't be
+  mistaken for a whole one.
+- Before reusing a copy, bytesift checks that its real size matches the
+  marker. If it doesn't, the copy is rebuilt.
+- Only one tab or worker unpacks a given file at a time. The writer takes a
+  named lock first (the browser's Web Locks API), and checks again for a
+  finished copy once it has the lock, in case another tab finished meanwhile.
+  The wait for the lock is limited to ten minutes, so a lock left stuck by a
+  crashed tab can't freeze the app.
+- If unpacking fails partway, the partial copy is deleted.
 
 Log rotation often produces gzip files made of several pieces joined
 together. These need testing in every browser; see the risks below.
@@ -413,8 +429,8 @@ Between the coordinator and each shard:
 ```ts
 type ShardRequest =
   | { type: "init"; shard: number; module: WebAssembly.Module; file: File;
-      start: number; end: number; format: Format; hotFields: FieldSpec[];
-      csvAssumeInQuote?: boolean }
+      start: number; end: number; averageRecordBytes: number; format: Format;
+      hotFields: FieldSpec[]; csvAssumeInQuote?: boolean }
   | { type: "query"; queryId: number; ast: Uint8Array }   // the search, already checked by the coordinator
   | { type: "rows"; queryId: number | null; localRows: Uint32Array }
   | { type: "histogram"; queryId: number | null; t0: number; bucketMs: number; buckets: number };
@@ -426,7 +442,13 @@ type ShardEvent =
   | { type: "histogram"; counts: Uint32Array; errors: Uint32Array };
 ```
 
-A few habits keep this fast and predictable. The coordinator compiles the
+A few habits keep this fast and predictable. Showing a page of lines costs one
+message to one shard, one read from disk and one call into the engine, however
+many lines the page has. Lines are stored back to back, so the shard reads
+from the nearest saved position once, sized from the file's average line
+length, and the engine finds every line in that block in a single pass. A read
+never grows past 16 MB, so one enormous line can't use unbounded memory; a
+line longer than that is shown cut short. The coordinator compiles the
 WebAssembly engine once and gives the compiled copy to every shard, instead of
 each shard compiling its own. Searches are checked once by the coordinator and
 sent to shards in a compact form. Large results are handed over to the
@@ -691,7 +713,7 @@ I hold to these rules.
 **One definition of a record.** The code that builds the index and the code
 that finds a line again must agree on what counts as a record: any non-empty
 line, with a trailing carriage return removed. If one changes, the other must
-change with it. The test `locate_then_nth_record_round_trips_every_row` will
+change with it. The test `locate_then_find_records_round_trips_every_row` will
 catch a mismatch.
 
 **No log data on the page itself.** Only the decoded text of the lines
