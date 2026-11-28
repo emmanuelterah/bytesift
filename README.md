@@ -51,6 +51,7 @@ you can confirm in your browser's developer tools.
 | `crates/bytesift-cli` | The same engine as a command-line tool |
 | `crates/bytesift-gen` | A generator for realistic sample log files |
 | `web/` | The web app and its background workers |
+| `scripts/` | Checks that run on every push, like the line-length check |
 | `benchmarks/` | Speed tests and their results |
 | `docs/` | How bytesift works, in detail |
 
@@ -97,6 +98,12 @@ Safari, and only uses features all four support.
    search across all cores, and a histogram of matches over time.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
    test, saved indexes, and automated tests in all three browser engines.
+
+## Contributing
+
+Every change follows the rules in `CONTRIBUTING.md`: how the code is
+organised, how errors are handled, how fast and safe it has to be, and which
+of those rules are checked automatically.
 
 ## License
 
