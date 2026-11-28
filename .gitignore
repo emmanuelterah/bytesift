@@ -42,6 +42,7 @@ credentials.*
 # CLAUDE.md is the shared agent guide and is committed; personal agent
 # settings and notes stay local.
 .claude/
+CLAUDE.md
 CLAUDE.local.md
 .cursor/
 .cursorrules
