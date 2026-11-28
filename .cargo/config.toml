@@ -1,0 +1,4 @@
+# WASM SIMD (simd128) is supported by every browser bytesift targets.
+# It turns on memchr's vectorized paths for newline and substring search.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
