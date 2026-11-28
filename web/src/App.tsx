@@ -1,30 +1,48 @@
-import { createSignal, Match, Show, Switch } from "solid-js";
+import { createSignal, Match, Switch } from "solid-js";
 import { engine, openFile } from "./engine";
 import LogGrid from "./ui/LogGrid";
 import TelemetryHud from "./ui/TelemetryHud";
 import { bytes } from "./ui/format";
 
+/** File types offered in the file picker. Others can still be dropped. */
+const ACCEPTED_TYPES = ".jsonl,.ndjson,.json,.log,.txt,.csv,.gz,.logfmt";
+
+/**
+ * The whole app: header with an open button, the stats bar, and below them
+ * either the drop zone, opening progress, an error, or the log view. A file can
+ * be dropped anywhere on the page.
+ */
 export default function App() {
   const [dragging, setDragging] = createSignal(false);
-  let input!: HTMLInputElement;
+  let picker!: HTMLInputElement;
 
-  const onDrop = (e: DragEvent) => {
-    e.preventDefault();
+  /** Opens the first dropped file, if any. */
+  const onDrop = (event: DragEvent) => {
+    event.preventDefault();
     setDragging(false);
-    const f = e.dataTransfer?.files?.[0];
-    if (f) openFile(f);
+    const file = event.dataTransfer?.files?.[0];
+    if (file) void openFile(file);
   };
 
-  const pct = () => {
+  /** Progress through the current phase, from 0 to 100, or 0 if the total is unknown. */
+  const percent = () => {
     const p = engine.progress();
     return p.bytesTotal ? Math.min(100, (100 * p.bytesDone) / p.bytesTotal) : 0;
+  };
+
+  /** One line describing what is happening while a file opens. */
+  const progressText = () => {
+    const p = engine.progress();
+    const action = engine.phase() === "decompress" ? "Unpacking to local storage" : "Indexing";
+    const total = p.bytesTotal ? ` of ${bytes(p.bytesTotal)}` : "";
+    return `${action} · ${bytes(p.bytesDone)}${total} · ${p.mbPerSec.toFixed(0)} MB/s`;
   };
 
   return (
     <div
       class="flex h-full flex-col gap-3 p-4"
-      onDragOver={(e) => {
-        e.preventDefault();
+      onDragOver={(event) => {
+        event.preventDefault();
         setDragging(true);
       }}
       onDragLeave={() => setDragging(false)}
@@ -34,22 +52,25 @@ export default function App() {
         <h1 class="text-lg font-semibold tracking-tight">
           byte<span class="text-sky-400">sift</span>
         </h1>
-        <span class="text-sm text-zinc-500">Local-first log analysis. Nothing leaves this tab.</span>
+        <span class="text-sm text-zinc-500">
+          Local-first log analysis. Nothing leaves this tab.
+        </span>
         <button
-          class="ml-auto rounded-md bg-sky-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-500"
-          onClick={() => input.click()}
+          class="ml-auto rounded-md bg-sky-600 px-3 py-1.5 text-sm font-medium text-white
+            hover:bg-sky-500"
+          onClick={() => picker.click()}
         >
           Open log file
         </button>
         <input
-          ref={input}
+          ref={picker}
           type="file"
           class="hidden"
-          accept=".jsonl,.ndjson,.json,.log,.txt,.csv,.gz,.logfmt"
-          onChange={(e) => {
-            const f = e.currentTarget.files?.[0];
-            if (f) openFile(f);
-            e.currentTarget.value = "";
+          accept={ACCEPTED_TYPES}
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            if (file) void openFile(file);
+            event.currentTarget.value = "";
           }}
         />
       </header>
@@ -59,14 +80,12 @@ export default function App() {
       <Switch>
         <Match when={engine.phase() === "decompress" || engine.phase() === "index"}>
           <div class="rounded-md border border-zinc-800 bg-zinc-900 p-4">
-            <div class="mb-2 text-sm text-zinc-400">
-              {engine.phase() === "decompress" ? "Decompressing to local storage" : "Indexing"} ·{" "}
-              {bytes(engine.progress().bytesDone)}
-              <Show when={engine.progress().bytesTotal}> of {bytes(engine.progress().bytesTotal)}</Show> ·{" "}
-              {engine.progress().mbPerSec.toFixed(0)} MB/s
-            </div>
+            <div class="mb-2 text-sm text-zinc-400">{progressText()}</div>
             <div class="h-1.5 overflow-hidden rounded bg-zinc-800">
-              <div class="h-full bg-sky-500 transition-[width]" style={{ width: `${pct()}%` }} />
+              <div
+                class="h-full bg-sky-500 transition-[width]"
+                style={{ width: `${percent()}%` }}
+              />
             </div>
           </div>
         </Match>
@@ -80,8 +99,12 @@ export default function App() {
         </Match>
         <Match when={engine.phase() === "idle"}>
           <div
-            class="flex flex-1 items-center justify-center rounded-md border-2 border-dashed text-zinc-500"
-            classList={{ "border-sky-500 text-sky-300": dragging(), "border-zinc-800": !dragging() }}
+            class="flex flex-1 items-center justify-center rounded-md border-2 border-dashed
+              text-zinc-500"
+            classList={{
+              "border-sky-500 text-sky-300": dragging(),
+              "border-zinc-800": !dragging(),
+            }}
           >
             <div class="text-center">
               <p class="text-base">Drop a .jsonl, logfmt, .csv or .gz log file here</p>

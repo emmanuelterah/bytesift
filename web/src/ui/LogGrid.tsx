@@ -1,177 +1,248 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+} from "solid-js";
 import { engine, fetchRows } from "../engine";
 import type { RowView } from "../protocol/messages";
 import { count } from "./format";
 
 /**
- * Virtual log grid with its own scroll model (decision D8).
- *
- * No element is ever as tall as the data: browsers cap element height at
- * ~17-33M px, and 20M rows x 22 px would be 440M px. Position is `topRow`, a
- * row index; a pool of row elements is reused; and the scrollbar is our own,
- * mapping thumb position linearly to `topRow`.
+ * Height of one row in pixels. Must match `h-[22px]` and `leading-[22px]` on the
+ * row element. Fixed sizes live in CSS classes, not inline styles, because
+ * Solid writes constant styles as a style="" attribute, which the production
+ * security policy blocks.
  */
+const ROW_HEIGHT = 22;
+/** Lines fetched per request. */
+const PAGE_SIZE = 200;
+/** Most pages kept in memory. Pages furthest from the view are dropped first. */
+const MAX_CACHED_PAGES = 50;
 
-// Keep in sync with h-[22px] / leading-[22px] on the row element. Constant
-// sizes live in classes, never in `style`: Solid compiles constant styles into
-// a style="" attribute, which the production CSP (style-src 'self') blocks.
-const ROW_H = 22;
-const PAGE = 200;
-const MAX_PAGES = 50;
+/** Pages of lines fetched for one opened file. */
+interface PageCache {
+  /** Which opened file these pages belong to (see `engine.generation`). */
+  generation: number;
+  pages: Map<number, RowView[]>;
+}
 
+/**
+ * The scrolling list of log lines.
+ *
+ * Browsers cap how tall an element can be (roughly 17 to 33 million pixels), and
+ * 20 million lines would need 440 million. So the position is kept as a line
+ * number, a small pool of row elements is reused, and the scrollbar is drawn
+ * here, mapping its position straight onto the line number.
+ */
 export default function LogGrid() {
   let viewport!: HTMLDivElement;
   let track!: HTMLDivElement;
   const [height, setHeight] = createSignal(600);
   const [topRow, setTopRow] = createSignal(0);
-  const [pages, setPages] = createSignal(new Map<number, RowView[]>());
-  const inFlight = new Set<number>();
+  const [cache, setCache] = createSignal<PageCache>({ generation: -1, pages: new Map() });
+  // Pages being fetched, for the current file only. Replaced on every open, so a
+  // fetch for an older file can never clear an entry belonging to a newer one.
+  let inFlight = new Set<number>();
+  const [loadError, setLoadError] = createSignal<string | null>(null);
 
-  const total = () => engine.info()?.rows ?? 0;
-  const visible = createMemo(() => Math.max(1, Math.floor(height() / ROW_H)));
-  const maxTop = () => Math.max(0, total() - visible());
-  const clamp = (r: number) => Math.min(Math.max(0, r), maxTop());
-  const first = () => Math.floor(topRow());
+  const totalRows = () => engine.info()?.rows ?? 0;
+  const visibleRows = createMemo(() => Math.max(1, Math.floor(height() / ROW_HEIGHT)));
+  const lastTopRow = () => Math.max(0, totalRows() - visibleRows());
+  const clamp = (row: number) => Math.min(Math.max(0, row), lastTopRow());
+  const firstShown = () => Math.floor(topRow());
 
-  // Reset on every newly opened file.
+  // Start fresh whenever a new file finishes opening.
   createEffect(
-    on(engine.generation, () => {
-      setPages(new Map());
-      inFlight.clear();
+    on(engine.generation, (generation) => {
+      setCache({ generation, pages: new Map() });
+      inFlight = new Set();
+      setLoadError(null);
       setTopRow(0);
     }),
   );
 
-  // Load the pages the viewport needs, plus one on each side.
+  // Fetch the pages the view needs, plus one page either side.
   createEffect(() => {
-    if (total() === 0) return;
-    const firstPage = Math.floor(first() / PAGE);
-    const lastPage = Math.floor((first() + visible()) / PAGE);
-    const gen = engine.generation();
-    for (let p = firstPage - 1; p <= lastPage + 1; p++) {
-      if (p < 0 || p * PAGE >= total() || pages().has(p) || inFlight.has(p)) continue;
-      inFlight.add(p);
-      fetchRows(p * PAGE, PAGE)
-        .then((rows) => {
-          if (gen !== engine.generation()) return;
-          setPages((old) => {
-            const next = new Map(old);
-            next.set(p, rows);
-            // Simple LRU: drop the pages furthest from the viewport.
-            if (next.size > MAX_PAGES) {
-              const keys = [...next.keys()].sort(
-                (a, b) => Math.abs(b - firstPage) - Math.abs(a - firstPage),
-              );
-              for (const k of keys.slice(0, next.size - MAX_PAGES)) next.delete(k);
-            }
-            return next;
-          });
+    if (totalRows() === 0) return;
+    const { generation, pages } = cache();
+    const fetching = inFlight;
+    const firstPage = Math.floor(firstShown() / PAGE_SIZE);
+    const lastPage = Math.floor((firstShown() + visibleRows()) / PAGE_SIZE);
+    for (let page = firstPage - 1; page <= lastPage + 1; page++) {
+      const exists = page >= 0 && page * PAGE_SIZE < totalRows();
+      if (!exists || pages.has(page) || fetching.has(page)) continue;
+      fetching.add(page);
+      fetchRows(page * PAGE_SIZE, PAGE_SIZE)
+        .then((rows) =>
+          // Merge into the latest cache, not the one this fetch started from:
+          // other pages may have arrived meanwhile.
+          setCache((latest) => {
+            if (latest.generation !== generation) return latest; // An older file.
+            const merged = new Map(latest.pages).set(page, rows);
+            dropFarPages(merged, Math.floor(firstShown() / PAGE_SIZE));
+            return { generation, pages: merged };
+          }),
+        )
+        .catch((err: unknown) => {
+          if (cache().generation !== generation) return;
+          setLoadError(err instanceof Error ? err.message : String(err));
         })
-        .finally(() => inFlight.delete(p));
+        .finally(() => fetching.delete(page));
     }
   });
 
-  const rowsInView = createMemo(() => {
-    const out: { row: number; view?: RowView }[] = [];
-    const start = first();
-    const end = Math.min(total(), start + visible() + 1);
-    for (let r = start; r < end; r++) {
-      out.push({ row: r, view: pages().get(Math.floor(r / PAGE))?.[r % PAGE] });
+  /** Lines currently in view, each with its text once its page has arrived. */
+  const shownRows = createMemo(() => {
+    const { pages } = cache();
+    const rows: { row: number; view?: RowView }[] = [];
+    const end = Math.min(totalRows(), firstShown() + visibleRows() + 1);
+    for (let row = firstShown(); row < end; row++) {
+      rows.push({ row, view: pages.get(Math.floor(row / PAGE_SIZE))?.[row % PAGE_SIZE] });
     }
-    return out;
+    return rows;
   });
 
   onMount(() => {
-    const ro = new ResizeObserver(() => setHeight(viewport.clientHeight));
-    ro.observe(viewport);
-    onCleanup(() => ro.disconnect());
+    const observer = new ResizeObserver(() => setHeight(viewport.clientHeight));
+    observer.observe(viewport);
+    onCleanup(() => observer.disconnect());
   });
 
-  const onWheel = (e: WheelEvent) => {
-    e.preventDefault();
-    const px = e.deltaMode === 1 ? e.deltaY * ROW_H : e.deltaMode === 2 ? e.deltaY * height() : e.deltaY;
-    setTopRow((t) => clamp(t + px / ROW_H));
+  /** Moves the view by the wheel or trackpad distance, converted to lines. */
+  const onWheel = (event: WheelEvent) => {
+    event.preventDefault();
+    const pixels =
+      event.deltaMode === 1
+        ? event.deltaY * ROW_HEIGHT
+        : event.deltaMode === 2
+          ? event.deltaY * height()
+          : event.deltaY;
+    setTopRow((row) => clamp(row + pixels / ROW_HEIGHT));
   };
 
-  const onKey = (e: KeyboardEvent) => {
-    const step: Record<string, number> = {
-      ArrowDown: 1, j: 1, ArrowUp: -1, k: -1,
-      PageDown: visible(), " ": visible(), PageUp: -visible(),
+  /** Moves the view with the keyboard: arrows, j/k, Page Up/Down, Space, Home, End. */
+  const onKey = (event: KeyboardEvent) => {
+    const steps: Record<string, number> = {
+      ArrowDown: 1,
+      j: 1,
+      ArrowUp: -1,
+      k: -1,
+      PageDown: visibleRows(),
+      " ": visibleRows(),
+      PageUp: -visibleRows(),
     };
-    if (e.key === "Home") setTopRow(0);
-    else if (e.key === "End") setTopRow(maxTop());
-    else if (e.key in step) setTopRow((t) => clamp(Math.floor(t) + step[e.key]!));
+    const step = steps[event.key];
+    if (event.key === "Home") setTopRow(0);
+    else if (event.key === "End") setTopRow(lastTopRow());
+    else if (step !== undefined) setTopRow((row) => clamp(Math.floor(row) + step));
     else return;
-    e.preventDefault();
+    event.preventDefault();
   };
 
-  // ---- custom scrollbar
-  const thumbH = () => {
-    const t = track?.clientHeight ?? height();
-    return Math.max(24, total() ? (t * visible()) / total() : t);
+  // ---- the scrollbar
+  /** Thumb height in pixels: proportional to the share of lines in view, 24 at least. */
+  const thumbHeight = () => {
+    const trackHeight = track?.clientHeight ?? height();
+    return Math.max(24, totalRows() ? (trackHeight * visibleRows()) / totalRows() : trackHeight);
   };
-  const thumbY = () => {
-    const free = (track?.clientHeight ?? height()) - thumbH();
-    return maxTop() ? (topRow() / maxTop()) * free : 0;
+  /** Thumb offset from the top of the track, in pixels. */
+  const thumbTop = () => {
+    const free = (track?.clientHeight ?? height()) - thumbHeight();
+    return lastTopRow() ? (topRow() / lastTopRow()) * free : 0;
   };
+  /** Moves the view so the thumb, held `grabOffset` pixels below its top, sits at `clientY`. */
   const dragTo = (clientY: number, grabOffset: number) => {
     const rect = track.getBoundingClientRect();
-    const free = rect.height - thumbH();
-    const frac = free > 0 ? (clientY - rect.top - grabOffset) / free : 0;
-    setTopRow(clamp(Math.round(frac * maxTop())));
+    const free = rect.height - thumbHeight();
+    const fraction = free > 0 ? (clientY - rect.top - grabOffset) / free : 0;
+    setTopRow(clamp(Math.round(fraction * lastTopRow())));
   };
-  const onThumbDown = (e: PointerEvent) => {
-    e.preventDefault();
-    const grab = e.clientY - (e.currentTarget as HTMLElement).getBoundingClientRect().top;
-    const move = (ev: PointerEvent) => dragTo(ev.clientY, grab);
-    const up = () => {
+  /** Starts dragging the thumb; follows the pointer until it is released. */
+  const onThumbDown = (event: PointerEvent) => {
+    event.preventDefault();
+    const grab = event.clientY - (event.currentTarget as HTMLElement).getBoundingClientRect().top;
+    const move = (e: PointerEvent) => dragTo(e.clientY, grab);
+    const release = () => {
       window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointerup", release);
     };
     window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+    window.addEventListener("pointerup", release);
   };
-  const onTrackDown = (e: PointerEvent) => {
-    if (e.target === track) dragTo(e.clientY, thumbH() / 2);
+  /** Jumps the view so the thumb centres where the track was clicked. */
+  const onTrackDown = (event: PointerEvent) => {
+    if (event.target === track) dragTo(event.clientY, thumbHeight() / 2);
   };
 
   return (
-    <div class="flex min-h-0 flex-1 overflow-hidden rounded-md border border-zinc-800 bg-zinc-900">
+    <div class="flex min-h-0 flex-1 flex-col gap-2">
+      <Show when={loadError()}>
+        <div
+          class="rounded-md border border-red-900 bg-red-950/40 px-3 py-2 text-sm
+            text-red-300"
+        >
+          Some lines could not be loaded: {loadError()}
+        </div>
+      </Show>
       <div
-        ref={viewport}
-        class="relative min-w-0 flex-1 overflow-hidden font-mono text-[12.5px] outline-none focus-visible:ring-1 focus-visible:ring-sky-600"
-        tabindex="0"
-        onWheel={onWheel}
-        onKeyDown={onKey}
-        aria-label={`Log rows, ${count(total())} total`}
-      >
-        <For each={rowsInView()}>
-          {(item, i) => (
-            <div
-              class="absolute right-0 left-0 flex h-[22px] whitespace-pre leading-[22px] hover:bg-zinc-800/60"
-              style={{ top: `${i() * ROW_H}px` }}
-            >
-              <span class="w-24 shrink-0 select-none pr-3 text-right text-zinc-600">
-                {item.row + 1}
-              </span>
-              <span class="truncate text-zinc-300" classList={{ "text-zinc-700": !item.view }}>
-                {item.view ? item.view.text : "…"}
-              </span>
-            </div>
-          )}
-        </For>
-      </div>
-      <div
-        ref={track}
-        class="relative w-3 shrink-0 border-l border-zinc-800 bg-zinc-950"
-        onPointerDown={onTrackDown}
+        class="flex min-h-0 flex-1 overflow-hidden rounded-md border border-zinc-800
+          bg-zinc-900"
       >
         <div
-          class="absolute right-0.5 left-0.5 cursor-grab rounded bg-zinc-600 hover:bg-zinc-500"
-          style={{ top: `${thumbY()}px`, height: `${thumbH()}px` }}
-          onPointerDown={onThumbDown}
-        />
+          ref={viewport}
+          class="relative min-w-0 flex-1 overflow-hidden font-mono text-[12.5px] outline-none
+            focus-visible:ring-1 focus-visible:ring-sky-600"
+          tabindex="0"
+          onWheel={onWheel}
+          onKeyDown={onKey}
+          aria-label={`Log lines, ${count(totalRows())} in total`}
+        >
+          <For each={shownRows()}>
+            {(item, i) => (
+              <div
+                class="absolute right-0 left-0 flex h-[22px] whitespace-pre leading-[22px]
+                  hover:bg-zinc-800/60"
+                style={{ top: `${i() * ROW_HEIGHT}px` }}
+              >
+                <span class="w-24 shrink-0 select-none pr-3 text-right text-zinc-600">
+                  {item.row + 1}
+                </span>
+                <span class="truncate text-zinc-300" classList={{ "text-zinc-700": !item.view }}>
+                  {item.view ? item.view.text : "…"}
+                </span>
+              </div>
+            )}
+          </For>
+        </div>
+        <div
+          ref={track}
+          class="relative w-3 shrink-0 border-l border-zinc-800 bg-zinc-950"
+          onPointerDown={onTrackDown}
+        >
+          <div
+            class="absolute right-0.5 left-0.5 cursor-grab rounded bg-zinc-600 hover:bg-zinc-500"
+            style={{ top: `${thumbTop()}px`, height: `${thumbHeight()}px` }}
+            onPointerDown={onThumbDown}
+          />
+        </div>
       </div>
     </div>
   );
+}
+
+/**
+ * Removes the pages furthest from `nearPage` until at most MAX_CACHED_PAGES
+ * remain. Changes `pages` in place.
+ */
+function dropFarPages(pages: Map<number, RowView[]>, nearPage: number): void {
+  if (pages.size <= MAX_CACHED_PAGES) return;
+  const byDistance = [...pages.keys()].sort(
+    (a, b) => Math.abs(b - nearPage) - Math.abs(a - nearPage),
+  );
+  for (const page of byDistance.slice(0, pages.size - MAX_CACHED_PAGES)) pages.delete(page);
 }

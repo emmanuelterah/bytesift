@@ -1,113 +1,157 @@
 /// <reference lib="webworker" />
 /**
- * Shard worker: owns one contiguous byte range of whole records, with its own
- * WASM instance. Shares no memory with any other worker (decision D1).
+ * A shard worker: indexes one slice of the file and reads lines from it.
+ * Each shard runs its own engine and shares no memory with other workers.
+ * This is an adapter: reading bytes is done here, deciding where records are
+ * is done by the engine.
  */
-import { Shard, nthRecord } from "../wasm/pkg/bytesift_wasm.js";
-import { instantiate } from "./wasm";
-import {
-  ROW_TEXT_LIMIT,
-  type ShardEvent,
-  type ShardRequest,
-} from "../protocol/messages";
+import { Shard, findRecords } from "../wasm/pkg/bytesift_wasm.js";
+import { startEngine } from "./wasm";
+import { ROW_TEXT_LIMIT, type ShardEvent, type ShardRequest } from "../protocol/messages";
 
-/** Read size per chunk. 8 shards x 4 MB keeps read buffers at 32 MB total. */
-const CHUNK = 4 * 1024 * 1024;
-/** First window when fetching a row; grows x4 until the record fits. */
-const ROW_WINDOW = 64 * 1024;
+/** Bytes read per chunk while indexing. 8 shards x 4 MB keeps buffers at 32 MB. */
+const CHUNK_BYTES = 4 * 1024 * 1024;
+/** Smallest read when fetching lines. */
+const MIN_WINDOW_BYTES = 64 * 1024;
+/**
+ * Largest read when fetching lines. Stops one enormous line (a crafted file,
+ * or one with no line breaks) from using unbounded memory. Lines longer than
+ * this are shown cut short.
+ */
+const MAX_WINDOW_BYTES = 16 * 1024 * 1024;
+/** Most bytes decoded per line: up to 4 bytes per character in UTF-8. */
+const MAX_DECODED_BYTES = ROW_TEXT_LIMIT * 4;
+/** How often indexing progress is reported, in milliseconds. */
+const PROGRESS_EVERY_MS = 100;
 
-let shard: Shard | null = null;
-let file: File | null = null;
-let rangeEnd = 0;
-let shardId = -1;
-let memory: WebAssembly.Memory | null = null;
+/** This shard's state once `init` has arrived. */
+interface ShardState {
+  id: number;
+  index: Shard;
+  file: File;
+  /** Byte just past the end of this shard's range. */
+  end: number;
+  averageRecordBytes: number;
+}
+
+let state: ShardState | null = null;
 const decoder = new TextDecoder("utf-8", { fatal: false });
 
-/** One cached window, so consecutive rows from one checkpoint cost one read. */
-let cache: { off: number; bytes: Uint8Array } | null = null;
+/** Sends `message` to the coordinator. */
+const send = (message: ShardEvent) => postMessage(message);
 
-const send = (msg: ShardEvent) => postMessage(msg);
-
-onmessage = async (e: MessageEvent<ShardRequest>) => {
-  const msg = e.data;
+/**
+ * Handles one request from the coordinator. Any failure is reported back as an
+ * `error` message carrying the request's id, so the coordinator never waits forever.
+ */
+onmessage = async (event: MessageEvent<ShardRequest>) => {
+  const request = event.data;
   try {
-    if (msg.type === "init") await indexRange(msg);
-    else if (msg.type === "rows") await fetchRows(msg.reqId, msg.localFrom, msg.count);
+    if (request.type === "init") {
+      await indexRange(request);
+    } else {
+      send({ type: "rows", reqId: request.reqId, rows: await readRows(request) });
+    }
   } catch (err) {
     send({
       type: "error",
-      shard: shardId,
-      reqId: msg.type === "rows" ? msg.reqId : undefined,
+      shard: state?.id ?? -1,
+      reqId: request.type === "rows" ? request.reqId : undefined,
       message: err instanceof Error ? err.message : String(err),
     });
   }
 };
 
-async function indexRange(msg: Extract<ShardRequest, { type: "init" }>) {
-  const exports = await instantiate(msg.module);
-  memory = exports.memory;
-  shardId = msg.shard;
-  file = msg.file;
-  rangeEnd = msg.end;
-  shard = new Shard(msg.start, msg.estimatedRecords);
+/**
+ * Starts the engine and indexes this shard's whole range, reading 4 MB at a time.
+ * Reports progress while reading and an `indexed` summary at the end.
+ */
+async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Promise<void> {
+  const engine = await startEngine(request.module);
+  const estimatedRecords = Math.ceil((request.end - request.start) / request.averageRecordBytes);
+  const index = new Shard(request.start, estimatedRecords);
+  state = {
+    id: request.shard,
+    index,
+    file: request.file,
+    end: request.end,
+    averageRecordBytes: request.averageRecordBytes,
+  };
 
   let lastReport = 0;
-  for (let pos = msg.start; pos < msg.end; pos += CHUNK) {
-    const stop = Math.min(pos + CHUNK, msg.end);
-    const bytes = new Uint8Array(await file.slice(pos, stop).arrayBuffer());
-    shard.push(bytes);
+  for (let pos = request.start; pos < request.end; pos += CHUNK_BYTES) {
+    const stop = Math.min(pos + CHUNK_BYTES, request.end);
+    index.push(new Uint8Array(await request.file.slice(pos, stop).arrayBuffer()));
     const now = performance.now();
-    if (now - lastReport > 100 || stop === msg.end) {
+    if (now - lastReport > PROGRESS_EVERY_MS || stop === request.end) {
       lastReport = now;
-      send({ type: "progress", shard: shardId, bytesDone: stop - msg.start });
+      send({ type: "progress", shard: request.shard, bytesDone: stop - request.start });
     }
   }
-  shard.finish();
+  index.finish();
   send({
     type: "indexed",
-    shard: shardId,
-    records: shard.recordCount(),
-    indexBytes: shard.indexBytes(),
-    wasmBytes: memory.buffer.byteLength,
+    shard: request.shard,
+    records: index.recordCount(),
+    indexBytes: index.indexBytes(),
+    wasmBytes: engine.memory.buffer.byteLength,
   });
 }
 
-async function readWindow(off: number, minLen: number): Promise<Uint8Array> {
-  if (cache && cache.off === off && (cache.bytes.length >= minLen || off + cache.bytes.length >= rangeEnd)) {
-    return cache.bytes;
+/**
+ * Reads `count` consecutive lines starting at shard-local line `localFrom`.
+ *
+ * Lines are stored back to back, so one read from the nearest saved position
+ * and one engine call cover the whole batch. The read is sized from the average
+ * line length and doubles only if the lines turn out longer. Returns fewer
+ * lines if the shard ends first.
+ */
+async function readRows(
+  request: Extract<ShardRequest, { type: "rows" }>,
+): Promise<{ text: string; truncated: boolean }[]> {
+  if (!state) throw new Error("This shard has not been given a file yet.");
+  const { index, file, end, averageRecordBytes } = state;
+  const location = index.locate(request.localFrom);
+  if (location.length < 2) return [];
+  const offset = location[0]!;
+  const skip = location[1]!;
+
+  const wanted = Math.ceil((skip + request.count) * averageRecordBytes * 1.25);
+  let windowBytes = Math.min(Math.max(wanted, MIN_WINDOW_BYTES), MAX_WINDOW_BYTES);
+  for (;;) {
+    const stop = Math.min(offset + windowBytes, end);
+    const bytes = new Uint8Array(await file.slice(offset, stop).arrayBuffer());
+    const reachedEnd = stop >= end;
+    const atLimit = windowBytes >= MAX_WINDOW_BYTES;
+    // At the size limit, accept a cut-off last line rather than read more.
+    const spans = findRecords(bytes, skip, request.count, reachedEnd || atLimit);
+    if (spans.length / 2 >= request.count || reachedEnd || atLimit) {
+      return decodeRows(bytes, spans, !reachedEnd);
+    }
+    windowBytes = Math.min(windowBytes * 2, MAX_WINDOW_BYTES);
   }
-  const stop = Math.min(off + minLen, rangeEnd);
-  const bytes = new Uint8Array(await file!.slice(off, stop).arrayBuffer());
-  cache = { off, bytes };
-  return bytes;
 }
 
-async function recordAt(localRow: number): Promise<Uint8Array | null> {
-  const loc = shard!.locate(localRow);
-  if (loc.length === 0) return null;
-  const off = loc[0]!;
-  const skip = loc[1]!;
-  for (let len = ROW_WINDOW; ; len *= 4) {
-    const buf = await readWindow(off, len);
-    const atEof = off + buf.length >= rangeEnd;
-    const rec = nthRecord(buf, skip, atEof);
-    if (rec) return rec;
-    if (atEof) return null;
-  }
-}
-
-async function fetchRows(reqId: number, localFrom: number, count: number) {
-  if (!shard) throw new Error("shard not initialized");
+/**
+ * Turns `[start, end, …]` positions in `bytes` into display text.
+ * A line is marked truncated if it is longer than the display limit, or if it
+ * runs to the end of `bytes` while more of the file follows (`moreAfter`).
+ */
+function decodeRows(
+  bytes: Uint8Array,
+  spans: Uint32Array,
+  moreAfter: boolean,
+): { text: string; truncated: boolean }[] {
   const rows: { text: string; truncated: boolean }[] = [];
-  for (let r = localFrom; r < localFrom + count; r++) {
-    const rec = await recordAt(r);
-    if (!rec) break;
-    // Decode at most ~4 bytes per character of the limit; cut the string after.
-    const head = rec.length > ROW_TEXT_LIMIT * 4 ? rec.subarray(0, ROW_TEXT_LIMIT * 4) : rec;
-    let text = decoder.decode(head);
-    const truncated = text.length > ROW_TEXT_LIMIT || head.length < rec.length;
+  for (let i = 0; i + 1 < spans.length; i += 2) {
+    const start = spans[i]!;
+    const end = spans[i + 1]!;
+    const cutByRead = moreAfter && end === bytes.length;
+    const decodeEnd = Math.min(end, start + MAX_DECODED_BYTES);
+    let text = decoder.decode(bytes.subarray(start, decodeEnd));
+    const tooLong = text.length > ROW_TEXT_LIMIT || decodeEnd < end;
     if (text.length > ROW_TEXT_LIMIT) text = text.slice(0, ROW_TEXT_LIMIT);
-    rows.push({ text, truncated });
+    rows.push({ text, truncated: tooLong || cutByRead });
   }
-  send({ type: "rows", reqId, rows });
+  return rows;
 }

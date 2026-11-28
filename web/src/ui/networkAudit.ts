@@ -1,42 +1,46 @@
+/**
+ * Counts network activity that could carry data off the page, so the stats bar
+ * can show the privacy promise live. Anyone can confirm the same count in the
+ * browser's developer tools.
+ *
+ * Counted from the moment the page finishes loading: every fetch, XHR or beacon
+ * call to any address, and every request of any kind to another site. Not
+ * counted: the app loading its own script and engine files, which happens after
+ * load and carries no log data.
+ *
+ * Requests made inside workers don't show up here, because each worker keeps its
+ * own record of requests. The page's security policy is what blocks those.
+ */
 import { createSignal } from "solid-js";
 
-/**
- * Counts network activity that could carry data out of the page, so the HUD
- * can show the zero-trust claim live (and users can confirm it in DevTools).
- *
- * Counted, from the moment the page finished loading:
- * - any fetch(), XMLHttpRequest or sendBeacon call, to any origin
- * - any request at all to another origin
- *
- * Not counted: the app lazily loading its own same-origin script and wasm
- * files (worker scripts start after the load event). Those carry no log data.
- *
- * Limits, stated plainly: requests made inside workers live on the workers'
- * own performance timelines and are not seen here. The CSP
- * (connect-src 'self', no third-party anything) is what blocks those, and the
- * only network call any worker makes is fetching our own .wasm at startup.
- */
-const [requestsSinceLoad, setRequests] = createSignal(0);
+/** Request types that can send data out. */
+const CAN_SEND_DATA = new Set(["fetch", "xmlhttprequest", "beacon"]);
 
-const DATA_CAPABLE = new Set(["fetch", "xmlhttprequest", "beacon"]);
-let armed = false;
-const arm = () => (armed = true);
-if (document.readyState === "complete") arm();
-else window.addEventListener("load", arm, { once: true });
+const [requestsSinceLoad, setRequestsSinceLoad] = createSignal(0);
+
+let counting = false;
+if (document.readyState === "complete") counting = true;
+else window.addEventListener("load", () => (counting = true), { once: true });
+
+/** Returns true if `entry` is a request that could carry data off the page. */
+function couldSendData(entry: PerformanceResourceTiming): boolean {
+  if (entry.name.startsWith("blob:") || entry.name.startsWith("data:")) return false;
+  const toAnotherSite = new URL(entry.name, location.href).origin !== location.origin;
+  return toAnotherSite || CAN_SEND_DATA.has(entry.initiatorType);
+}
 
 try {
   new PerformanceObserver((list) => {
-    if (!armed) return;
-    const n = list.getEntries().filter((e) => {
-      const r = e as PerformanceResourceTiming;
-      if (r.name.startsWith("blob:") || r.name.startsWith("data:")) return false;
-      const crossOrigin = new URL(r.name, location.href).origin !== location.origin;
-      return crossOrigin || DATA_CAPABLE.has(r.initiatorType);
-    }).length;
-    if (n) setRequests((c) => c + n);
+    if (!counting) return;
+    const found = list
+      .getEntries()
+      .filter((e) => couldSendData(e as PerformanceResourceTiming)).length;
+    if (found > 0) setRequestsSinceLoad((n) => n + found);
   }).observe({ type: "resource", buffered: false });
 } catch {
-  /* PerformanceObserver unsupported: leave at 0 */
+  // Browsers without resource timing can't count. The counter stays at 0, and the
+  // security policy still blocks outgoing requests.
 }
 
+/** Signal: requests since load that could carry data off the page. */
 export { requestsSinceLoad };
