@@ -1,0 +1,11 @@
+[package]
+name = "bytesift-core"
+description = "Pure-Rust log indexing and query engine behind bytesift"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+memchr.workspace = true
+
+[dev-dependencies]
