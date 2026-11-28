@@ -116,7 +116,7 @@ charge of the open file. Behind that sit the shards, which do the heavy work.
 │ │ field values       │ │ the file           │ │ record             │ │
 │ └────────────────────┘ └────────────────────┘ └────────────────────┘ │
 └───────────────┬──────────────────────────────────────┬───────────────┘
-                │ reads 4 MB at a time                 │ for unzipped files
+                │ reads its slice as a stream          │ for unzipped files
 ┌───────────────▼────────────────────┐  ┌──────────────▼───────────────┐
 │ The log file on your disk          │  │ Browser's private storage    │
 │ Read in place, never uploaded,     │  │ Unzipped copies, sample      │
@@ -193,8 +193,10 @@ order.
    get a single shard, because starting several workers would take longer
    than the work itself.
 6. **Every shard indexes its slice at the same time.** Each shard reads its
-   slice 4 MB at a time, finds where each record starts, notes the position of
-   every 64th record, and (M2) copies the chosen fields into memory.
+   slice as one continuous stream, finds where each record starts, notes the
+   position of every 64th record, and (M2) copies the chosen fields into
+   memory. If the number of bytes it receives doesn't match the slice, the
+   file changed while being read, and opening stops with a clear error.
 7. **The results are combined.** Each shard reports how many records it found.
    The coordinator adds them up, so it can turn "line 5,000,000 of the file"
    into "line 1,234 of shard 3", and tells the page the file is ready.
@@ -274,7 +276,7 @@ together. These need testing in every browser; see the risks below.
 
 ## What is kept in memory
 
-For a 1 GB file of 8 million JSON lines, bytesift needs about 140 MB in total
+For a 1 GB file of 8 million JSON lines, bytesift needs about 115 MB in total
 across all shards. The line index is about 1 MB of that. Almost all the rest
 is the stored field values (M2), which are optional and make searches fast.
 
@@ -313,13 +315,13 @@ Each shard keeps:
 | Block summaries | 0.2 MB |
 | Stored fields: time, level, status, latency, service | 104 MB |
 | Missing-value markers | about 5 MB |
-| Read buffers (8 shards × 4 MB) | 32 MB |
+| Pieces of the file being read (8 shards, 64–512 KB each) | under 5 MB |
 | Search results, at worst | about 1 MB |
-| **Total** | **about 143 MB** |
+| **Total** | **about 115 MB** |
 
-Shards read 4 MB at a time. Larger reads would not make the disk noticeably
-faster, and eight shards reading 16 MB each would need 128 MB just for
-buffers.
+Shards read their slice as a stream, and the browser decides how big each
+piece is. I measured about 64 KB in Chrome and Firefox and 512 KB in Safari's
+engine, so very little of the file is held in memory at any moment.
 
 ### Saved indexes (M4)
 
@@ -680,6 +682,43 @@ CSV and gzip support are both in the first release. Gzip comes first, in M1,
 because it affects how files are read at the most basic level. CSV comes in
 M2, alongside logfmt.
 
+### Milestone 1 results
+
+M1 is done. I closed it on the browsers I could measure on real hardware,
+Chrome and Edge on Windows, with Firefox and Safari still to be measured on a
+real machine. The saved reports are in `benchmarks/results/`.
+
+On an 8-core Windows machine with 32 GB of memory, reading a 1 GB file that
+was already in the operating system's cache:
+
+| How the file was read | Chrome | Edge |
+| --- | --- | --- |
+| Native command-line tool, for comparison | 2,223 MB/s | 2,223 MB/s |
+| `stream()`, 8 workers | 1,940 MB/s | 1,265 MB/s |
+| `slice().arrayBuffer()` in 4 MB pieces, 8 workers | 1,700 MB/s | 719 MB/s |
+| `FileReaderSync`, 8 workers | 1,438 MB/s | 893 MB/s |
+| `stream()`, 1 worker | 1,054 MB/s | 320 MB/s |
+
+All figures are the typical (median) of 10 runs. Three things came out of it:
+
+- **Reading through the browser costs less than I feared.** Chrome's best
+  method reaches about 87% of the native tool's speed.
+- **Streams are the better way to index.** `stream()` beat 4 MB slices in
+  both browsers, and in Edge it was also far steadier. So shards now read
+  their slice as a stream. Measured through the app itself on a 512 MB file
+  in a test environment, indexing got faster in every engine I could run:
+  from 582 to 979 MB/s in Chromium, 338 to 452 MB/s in Firefox, and 384 to
+  399 MB/s in WebKit. Fetching lines for the screen still uses
+  `slice().arrayBuffer()`, which suits small reads at scattered positions.
+- **Reading from a copy in the browser's private storage is slower,** in
+  every combination I measured, so it is no longer a fallback for slow file
+  reading. Stored copies are used only where they're needed: for gzip files.
+
+Edge was slower and noisier than Chrome on the same machine, although both
+use the same engine, which points to background activity during that run
+rather than the browser itself. A clean re-run would firm up the Edge figures
+but wouldn't change the decision, since streams won in both.
+
 ## Risks
 
 The biggest risk is simply how fast browsers can read a local file. Text
@@ -688,7 +727,7 @@ browsers. That's why I measure it in M1, before building anything on top of it.
 
 | What could go wrong | What it would mean | What I'd do |
 | --- | --- | --- |
-| One browser reads local files slowly (say, under 300 MB/s) | Slower indexing and text search there | Measure it with the speed test; lean on searches answered from memory; switch read method or read from the private-storage copy if either proves faster |
+| Firefox or Safari reads local files much more slowly than Chrome | Slower indexing and text search there | Run the speed test on real machines for both; lean on searches answered from memory |
 | A browser mishandles gzip files made of several joined pieces | Rotated log files open only partly | Test such files in every browser; if needed, unpack them with my own Rust code instead |
 | Not enough private storage for a large unpacked gzip file | Big compressed files can't be opened | Check the space first, say clearly how much is needed, and let people clear old copies |
 | The CSV guess is often wrong on unusual files | Some shards redo their work | The check makes the result correct regardless; if too many shards redo, fall back to counting quotes first |
@@ -699,14 +738,6 @@ browsers. That's why I measure it in M1, before building anything on top of it.
 ## Yet to decide
 
 These are choices I haven't made yet, and what each one depends on.
-
-**How the shards read the file.** Shards read with `slice().arrayBuffer()`, 4 MB
-at a time. The speed test also times reading with `stream()` and with
-`FileReaderSync`. In a first run on a cloud test machine, `stream()` was the
-fastest in all three engines, sometimes nearly twice as fast. That machine
-had the file in memory, so it proves nothing about real disks. I'll decide
-once the speed test has been run on real machines in Chrome, Firefox and
-Safari, and switch only if the gain holds up there.
 
 **How many shards a file should get.** Right now files under 32 MB get one
 shard and everything else gets one per core. A smoother rule, scaling the

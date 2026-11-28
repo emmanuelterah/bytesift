@@ -14,9 +14,9 @@ test page measures exactly that, and it's the check that closes milestone 1.
 It reads the whole file in three different ways that browsers offer workers:
 
 - `slice-arrayBuffer`: one piece at a time with `file.slice().arrayBuffer()`,
-  which is what bytesift's shards do today;
+  which is how bytesift fetches lines for the screen;
 - `stream`: one continuous stream with `file.stream()`, in pieces the browser
-  chooses;
+  chooses, which is how bytesift's shards index a file;
 - `filereadersync`: one piece at a time with the older `FileReaderSync`.
 
 Each method is timed with one worker and with one worker per CPU core. It is
@@ -69,6 +69,13 @@ built from a git checkout, the commit shows as "unknown".
 Safari only runs on macOS, so the Safari numbers need a Mac. The WebKit engine
 that testing tools provide on Windows and Linux is close to Safari but not the
 same, so its results can't stand in for Safari's.
+
+## Results so far
+
+The first results, from Chrome and Edge on an 8-core Windows machine, are in
+`results/`, and the "Milestone 1 results" section of `docs/ARCHITECTURE.md`
+explains what they showed. Firefox and Safari still need runs on real
+machines; their reports are welcome.
 
 ## Folders
 

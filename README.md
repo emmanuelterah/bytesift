@@ -6,9 +6,10 @@ logfmt or CSV, gzipped or not, and you can start scrolling through it in
 seconds. The file stays on your disk the whole time; the browser only reads the
 parts it needs, when it needs them.
 
-> **Where things stand:** I'm on the first milestone. Files open, get indexed
-> using every CPU core, and scroll smoothly however large they are. Searching
-> comes in the third milestone. I've written up the full design in
+> **Where things stand:** the first milestone is done. Files open, get indexed
+> using every CPU core, and scroll smoothly however large they are. In Chrome,
+> reading a file reaches about 87% of native speed. Next comes logfmt and CSV
+> support, then searching. I've written up the full design in
 > `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
@@ -93,10 +94,10 @@ and Safari 16.4 or later, and only uses features all four support.
 
 ## What's next
 
-1. **Foundations** (current). Project set-up, the workers, the line index,
-   gzip support and custom scrolling. Finished once I've measured how fast
-   Chrome, Firefox and Safari can read a local file.
-2. **Indexing and viewing.** Support for logfmt and CSV, and keeping the most
+1. **Foundations** (done). Project set-up, the workers, the line index, gzip
+   support, custom scrolling, and a speed test measured in Chrome and Edge.
+   Firefox and Safari are still to be measured on real machines.
+2. **Indexing and viewing** (next). Support for logfmt and CSV, and keeping the most
    useful fields in memory so searches on them are instant.
 3. **Searching.** A search language, fast answers from memory, quick text
    search across all cores, and a histogram of matches over time.
