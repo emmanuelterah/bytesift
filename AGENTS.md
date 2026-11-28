@@ -1,9 +1,14 @@
 # Working on bytesift with a coding agent
 
-This file is for coding agents (Claude Code and similar) and the people
-directing them. It says where things are, how to check your work, and what
-must never break. The binding rules are in `CONTRIBUTING.md`; this file doesn't
-replace them, it points the way.
+This file is for coding agents (Codex, Cursor, Copilot, Claude Code and
+others) and the people directing them. It says where things are, how to check
+your work, and what must never break. The binding rules are in
+`CONTRIBUTING.md`; this file doesn't replace them, it points the way.
+
+This is the one agent guide for the project, read directly by most coding
+tools. Claude Code reads it on its own when no `CLAUDE.md` exists. If you keep
+a personal `CLAUDE.md` (git ignores it), add the line `@AGENTS.md` to it so
+Claude Code follows this guide too.
 
 bytesift is a browser-based log analyzer. A Rust engine, compiled to
 WebAssembly, indexes multi-gigabyte log files in parallel workers. The file
