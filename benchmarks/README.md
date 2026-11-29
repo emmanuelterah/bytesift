@@ -70,12 +70,85 @@ Safari only runs on macOS, so the Safari numbers need a Mac. The WebKit engine
 that testing tools provide on Windows and Linux is close to Safari but not the
 same, so its results can't stand in for Safari's.
 
+## The scroll test
+
+Milestone 2 ends when a 2 GB file scrolls smoothly. The scroll test checks
+that in the real log view, with the real file, so it measures what you would
+feel rather than a stand-in. It's the **Scroll test** button above the log
+view, available once a file's fields have been read.
+
+It takes about 16 seconds and touches nothing but the view:
+
+1. **One second idle,** to learn how often your display draws a frame:
+   16.7 ms at 60 Hz, 8.3 ms at 120 Hz.
+2. **Steady scrolling** for five seconds, two rows a frame, like a mouse
+   wheel, starting a quarter of the way into the file.
+3. **Fast scrolling** for five seconds, forty rows a frame, like a hard fling
+   on a trackpad. This asks for a new page of rows every few frames.
+4. **Jumping** for five seconds to a new random place every quarter of a
+   second, like dragging the scrollbar, timing how long each jump's rows take
+   to appear. The places come from a fixed seed, so every run jumps alike.
+
+It records the time between every pair of frames, and separately the time
+bytesift itself spends in each frame. Whatever is left of a frame is the
+browser restyling, laying out and painting, so a slow report says whose time
+it was.
+
+### What counts as smooth
+
+I set these before measuring anything:
+
+- **Steady and fast scrolling:** 95% of frames take no longer than 1.25 of
+  your display's frame interval, which is 20.8 ms at 60 Hz.
+- **Jumps:** for 95% of jumps, the rows appear within 100 ms.
+
+Opening time and memory are reported but not graded here; the memory budget
+is still under "Yet to decide" in `docs/ARCHITECTURE.md`.
+
+### Running it
+
+1. Make the 2 GB test file:
+
+   ```sh
+   cargo run --release -p bytesift-gen -- --size-mb 2048 --seed 42 \
+     --out benchmarks/data/2g.jsonl
+   ```
+
+2. Build and serve the app (`npm run wasm && npm run build && npm run
+   preview` in `web/`), open it, and open the file.
+3. Wait until the **Stored fields** figure shows a size instead of
+   "reading", then press **Scroll test** and leave the mouse alone until it
+   finishes. Keep the window at the size you normally use; a taller window
+   draws more rows.
+4. Save the results and move the file into `results/`. Repeat in each
+   browser.
+
+The saved file records the browser, the number of cores and the screen size,
+the file's size, format and number of rows (never its name or contents), how
+long opening and reading fields took, memory, every phase's frame times, the
+jump times, and the verdict.
+
+### In testing tools
+
+The automated browsers that testing tools run, which draw off screen, aren't
+fair judges of smoothness. In a two-core Linux test machine, headless Chromium
+and Firefox passed easily. Headless WebKit didn't: about 26 ms per frame at the
+95th percentile while scrolling steadily. Its report showed bytesift's own
+work at 1 ms per frame and the rest going to WebKit painting text in software,
+which Safari on a Mac doesn't do. So, as with the speed test, only Safari on a
+Mac can answer for Safari.
+
+One real fix came out of it. The log view rebuilt every visible row on every
+frame of scrolling; it now keeps one set of row elements and only changes what
+they show. That brought headless WebKit's fast scrolling from 36 ms to 24 ms
+per frame at the 95th percentile.
+
 ## Results so far
 
-The first results, from Chrome and Edge on an 8-core Windows machine, are in
-`results/`, and the "Milestone 1 results" section of `docs/ARCHITECTURE.md`
-explains what they showed. Firefox and Safari still need runs on real
-machines; their reports are welcome.
+The speed test's first results, from Chrome and Edge on an 8-core Windows
+machine, are in `results/`, and the "Milestone 1 results" section of
+`docs/ARCHITECTURE.md` explains what they showed. Firefox and Safari still
+need runs on real machines; their reports are welcome.
 
 ## Folders
 

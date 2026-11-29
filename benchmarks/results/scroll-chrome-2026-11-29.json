@@ -1,0 +1,81 @@
+{
+  "schema": "bytesift.scroll-test/1",
+  "recordedAt": "2026-11-29T07:59:31.486Z",
+  "commit": "be305f0",
+  "environment": {
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+    "logicalCores": 8,
+    "deviceMemoryGB": 32,
+    "screen": {
+      "width": 1280,
+      "height": 720,
+      "pixelRatio": 1.5
+    }
+  },
+  "file": {
+    "bytes": 2147483708,
+    "format": "jsonl",
+    "rows": 11928721,
+    "shards": 8,
+    "keptFields": 7
+  },
+  "opening": {
+    "indexMs": 1147,
+    "fieldsMs": 4403
+  },
+  "memory": {
+    "fieldBytes": 191058368,
+    "wasmBytes": 221249536,
+    "jsHeapBytes": 11581167
+  },
+  "measurement": {
+    "frameIntervalMs": 16.7,
+    "smoothLimitMs": 20.9,
+    "fillLimitMs": 100,
+    "phases": [
+      {
+        "name": "steady",
+        "frames": 301,
+        "medianMs": 16.7,
+        "p95Ms": 17,
+        "p99Ms": 17.1,
+        "maxMs": 17.2,
+        "slowFrames": 0,
+        "updateMedianMs": 0.3,
+        "updateP95Ms": 0.5
+      },
+      {
+        "name": "fling",
+        "frames": 301,
+        "medianMs": 16.7,
+        "p95Ms": 17.1,
+        "p99Ms": 17.1,
+        "maxMs": 17.2,
+        "slowFrames": 0,
+        "updateMedianMs": 0.3,
+        "updateP95Ms": 0.5
+      },
+      {
+        "name": "jumps",
+        "frames": 301,
+        "medianMs": 16.7,
+        "p95Ms": 17,
+        "p99Ms": 17.1,
+        "maxMs": 17.2,
+        "slowFrames": 0,
+        "updateMedianMs": 0,
+        "updateP95Ms": 0.3
+      }
+    ],
+    "jumps": {
+      "jumps": 20,
+      "fillMedianMs": 16.8,
+      "fillP95Ms": 17.1,
+      "unfilled": 0
+    },
+    "verdict": {
+      "smooth": true,
+      "failures": []
+    }
+  }
+}
