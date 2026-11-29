@@ -6,6 +6,7 @@
  */
 import {
   checkSearch,
+  histogramBuckets,
   searchNarrows,
   surveyFields,
   csvHeaderEnd,
@@ -21,6 +22,7 @@ import {
   KEPT_SEARCHES,
   MAX_ROWS_PER_REQUEST,
   type SearchResult,
+  type HistogramView,
   type Candidate,
   type FieldSpec,
   type Format,
@@ -58,9 +60,12 @@ interface ShardRows {
   localRows: number[];
 }
 
-/** A row request awaiting a shard's reply. */
-interface PendingRows {
-  resolve: (rows: ShardRows) => void;
+/** A shard's reply to a request with a `reqId`. */
+type ShardReply = Extract<ShardEvent, { type: "rows" | "timeRange" | "histogram" }>;
+
+/** A request awaiting a shard's reply. */
+interface PendingReply {
+  resolve: (reply: ShardReply) => void;
   reject: (error: Error) => void;
 }
 
@@ -72,7 +77,7 @@ interface ShardHandle {
   /** Whole-file row number of this shard's first record. */
   firstRow: number;
   /** Unanswered row requests, by id. */
-  pending: Map<number, PendingRows>;
+  pending: Map<number, PendingReply>;
   /** Receives this shard's second-pass messages, once they are asked for. */
   onFields?: (message: FieldsMessage) => void;
   /** Receives this shard's search messages, once a search is asked for. */
@@ -132,6 +137,10 @@ interface Session {
   header: string | null;
   /** The field `@ts` stands for: the timestamp the automatic choice picks. */
   timestamp: string | null;
+  /** The field run whose values every shard has stored; 0 until then. */
+  fieldsStored: number;
+  /** The kept timestamp's first and last time, for a field run. */
+  timeRange: { run: number; range: [number, number] | null } | null;
   /** The search whose messages are passed on; 0 if none. */
   searchRun: number;
   /** Finished searches, oldest first, at most {@link KEPT_SEARCHES}. */
@@ -173,6 +182,9 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
       send({ type: "rows", id: request.id, from: request.from, rows });
     } else if (request.type === "search") {
       search(request.id, request.text);
+    } else if (request.type === "histogram") {
+      const reply = await histogramOf(request.buckets, request.search);
+      send({ type: "histogram", id: request.id, ...reply });
     } else {
       closeSession();
     }
@@ -202,6 +214,8 @@ async function open(original: File): Promise<OpenedInfo> {
     format: "text",
     header: null,
     timestamp: null,
+    fieldsStored: 0,
+    timeRange: null,
     searchRun: 0,
     searches: [],
   };
@@ -325,6 +339,7 @@ function storeFields(openId: number, kept: number[]): { run: number; kept: numbe
       } else {
         stored[i] = message;
         if (stored.filter(Boolean).length < shards.length) return;
+        current.fieldsStored = run;
         send({
           type: "fieldsReady",
           openId,
@@ -583,7 +598,11 @@ function indexSlices(
               message.type === "searchFailed"
             ) {
               shard.onSearch?.(message);
-            } else if (message.type === "rows") {
+            } else if (
+              message.type === "rows" ||
+              message.type === "timeRange" ||
+              message.type === "histogram"
+            ) {
               shard.pending.get(message.reqId)?.resolve(message);
               shard.pending.delete(message.reqId);
             } else if (message.reqId !== undefined) {
@@ -669,13 +688,93 @@ function shardHolding(current: Session, row: number): ShardHandle {
 }
 
 /** One message for the whole batch; with `search`, positions count its matches. */
-function askShard(shard: ShardHandle, localFrom: number, count: number, search?: number) {
-  return new Promise<ShardRows>((resolve, reject) => {
+async function askShard(shard: ShardHandle, localFrom: number, count: number, search?: number) {
+  const reply = await call(shard, (reqId) => ({ type: "rows", reqId, localFrom, count, search }));
+  if (reply.type !== "rows") throw new Error("A shard replied with something other than rows.");
+  return reply as ShardRows;
+}
+
+/** Sends `shard` the request `make` builds around a fresh request number. */
+function call(shard: ShardHandle, make: (reqId: number) => ShardRequest): Promise<ShardReply> {
+  return new Promise<ShardReply>((resolve, reject) => {
     const reqId = nextShardRequestId++;
     shard.pending.set(reqId, { resolve, reject });
-    const request: ShardRequest = { type: "rows", reqId, localFrom, count, search };
-    shard.worker.postMessage(request);
+    shard.worker.postMessage(make(reqId));
   });
+}
+
+/**
+ * Rows over time in at most `buckets` round buckets spanning the file's
+ * kept times: every row, or with `search`, a kept run, its matches. Each
+ * shard counts its own rows, from memory. Unavailable, with the reason, if
+ * the file has no timestamp field, it isn't kept, or fields are still being
+ * stored.
+ */
+async function histogramOf(
+  buckets: number,
+  search?: number,
+): Promise<{ histogram: HistogramView | null; unavailable?: string }> {
+  const current = session;
+  if (!current?.ready) return { histogram: null, unavailable: "No file is open." };
+  const timestamp = current.timestamp;
+  if (!timestamp) return { histogram: null, unavailable: "This file has no timestamp field." };
+  const run = current.fieldsRun;
+  if (current.fieldsStored !== run) {
+    return { histogram: null, unavailable: "Waiting for the kept fields." };
+  }
+  const header = current.header;
+  if (current.timeRange?.run !== run) {
+    const ranges = await Promise.all(
+      current.shards.map((shard) =>
+        call(shard, (reqId) => ({ type: "timeRange", reqId, timestamp, header })),
+      ),
+    );
+    let range: [number, number] | null = null;
+    for (const reply of ranges) {
+      if (reply.type !== "timeRange" || reply.range.length < 2) continue;
+      const [lo, hi] = [reply.range[0]!, reply.range[1]!];
+      range = range ? [Math.min(range[0], lo), Math.max(range[1], hi)] : [lo, hi];
+    }
+    current.timeRange = { run, range };
+  }
+  const range = current.timeRange.range;
+  if (!range) {
+    const unavailable = `The timestamp field, ${timestamp}, isn't kept in memory, or has no times.`;
+    return { histogram: null, unavailable };
+  }
+  const [start, width, count] = Array.from(histogramBuckets(range[0], range[1], buckets));
+  const replies = await Promise.all(
+    current.shards.map((shard) =>
+      call(shard, (reqId) => ({
+        type: "histogram",
+        reqId,
+        timestamp,
+        header,
+        search,
+        start: start!,
+        width: width!,
+        count: count!,
+      })),
+    ),
+  );
+  const n = count!;
+  const view: HistogramView = {
+    start: start!,
+    width: width!,
+    counts: new Array<number>(n).fill(0),
+    errors: new Array<number>(n).fill(0),
+    untimed: 0,
+  };
+  for (const reply of replies) {
+    if (reply.type !== "histogram") continue;
+    const v = reply.values;
+    for (let b = 0; b < n; b++) {
+      view.counts[b]! += v[b] ?? 0;
+      view.errors[b]! += v[n + b] ?? 0;
+    }
+    view.untimed += v[2 * n] ?? 0;
+  }
+  return { histogram: view };
 }
 
 /**

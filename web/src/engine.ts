@@ -7,6 +7,7 @@ import { createSignal } from "solid-js";
 import type {
   Candidate,
   FieldsReady,
+  HistogramView,
   OpenedInfo,
   RowView,
   SearchResult,
@@ -158,6 +159,9 @@ worker.onmessage = (event: MessageEvent<UiEvent>) => {
     case "rows":
       settle(message.id, message.rows);
       break;
+    case "histogram":
+      settle(message.id, { histogram: message.histogram, unavailable: message.unavailable });
+      break;
     case "searchStarted":
       settle(message.id, null);
       if (message.id !== latestSearchId) break;
@@ -285,6 +289,20 @@ export async function openFile(file: File): Promise<void> {
  */
 export function fetchRows(from: number, count: number, search?: number): Promise<RowView[]> {
   return send<RowView[]>({ type: "rows", from, count, search });
+}
+
+/** A histogram, or why there isn't one. */
+export interface HistogramReply {
+  histogram: HistogramView | null;
+  unavailable?: string;
+}
+
+/**
+ * Rows over time in at most `buckets` buckets: every row, or with `search`,
+ * a finished search's matches.
+ */
+export function fetchHistogram(buckets: number, search?: number): Promise<HistogramReply> {
+  return send<HistogramReply>({ type: "histogram", buckets, search });
 }
 
 /** The text of the newest search, for placing its mistake. */

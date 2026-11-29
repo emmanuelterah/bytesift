@@ -56,6 +56,20 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
       searchRun = 0;
       state?.index.stopSearch();
       state?.index.keepSearches(Uint32Array.from(request.keep));
+    } else if (request.type === "timeRange") {
+      const range = state!.index.timeRange(request.timestamp, request.header ?? undefined);
+      send({ type: "timeRange", reqId: request.reqId, range: Array.from(range) });
+    } else if (request.type === "histogram") {
+      const { timestamp, header, search, start, width, count } = request;
+      const values = state!.index.histogram(
+        timestamp,
+        header ?? undefined,
+        search,
+        start,
+        width,
+        count,
+      );
+      send({ type: "histogram", reqId: request.reqId, values: Array.from(values) });
     } else if (request.search !== undefined) {
       send({ type: "rows", reqId: request.reqId, ...(await readMatches(request, request.search)) });
     } else {
@@ -72,7 +86,7 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
     send({
       type: "error",
       shard: state?.id ?? -1,
-      reqId: request.type === "rows" ? request.reqId : undefined,
+      reqId: "reqId" in request ? request.reqId : undefined,
       message: err instanceof Error ? err.message : String(err),
     });
   }

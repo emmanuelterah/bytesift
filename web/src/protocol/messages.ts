@@ -72,6 +72,11 @@ export type UiRequest =
    */
   | { id: number; type: "search"; text: string }
   /**
+   * Rows over time in at most `buckets` buckets: every row, or with `search`,
+   * a finished run, its matches. Replies with `histogram`.
+   */
+  | { id: number; type: "histogram"; buckets: number; search?: number }
+  /**
    * Keep these fields instead, as indexes into {@link OpenedInfo.candidates}.
    * The reply is `fieldsStarted`; fields that can't be kept are refused.
    */
@@ -145,6 +150,20 @@ export interface SearchResult {
   reused: boolean;
 }
 
+/** Rows per stretch of time, from the kept timestamp field. */
+export interface HistogramView {
+  /** The first bucket's start, in milliseconds since 1970 (UTC). */
+  start: number;
+  /** Milliseconds per bucket. */
+  width: number;
+  /** Rows in each bucket. */
+  counts: number[];
+  /** Of those, rows at level error or fatal. */
+  errors: number[];
+  /** Rows counted that have no kept time. */
+  untimed: number;
+}
+
 /** A reply carrying a request `id`, or progress. */
 export type UiEvent =
   | {
@@ -173,6 +192,8 @@ export type UiEvent =
   | { type: "fieldsFailed"; openId: number; run: number; message: string }
   | { type: "rows"; id: number; from: number; rows: RowView[] }
   /** Search messages carry the search's `run`; a newer run replaces older ones. */
+  /** `unavailable` says why there is no histogram, such as no kept timestamp. */
+  | { type: "histogram"; id: number; histogram: HistogramView | null; unavailable?: string }
   | { type: "searchStarted"; id: number; run: number; standard: string }
   | { type: "searchCleared"; id: number }
   /** A mistake in the search, at `[start, end)` in UTF-16 code units. */
@@ -216,6 +237,19 @@ export type ShardRequest =
     }
   /** Stop any unfinished search, keeping the finished runs in `keep`. */
   | { type: "stopSearch"; keep: number[] }
+  /** The kept timestamp field's first and last time. */
+  | { type: "timeRange"; reqId: number; timestamp: string; header: string | null }
+  /** Rows, or a finished search's matches, counted in `count` buckets of `width` ms. */
+  | {
+      type: "histogram";
+      reqId: number;
+      timestamp: string;
+      header: string | null;
+      search?: number;
+      start: number;
+      width: number;
+      count: number;
+    }
   /**
    * Read the range again and store these fields, replacing any stored. A
    * newer request stops an older one; messages carry the request's `run`.
@@ -251,6 +285,10 @@ export type ShardEvent =
   | { type: "fieldsFailed"; shard: number; run: number; message: string }
   /** `localRows` are each row's shard-local number. */
   | { type: "rows"; reqId: number; rows: ShardRow[]; localRows: number[] }
+  /** `[first, last]` in milliseconds, or empty if there are no kept times. */
+  | { type: "timeRange"; reqId: number; range: number[] }
+  /** The counts, then the error counts, then the rows with no time. */
+  | { type: "histogram"; reqId: number; values: number[] }
   | { type: "searchProgress"; shard: number; run: number; bytesDone: number; bytesTotal: number }
   | {
       type: "searchDone";
