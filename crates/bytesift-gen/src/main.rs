@@ -1,6 +1,6 @@
-//! `bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv] [--out FILE]`
+//! `bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv|logfmt] [--out FILE]`
 //!
-//! Writes sample logs (JSON lines unless `--format csv`) to FILE, or to
+//! Writes sample logs (JSON lines unless `--format` says otherwise) to FILE, or to
 //! standard output.
 
 use bytesift_gen::OutputFormat;
@@ -10,7 +10,7 @@ use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
 const USAGE: &str =
-    "usage: bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv] [--out FILE]";
+    "usage: bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv|logfmt] [--out FILE]";
 
 /// Settings from the command line.
 struct Options {
@@ -87,6 +87,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, GenE
                 options.format = match value.as_str() {
                     "jsonl" => OutputFormat::Jsonl,
                     "csv" => OutputFormat::Csv,
+                    "logfmt" => OutputFormat::Logfmt,
                     _ => return Err(GenError::Usage(format!("unknown format {value}"))),
                 }
             }

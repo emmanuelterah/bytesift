@@ -66,6 +66,8 @@ const ERROR_MESSAGES: [&str; 3] = [
 const AVERAGE_LINE_BYTES: u64 = 180;
 /// As [`AVERAGE_LINE_BYTES`]; about half, since CSV repeats no keys.
 const AVERAGE_CSV_RECORD_BYTES: u64 = 95;
+/// As [`AVERAGE_LINE_BYTES`]; logfmt drops JSON's quotes around keys.
+const AVERAGE_LOGFMT_RECORD_BYTES: u64 = 150;
 
 /// What the generator writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,9 @@ pub enum OutputFormat {
     /// CSV with a header. About 2% of messages span several lines and some
     /// hold commas and escaped quotes, as real exports do.
     Csv,
+    /// logfmt. About 3% of messages hold escaped quotes, and about 2% of
+    /// records end with a bare `retry` key, which logfmt reads as true.
+    Logfmt,
 }
 
 /// Written before the first CSV record.
@@ -95,11 +100,13 @@ pub fn generate<W: Write>(
     out: &mut W,
 ) -> io::Result<u64> {
     let mut rng = SplitMix64::new(seed);
-    // The CSV-only choices use their own generator, so events match JSONL's.
+    // Choices of one format use their own generator, so events match JSONL's.
     let mut csv_rng = SplitMix64::new(seed ^ 0xC5F0_0000_0000_0001);
+    let mut logfmt_rng = SplitMix64::new(seed ^ 0x106F_0000_0000_0001);
     let average = match format {
         OutputFormat::Jsonl => AVERAGE_LINE_BYTES,
         OutputFormat::Csv => AVERAGE_CSV_RECORD_BYTES,
+        OutputFormat::Logfmt => AVERAGE_LOGFMT_RECORD_BYTES,
     };
     let expected_lines = (target_bytes / average).max(1);
     let step_ms = WINDOW_MS as f64 / expected_lines as f64;
@@ -117,6 +124,7 @@ pub fn generate<W: Write>(
         match format {
             OutputFormat::Jsonl => write_jsonl(&event, &mut line),
             OutputFormat::Csv => write_csv(&event, &mut csv_rng, &mut line),
+            OutputFormat::Logfmt => write_logfmt(&event, &mut logfmt_rng, &mut line),
         }
         out.write_all(line.as_bytes())?;
         written += line.len() as u64;
@@ -223,6 +231,37 @@ fn write_csv(event: &Event, rng: &mut SplitMix64, line: &mut String) {
     } else {
         let _ = writeln!(line, "{}", event.message);
     }
+}
+
+/// Appends `event` as one logfmt record. `rng` decides about 3% of messages
+/// with escaped quotes and about 2% of records with a bare `retry` key.
+fn write_logfmt(event: &Event, rng: &mut SplitMix64, line: &mut String) {
+    // Writing to a String cannot fail.
+    let _ = write!(
+        line,
+        "ts={} level={} service={} status={} latency_ms={} path={} trace_id={:016x} ",
+        rfc3339_ms(event.ts_ms),
+        event.level,
+        event.service,
+        event.status,
+        event.latency_ms,
+        event.path,
+        event.trace_id,
+    );
+    let roll = rng.next_f64();
+    if roll < 0.03 {
+        let _ = write!(
+            line,
+            "msg=\"{}, upstream said \\\"bad gateway\\\"\"",
+            event.message
+        );
+    } else {
+        let _ = write!(line, "msg=\"{}\"", event.message);
+    }
+    if rng.next_f64() < 0.02 {
+        line.push_str(" retry");
+    }
+    line.push('\n');
 }
 
 /// Formats milliseconds since 1970 as UTC text, like `2026-11-28T08:00:00.000Z`.
