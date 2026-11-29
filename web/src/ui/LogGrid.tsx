@@ -16,6 +16,8 @@ import { levelClass } from "./levels";
 import RecordDetail from "./RecordDetail";
 import { registerScrollControl } from "./scrollControl";
 import ScrollTest from "./ScrollTest";
+import SearchBar from "./SearchBar";
+import { focusSearch } from "./searchFocus";
 
 /**
  * Must match `h-[22px]` and `leading-[22px]`. Fixed sizes are CSS classes:
@@ -32,8 +34,9 @@ interface PageCache {
   /** See `engine.generation`. */
   generation: number;
   /**
-   * Which set of kept fields the pages carry: `ready:<run>`, or `pending`
-   * while fields are being read. Pages fetched under another key hold blanks
+   * Which rows and fields the pages carry: the search shown (`all` for the
+   * whole file) and the set of kept fields (`ready:<run>`, or `pending` while
+   * they are read). Pages fetched under another key hold other rows, blanks,
    * or another set's values, so they are dropped when the key changes.
    */
   fieldsKey: string;
@@ -57,9 +60,10 @@ export default function LogGrid() {
     fieldsKey: "pending",
     pages: new Map(),
   });
+  const searchKey = createMemo(() => engine.shown()?.run ?? "all");
   const fieldsKey = createMemo(() => {
     const state = engine.fields();
-    return state.status === "ready" ? `ready:${state.run}` : "pending";
+    return `${searchKey()}|${state.status === "ready" ? `ready:${state.run}` : "pending"}`;
   });
   /** Where the level is among a row's kept fields, or -1. */
   const levelAt = createMemo(() => keptFields().findIndex((f) => f.kind === 1));
@@ -71,7 +75,8 @@ export default function LogGrid() {
   let inFlight = new Set<number>();
   const [loadError, setLoadError] = createSignal<string | null>(null);
 
-  const totalRows = () => engine.info()?.rows ?? 0;
+  /** Positions in the view: the file's rows, or the shown search's matches. */
+  const totalRows = () => engine.shown()?.matches ?? engine.info()?.rows ?? 0;
   const visibleRows = createMemo(() => Math.max(1, Math.floor(height() / ROW_HEIGHT)));
   const lastTopRow = () => Math.max(0, totalRows() - visibleRows());
   const clamp = (row: number) => Math.min(Math.max(0, row), lastTopRow());
@@ -96,18 +101,33 @@ export default function LogGrid() {
     }),
   );
 
+  // A new set of rows starts at the top, with nothing selected.
+  createEffect(
+    on(
+      searchKey,
+      () => {
+        setTopRow(0);
+        setSelected(null);
+        setDetailOpen(false);
+        setLoadError(null);
+      },
+      { defer: true },
+    ),
+  );
+
   // Plus one page either side of the view.
   createEffect(() => {
     if (totalRows() === 0) return;
     const { generation, fieldsKey: key, pages } = cache();
     const fetching = inFlight;
+    const search = engine.shown()?.run;
     const firstPage = Math.floor(firstShown() / PAGE_SIZE);
     const lastPage = Math.floor((firstShown() + visibleRows()) / PAGE_SIZE);
     for (let page = firstPage - 1; page <= lastPage + 1; page++) {
       const exists = page >= 0 && page * PAGE_SIZE < totalRows();
       if (!exists || pages.has(page) || fetching.has(page)) continue;
       fetching.add(page);
-      fetchRows(page * PAGE_SIZE, PAGE_SIZE)
+      fetchRows(page * PAGE_SIZE, PAGE_SIZE, search)
         .then((rows) =>
           // Into the latest cache: other pages may have arrived meanwhile.
           setCache((latest) => {
@@ -193,6 +213,11 @@ export default function LogGrid() {
       event.preventDefault();
       return;
     }
+    if (event.key === "/") {
+      focusSearch();
+      event.preventDefault();
+      return;
+    }
     if (chosen !== null && move[event.key] !== undefined) {
       select(chosen + move[event.key]!);
       event.preventDefault();
@@ -249,6 +274,7 @@ export default function LogGrid() {
 
   return (
     <div class="flex min-h-0 flex-1 flex-col gap-2">
+      <SearchBar />
       <div class="flex items-center gap-3 text-xs text-zinc-500">
         <span>
           Click a row, then Enter to see it in full; double-click works too.
@@ -290,7 +316,11 @@ export default function LogGrid() {
             tabindex="0"
             onWheel={onWheel}
             onKeyDown={onKey}
-            aria-label={`Log lines, ${count(totalRows())} in total`}
+            aria-label={
+              engine.shown()
+                ? `Matching log lines, ${count(totalRows())} in total`
+                : `Log lines, ${count(totalRows())} in total`
+            }
           >
             {/* Index keeps one element per on-screen slot and only updates what's
                 inside, so scrolling never rebuilds rows. */}
@@ -318,7 +348,7 @@ export default function LogGrid() {
                     )}`}
                   />
                   <span class="w-24 shrink-0 select-none pr-3 text-right text-zinc-600">
-                    {item().row + 1}
+                    {item().view ? item().view!.row + 1 : ""}
                   </span>
                   <span
                     class="truncate text-zinc-300"
@@ -345,7 +375,7 @@ export default function LogGrid() {
       </div>
       <Show when={detailOpen() && selected() !== null}>
         <RecordDetail
-          row={selected()!}
+          row={viewOf(selected()!)?.row ?? selected()!}
           view={viewOf(selected()!)}
           onClose={() => {
             setDetailOpen(false);

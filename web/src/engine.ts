@@ -9,6 +9,7 @@ import type {
   FieldsReady,
   OpenedInfo,
   RowView,
+  SearchResult,
   UiEvent,
   UiRequest,
 } from "./protocol/messages";
@@ -16,7 +17,6 @@ import type {
 /** What the app is doing. */
 export type Phase = "idle" | "decompress" | "index" | "ready" | "error";
 
-/** Where the open file's kept fields are; they fill in after it opens. */
 /**
  * Where the open file's kept fields are; they fill in after it opens, and again
  * each time a new set is chosen. `run` numbers each set; `kept` lists them as
@@ -27,6 +27,24 @@ export type FieldsState =
   | { status: "reading"; run: number; kept: number[]; bytesDone: number; bytesTotal: number }
   | { status: "ready"; run: number; kept: number[]; ready: FieldsReady }
   | { status: "failed"; run: number; kept: number[]; message: string };
+
+/**
+ * The search typed last. `mistake` places the mistake in `text` as UTF-16
+ * offsets, for underlining.
+ */
+export type SearchState =
+  | { status: "none" }
+  | { status: "mistake"; text: string; message: string; start: number; end: number }
+  | { status: "running"; run: number; standard: string; bytesDone: number; bytesTotal: number }
+  | { status: "done"; run: number; standard: string; result: SearchResult }
+  | { status: "failed"; run: number; standard: string; message: string };
+
+/** The finished search whose matches are on screen. */
+export interface ShownSearch {
+  run: number;
+  standard: string;
+  matches: number;
+}
 
 /** A request awaiting the coordinator's reply. */
 interface Pending {
@@ -46,6 +64,10 @@ let nextId = 1;
 let latestOpenId = 0;
 /** The newest field run of the open file; messages from older runs are ignored. */
 let fieldsRun = 0;
+/** Id of the newest `search` request; replies to older ones are ignored. */
+let latestSearchId = 0;
+/** The run of the newest search; messages about other runs are ignored. */
+let searchRun = 0;
 const pending = new Map<number, Pending>();
 
 const [phase, setPhase] = createSignal<Phase>("idle");
@@ -55,6 +77,9 @@ const [error, setError] = createSignal<string | null>(null);
 const [fields, setFields] = createSignal<FieldsState>({ status: "none" });
 /** Bumped each time a file finishes opening, so caches know to reset. */
 const [generation, setGeneration] = createSignal(0);
+const [search, setSearch] = createSignal<SearchState>({ status: "none" });
+/** Stays on screen while a newer search runs, so the view doesn't flicker. */
+const [shown, setShown] = createSignal<ShownSearch | null>(null);
 
 /**
  * Whether field messages for `openId` and `run` are about what's on screen.
@@ -133,6 +158,51 @@ worker.onmessage = (event: MessageEvent<UiEvent>) => {
     case "rows":
       settle(message.id, message.rows);
       break;
+    case "searchStarted":
+      settle(message.id, null);
+      if (message.id !== latestSearchId) break;
+      searchRun = message.run;
+      setSearch({
+        status: "running",
+        run: message.run,
+        standard: message.standard,
+        bytesDone: 0,
+        bytesTotal: 0,
+      });
+      break;
+    case "searchCleared":
+      settle(message.id, null);
+      if (message.id !== latestSearchId) break;
+      searchRun = 0;
+      setSearch({ status: "none" });
+      setShown(null);
+      break;
+    case "searchMistake":
+      settle(message.id, null);
+      if (message.id !== latestSearchId) break;
+      setSearch({ status: "mistake", text: pendingText, ...message });
+      break;
+    case "searchProgress": {
+      const now = search();
+      if (message.run !== searchRun || now.status !== "running") break;
+      setSearch({ ...now, bytesDone: message.bytesDone, bytesTotal: message.bytesTotal });
+      break;
+    }
+    case "searchDone": {
+      const now = search();
+      if (message.run !== searchRun || now.status !== "running") break;
+      const { run, result } = message;
+      setSearch({ status: "done", run, standard: now.standard, result });
+      setShown({ run, standard: now.standard, matches: result.matches });
+      break;
+    }
+    case "searchFailed": {
+      const now = search();
+      if (message.run !== searchRun || now.status !== "running") break;
+      const { run, message: failure } = message;
+      setSearch({ status: "failed", run, standard: now.standard, message: failure });
+      break;
+    }
     case "error": {
       const failure = message.superseded
         ? new SupersededError(message.message)
@@ -176,6 +246,10 @@ export async function openFile(file: File): Promise<void> {
   setInfo(null);
   setFields({ status: "none" });
   fieldsRun = 0;
+  latestSearchId = 0;
+  searchRun = 0;
+  setSearch({ status: "none" });
+  setShown(null);
   setPhase("index");
   setProgress({ bytesDone: 0, bytesTotal: file.size, mbPerSec: 0 });
   // Keep unpacked copies when space runs low. Only the page can ask; a refusal
@@ -204,9 +278,34 @@ export async function openFile(file: File): Promise<void> {
   }
 }
 
-/** Up to 200 records from `from`; fewer near the end, none if no file is open. */
-export function fetchRows(from: number, count: number): Promise<RowView[]> {
-  return send<RowView[]>({ type: "rows", from, count });
+/**
+ * Up to 200 records from position `from`, of the whole file or, with
+ * `search`, of that finished search's matches; fewer near the end, none if no
+ * file is open.
+ */
+export function fetchRows(from: number, count: number, search?: number): Promise<RowView[]> {
+  return send<RowView[]>({ type: "rows", from, count, search });
+}
+
+/** The text of the newest search, for placing its mistake. */
+let pendingText = "";
+
+/**
+ * Runs `text` on the open file, replacing any running search; blank text
+ * clears it. Progress, the result or the mistake arrive in `engine.search`.
+ */
+export function runSearch(text: string): void {
+  const id = nextId++;
+  latestSearchId = id;
+  pendingText = text;
+  // Until the reply names the new run, no run's messages apply.
+  searchRun = -1;
+  setSearch({ status: "running", run: -1, standard: text, bytesDone: 0, bytesTotal: 0 });
+  send({ type: "search", text }, id).catch((err: unknown) => {
+    if (id !== latestSearchId) return;
+    const message = err instanceof Error ? err.message : String(err);
+    setSearch({ status: "failed", run: 0, standard: text, message });
+  });
 }
 
 /**
@@ -238,4 +337,4 @@ export function keptFields(): Candidate[] {
 }
 
 /** Read-only state for the screen. */
-export const engine = { phase, progress, info, error, generation, fields };
+export const engine = { phase, progress, info, error, generation, fields, search, shown };
