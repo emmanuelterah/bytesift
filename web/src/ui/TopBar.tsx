@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import { engine } from "../engine";
+import type { Format } from "../protocol/messages";
 import { bytes, count, FORMAT_NAMES } from "./format";
 import { AutoIcon, Logomark, MoonIcon, SunIcon } from "./icons";
 import { requestsSinceLoad } from "./networkAudit";
@@ -11,72 +12,111 @@ const PRIVACY_NOTE =
   "Counts requests since the page loaded that could carry data off it. " +
   "The security policy blocks them as well.";
 
+/** The format as it's usually written, short enough for a badge. */
+const FORMAT_BADGES: Record<Format, string> = {
+  jsonl: "JSONL",
+  logfmt: "logfmt",
+  csv: "CSV",
+  text: "Text",
+};
+
 /**
- * The bar across the top: the name, the open file in one line, the privacy
- * promise, file details, the appearance, and the main action.
+ * The bar across the top: a capsule of glass resting just inside the window,
+ * with the same edges as the search field and the page below it, holding the name, the open file, the pages, the privacy promise, the
+ * appearance, and the main action. Its controls are capsules 8 px inside it,
+ * so their corners follow its own.
  */
 export default function TopBar(props: { onOpen: () => void }) {
+  return (
+    <div class="shrink-0 px-6 pt-3">
+      <header class="glass-bar relative flex h-12 items-center gap-3 rounded-full px-2">
+        <span
+          class="flex shrink-0 items-center gap-2 pl-1 text-[15px] font-semibold tracking-tight
+            text-ink"
+        >
+          <Logomark class="size-[22px]" />
+          bytesift
+        </span>
+        <Show when={engine.phase() === "ready" && engine.info()}>
+          {(file) => <FileChip name={file().name} format={file().format} />}
+        </Show>
+        <Show when={engine.phase() === "ready"}>
+          <PageTabs />
+        </Show>
+        <div class="ml-auto flex shrink-0 items-center gap-1.5">
+          <Privacy />
+          <AppearanceButton />
+          <button
+            class="press h-8 rounded-full bg-accent px-4 text-[12.5px] font-medium
+              text-on-accent hover:bg-accent-hover"
+            onClick={() => props.onOpen()}
+          >
+            Open log file
+          </button>
+        </div>
+      </header>
+    </div>
+  );
+}
+
+/**
+ * The open file, as one capsule: its format, its name and its size in lines.
+ * It opens the File page, where everything else about the file is.
+ */
+function FileChip(props: { name: string; format: Format }) {
   const summary = () => {
     const file = engine.info();
-    if (!file) return "";
+    if (!file) return props.name;
     const unpacked = file.compressedSize ? `, unpacked from ${bytes(file.compressedSize)}` : "";
     const format = FORMAT_NAMES[file.format];
-    return `${count(file.rows)} rows, ${bytes(file.size)} of ${format}${unpacked}`;
+    return `${props.name}: ${count(file.rows)} rows, ${bytes(file.size)} of ${format}${unpacked}`;
   };
   return (
-    <header
-      class="relative flex h-14 shrink-0 items-center gap-4 border-b border-hairline px-6"
+    <button
+      class="press flex h-8 min-w-0 items-center gap-2 rounded-full pr-3 pl-1 text-left
+        hover:bg-[var(--hover-tint)] max-xl:max-w-[12rem]"
+      title={summary()}
+      aria-label={`${summary()}. Show the file's details`}
+      onClick={() => showPage("file")}
     >
-      <span class="flex items-center gap-2 text-[15px] font-semibold tracking-tight text-ink">
-        <Logomark class="size-[22px]" />
-        bytesift
+      <span
+        class="shrink-0 rounded-full bg-[var(--hover-tint)] px-2 py-0.5 text-[11px] font-medium
+          text-ink-2 ring-1 ring-hairline"
+      >
+        {FORMAT_BADGES[props.format]}
       </span>
-      <Show when={engine.phase() === "ready" && engine.info()}>
-        {(file) => (
-          <div class="flex min-w-0 items-baseline gap-3 max-xl:max-w-[10rem]">
-            <span class="h-4 w-px self-center bg-hairline" aria-hidden="true" />
-            <span class="truncate text-[13px] font-medium text-ink" title={file().name}>
-              {file().name}
-            </span>
-            <span class="hidden truncate text-[12.5px] text-ink-2 2xl:inline">{summary()}</span>
-          </div>
-        )}
-      </Show>
-      <Show when={engine.phase() === "ready"}>
-        <PageTabs />
-      </Show>
-      <div class="ml-auto flex shrink-0 items-center gap-2">
-        <Privacy />
-        <AppearanceButton />
-        <button
-          class="press h-8 rounded-full bg-accent px-4 text-[12.5px] font-medium text-on-accent
-            hover:bg-accent-hover"
-          onClick={() => props.onOpen()}
-        >
-          Open log file
-        </button>
-      </div>
-    </header>
+      <span class="truncate text-[13px] font-medium text-ink">{props.name}</span>
+      <span class="hidden shrink-0 text-[12.5px] text-ink-3 tabular-nums xl:inline">
+        {count(engine.info()?.rows ?? 0)} lines
+      </span>
+    </button>
   );
 }
 
 /** The privacy promise, live: requests that could carry data since the page loaded. */
 function Privacy() {
   const quiet = () => requestsSinceLoad() === 0;
+  const words = () =>
+    quiet()
+      ? "Nothing has left this tab"
+      : `${count(requestsSinceLoad())} requests since the page loaded`;
   return (
     <span
-      class="mr-2 hidden items-center gap-2 text-[12.5px] md:flex"
+      class="mr-1.5 hidden h-8 items-center gap-2 rounded-full px-3 text-[12.5px] ring-1
+        ring-hairline md:flex"
       classList={{ "text-ink-2": quiet(), "text-warn": !quiet() }}
       title={PRIVACY_NOTE}
     >
       <span
         class="size-1.5 rounded-full"
-        classList={{ "bg-accent": quiet(), "bg-warn": !quiet() }}
+        classList={{
+          "bg-accent shadow-[0_0_0_3px_var(--accent-wash)]": quiet(),
+          "bg-warn": !quiet(),
+        }}
         aria-hidden="true"
       />
-      {quiet()
-        ? "Nothing has left this tab"
-        : `${count(requestsSinceLoad())} requests since the page loaded`}
+      <span class="xl:hidden">{quiet() ? "Private" : words()}</span>
+      <span class="max-xl:hidden">{words()}</span>
     </span>
   );
 }
@@ -128,15 +168,15 @@ function PageTabs() {
   return (
     // Centred in the bar, whatever is either side of it.
     <div
-      class="absolute left-1/2 flex -translate-x-1/2 rounded-full bg-raised p-0.5 ring-1
-        ring-hairline"
+      class="absolute left-1/2 flex -translate-x-1/2 rounded-full bg-[var(--hover-tint)] p-0.5"
       role="tablist"
       aria-label="Pages"
       onKeyDown={onKey}
     >
       <span
         class="pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 w-24 rounded-full
-          bg-[var(--tab-on)] shadow-[0_1px_2px_rgb(0_0_0/0.12)] transition-transform
+          bg-[var(--tab-on)] shadow-[0_1px_3px_rgb(0_0_0/0.14),0_0_0_0.5px_rgb(0_0_0/0.06)]
+          transition-transform
           duration-[var(--dur-panel)] ease-[var(--ease-spring)]"
         style={{ transform: `translateX(${at() * 100}%)` }}
         aria-hidden="true"
