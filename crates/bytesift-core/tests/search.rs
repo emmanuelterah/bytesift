@@ -7,7 +7,7 @@ mod memory {
     use bytesift_core::columns::store_all;
     use bytesift_core::csv::header_end;
     use bytesift_core::schema::{survey_fields, timestamp_field};
-    use bytesift_core::search::{answer, matches, plan, Schema};
+    use bytesift_core::search::{answer, matches, plan, Checker, Schema};
     use bytesift_core::{
         chosen_specs, find_records, ColumnStore, CsvHeader, FieldSpec, Format, Query, RecordRule,
         StoredKind, BLOCK_RECORDS,
@@ -57,6 +57,16 @@ mod memory {
 
         /// Keeps exactly `fields`, as JSON lines.
         fn kept(lines: &[String], fields: &[(&str, StoredKind)], timestamp: &str) -> File {
+            Self::kept_as(Format::Jsonl, lines, fields, timestamp)
+        }
+
+        /// Keeps exactly `fields` of records in `format`.
+        fn kept_as(
+            format: Format,
+            lines: &[String],
+            fields: &[(&str, StoredKind)],
+            timestamp: &str,
+        ) -> File {
             let records: Vec<Vec<u8>> = lines.iter().map(|l| l.as_bytes().to_vec()).collect();
             let specs: Vec<FieldSpec> = fields
                 .iter()
@@ -66,10 +76,10 @@ mod memory {
                     kind,
                 })
                 .collect();
-            let store = store_all(records.iter().map(Vec::as_slice), &specs, Format::Jsonl);
+            let store = store_all(records.iter().map(Vec::as_slice), &specs, format);
             File {
                 records,
-                format: Format::Jsonl,
+                format,
                 header: None,
                 store,
                 timestamp: Some(timestamp.into()),
@@ -87,8 +97,15 @@ mod memory {
             };
             let plan = plan(&query, &schema).unwrap();
             let found = answer(&plan, &self.store);
+            let checker = Checker::new(&plan, self.format);
             for (row, record) in self.records.iter().enumerate() {
                 let truth = matches(&plan, record, self.format);
+                assert!(
+                    !truth || checker.passes(record),
+                    "{search:?}: the quick check turned away matching row {row}: {}",
+                    String::from_utf8_lossy(record)
+                );
+                assert_eq!(checker.matches(record), truth, "{search:?}: row {row}");
                 let (yes, maybe) = (found.yes.contains(row), found.maybe.contains(row));
                 assert!(
                     !(yes && maybe),
@@ -186,6 +203,12 @@ mod memory {
         "ts == \"junk\"",
         "ts != \"junk\"",
         "trace_id CONTAINS \"ab\"",
+        "trace_id =~ \"^[0-9a-f]{4}7\"",
+        "path =~ \"^/api/v2/pay\"",
+        "path !~ \"health\"",
+        "message =~ \"(?i)CONNECTION (reset|refused)\"",
+        "status =~ \"^5\\d\\d$\"",
+        "level =~ \"^(WARN|ERROR)$\"",
         "nothing EXISTS",
         "\"timeout\"",
         "\"payments\"",
@@ -381,6 +404,12 @@ mod memory {
         "flag == \"true\"",
         "\"café\"",
         "\"say \\\"hi\"",
+        "text =~ \"^caf\"",
+        "text =~ \"é\"",
+        "n =~ \"^-?0\"",
+        "level =~ \"(?i)^err\"",
+        "ts !~ \"Z$\"",
+        "http.m =~ \"^G\"",
         "missing EXISTS",
     ];
 
@@ -405,6 +434,80 @@ mod memory {
             file.check(search);
         }
         for search in searches(&mut rng, AWKWARD, 150) {
+            file.check(&search);
+        }
+    }
+
+    /// Bare keys, which mean true; quoted values with escapes; repeated and
+    /// missing keys.
+    fn logfmt_line(r: usize, rng: &mut Rng) -> String {
+        let mut parts = vec![format!(
+            "ts=2026-11-28T00:{:02}:{:02}Z",
+            (r / 60) % 60,
+            r % 60
+        )];
+        parts.push(["level=info", "level=ERROR", "level=\"warn\"", "lvl=x"][rng.below(4)].into());
+        parts.push(match rng.below(6) {
+            0 => "msg=\"connection \\\"reset\\\" by peer\"".to_string(),
+            1 => "msg=\"caf\\u00e9 closed\"".to_string(),
+            2 => "msg=timeout".to_string(),
+            _ => format!("msg=\"request {} done\"", rng.below(50)),
+        });
+        if rng.below(3) == 0 {
+            parts.push("debug".into());
+        }
+        if rng.below(4) == 0 {
+            parts.push(format!(
+                "debug={}",
+                ["true", "false", "\"true\""][rng.below(3)]
+            ));
+        }
+        parts.push(format!("status={}", [200, 404, 500, 503][rng.below(4)]));
+        if rng.below(5) == 0 {
+            parts.push("status=999".into());
+        }
+        parts.join(" ")
+    }
+
+    const LOGFMT: &[&str] = &[
+        "debug == true",
+        "debug == \"true\"",
+        "debug != true",
+        "debug EXISTS",
+        "NOT debug EXISTS",
+        "msg CONTAINS \"reset\"",
+        "msg == \"timeout\"",
+        "msg =~ \"^caf\"",
+        "\"\\\"reset\\\"\"",
+        "\"café\"",
+        "\"timeout\"",
+        "status == 500",
+        "status >= 500",
+        "level == \"warn\"",
+        "level ICONTAINS \"ERR\"",
+        "@ts >= \"2026-11-28T00:30:00Z\"",
+    ];
+
+    #[test]
+    fn logfmt_records() {
+        let mut rng = Rng(0x1060_F417);
+        let lines: Vec<String> = (0..3 * BLOCK_RECORDS)
+            .map(|r| logfmt_line(r, &mut rng))
+            .collect();
+        let file = File::kept_as(
+            Format::Logfmt,
+            &lines,
+            &[
+                ("ts", StoredKind::Time),
+                ("level", StoredKind::Level),
+                ("status", StoredKind::SmallInt),
+            ],
+            "ts",
+        );
+        for search in LOGFMT {
+            file.check(search);
+        }
+        for search in searches(&mut rng, LOGFMT, 100) {
             file.check(&search);
         }
     }

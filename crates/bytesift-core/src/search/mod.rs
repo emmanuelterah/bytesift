@@ -4,8 +4,11 @@
 pub mod meaning;
 pub mod memory;
 pub mod plan;
+pub mod prefilter;
+pub mod reads;
 pub mod record;
 
 pub use memory::{answer, Answer, RowSet};
 pub use plan::{plan, Locator, Plan, Schema};
-pub use record::matches;
+pub use reads::{reads, Read};
+pub use record::{matches, Checker};

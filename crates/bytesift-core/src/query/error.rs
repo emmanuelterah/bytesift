@@ -99,8 +99,15 @@ pub enum Problem {
     TimeNeedsComparison(&'static str),
     /// `@ts` in a file with no timestamp field.
     NoTimestamp,
-    /// A regular expression, which can't be searched for yet.
-    PatternsNotReady,
+    /// A regular expression that can't be read, and why.
+    BadPattern(String),
+    /// A regular expression that would compile to more than its memory limit.
+    PatternTooBig,
+    /// More regular expressions than one search may have.
+    TooManyPatterns {
+        /// The limit.
+        max: usize,
+    },
 }
 
 impl fmt::Display for Problem {
@@ -182,8 +189,14 @@ impl fmt::Display for Problem {
                 )
             }
             Problem::NoTimestamp => f.write_str("this file has no timestamp field for @ts"),
-            Problem::PatternsNotReady => {
-                f.write_str("searching with regular expressions isn't ready yet")
+            Problem::BadPattern(reason) => {
+                write!(f, "this regular expression isn't valid: {reason}")
+            }
+            Problem::PatternTooBig => {
+                f.write_str("this regular expression is too big; try a simpler one")
+            }
+            Problem::TooManyPatterns { max } => {
+                write!(f, "a search can have at most {max} regular expressions")
             }
         }
     }

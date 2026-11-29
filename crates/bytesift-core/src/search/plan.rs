@@ -4,7 +4,11 @@
 use super::meaning::Condition;
 use crate::csv::CsvHeader;
 use crate::format::Format;
-use crate::query::{Expr, FieldRef, Problem, Query, QueryError, Test};
+use crate::query::{Check, Expr, FieldRef, Problem, Query, QueryError, Test};
+
+/// Regular expressions in one search. Each is compiled in every shard, and
+/// this bounds their memory, as [`Condition::new`]'s limits bound each one.
+pub const MAX_PATTERNS: usize = 16;
 
 /// What a plan needs to know about the file.
 #[derive(Debug, Clone, Copy)]
@@ -69,30 +73,42 @@ pub struct Plan {
 }
 
 /// Prepares `query` for a file described by `schema`. Fails if it uses `@ts`
-/// and the file has no timestamp field, or uses a regular expression, which
-/// can't be searched for yet.
+/// and the file has no timestamp field, or has a regular expression that is
+/// invalid, too big, or one too many.
 pub fn plan(query: &Query, schema: &Schema<'_>) -> Result<Plan, QueryError> {
     let mut fields = Vec::new();
-    let root = node(query.expr(), schema, &mut fields)?;
+    let root = node(query.expr(), schema, &mut fields, &mut 0)?;
     Ok(Plan { root, fields })
 }
 
-fn node(expr: &Expr, schema: &Schema<'_>, fields: &mut Vec<Locator>) -> Result<Node, QueryError> {
-    let all = |parts: &[Expr], fields: &mut Vec<Locator>| {
+/// `expr` with its fields resolved and added to `fields`; `patterns` counts
+/// regular expressions so far.
+fn node(
+    expr: &Expr,
+    schema: &Schema<'_>,
+    fields: &mut Vec<Locator>,
+    patterns: &mut usize,
+) -> Result<Node, QueryError> {
+    let mut all = |parts: &[Expr]| {
         parts
             .iter()
-            .map(|p| node(p, schema, fields))
+            .map(|p| node(p, schema, fields, patterns))
             .collect::<Result<Vec<_>, _>>()
     };
     Ok(match expr {
-        Expr::And(parts) => Node::And(all(parts, fields)?),
-        Expr::Or(parts) => Node::Or(all(parts, fields)?),
-        Expr::Not(inner) => Node::Not(Box::new(node(inner, schema, fields)?)),
+        Expr::And(parts) => Node::And(cheapest_first(all(parts)?)),
+        Expr::Or(parts) => Node::Or(cheapest_first(all(parts)?)),
+        Expr::Not(inner) => Node::Not(Box::new(node(inner, schema, fields, patterns)?)),
         Expr::Text { text, .. } => Node::Text(text.as_bytes().into()),
         Expr::Test(test) => {
-            if matches!(test.check, crate::query::Check::Matches { .. }) {
-                return Err(error(Problem::PatternsNotReady, test));
+            if matches!(test.check, Check::Matches { .. }) {
+                *patterns += 1;
+                if *patterns > MAX_PATTERNS {
+                    let problem = Problem::TooManyPatterns { max: MAX_PATTERNS };
+                    return Err(error(problem, test));
+                }
             }
+            let condition = Condition::new(&test.check).map_err(|p| error(p, test))?;
             let locator =
                 locate(&test.field, schema).ok_or_else(|| error(Problem::NoTimestamp, test))?;
             let field = match fields.iter().position(|f| *f == locator) {
@@ -102,12 +118,32 @@ fn node(expr: &Expr, schema: &Schema<'_>, fields: &mut Vec<Locator>) -> Result<N
                     fields.len() - 1
                 }
             };
-            Node::Test {
-                field,
-                condition: Condition::new(&test.check),
-            }
+            Node::Test { field, condition }
         }
     })
+}
+
+/// `parts` ordered by how much checking a record against them costs, so an
+/// AND or OR is usually settled before its costly parts are reached. The
+/// order never changes the answer.
+fn cheapest_first(mut parts: Vec<Node>) -> Vec<Node> {
+    parts.sort_by_key(cost);
+    parts
+}
+
+/// A rough cost of checking one record against `node`: finding text is cheap,
+/// a regular expression dear.
+fn cost(node: &Node) -> u32 {
+    match node {
+        Node::And(parts) | Node::Or(parts) => parts.iter().map(cost).sum(),
+        Node::Not(inner) => cost(inner),
+        Node::Text(_) => 1,
+        Node::Test { condition, .. } => match condition {
+            Condition::Matches { .. } => 20,
+            Condition::In(targets) => 2 + targets.len() as u32,
+            _ => 2,
+        },
+    }
 }
 
 fn error(problem: Problem, test: &Test) -> QueryError {

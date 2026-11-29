@@ -11,11 +11,21 @@
 //! - `!=` and `!~` hold for any value that `==` and `=~` don't, so a field
 //!   that exists but doesn't read as a number is `!= 500`.
 //! - `ICONTAINS` ignores the case of the letters A to Z only.
+//! - Regular expressions match bytes in ASCII mode: `\d`, `\w`, `\s` and
+//!   `(?i)` cover ASCII only, and `.` is any one byte but a line break. They
+//!   take linear time whatever the pattern.
 
-use crate::query::{Check, Compare, Value};
+use crate::query::{Check, Compare, Problem, Value};
 use crate::time::parse_timestamp;
 use core::cmp::Ordering;
 use memchr::memmem;
+use regex::bytes::{Regex, RegexBuilder};
+
+/// The most memory one compiled pattern may take. Generous for anything
+/// typed, small enough that many shards can each hold several.
+const PATTERN_BYTES: usize = 512 * 1024;
+/// The most memory one pattern's matching cache may grow to.
+const PATTERN_CACHE_BYTES: usize = 256 * 1024;
 
 /// `text` read as a number; see the module docs.
 pub fn number(text: &[u8]) -> Option<f64> {
@@ -114,10 +124,10 @@ pub enum Condition {
     Contains(Box<[u8]>),
     /// `ICONTAINS`, the text with A to Z lowered.
     ContainsAnyCase(Box<[u8]>),
-    /// `=~` or `!~`; not decided here yet.
+    /// `=~`, or `!~` when `negated`.
     Matches {
-        /// The regular expression.
-        pattern: String,
+        /// The compiled pattern.
+        regex: Regex,
         /// `!~`.
         negated: bool,
     },
@@ -126,9 +136,10 @@ pub enum Condition {
 }
 
 impl Condition {
-    /// Prepares `check` for testing.
-    pub fn new(check: &Check) -> Condition {
-        match check {
+    /// Prepares `check` for testing. Fails if it has a regular expression
+    /// that isn't valid or is too big.
+    pub fn new(check: &Check) -> Result<Condition, Problem> {
+        Ok(match check {
             Check::Compare(op, value) => Condition::Compare(*op, Target::new(value)),
             Check::In(values) => Condition::In(values.iter().map(Target::new).collect()),
             Check::Contains {
@@ -140,26 +151,43 @@ impl Condition {
                 ignore_case: true,
             } => Condition::ContainsAnyCase(text.to_ascii_lowercase().into_bytes().into()),
             Check::Matches { pattern, negated } => Condition::Matches {
-                pattern: pattern.clone(),
+                regex: compile(pattern)?,
                 negated: *negated,
             },
             Check::Exists => Condition::Exists,
-        }
+        })
     }
 
-    /// Whether the condition holds for a field whose decoded text is `text`,
-    /// or `None` if this module can't decide it (regular expressions, for
-    /// now).
-    pub fn holds(&self, text: &[u8]) -> Option<bool> {
-        Some(match self {
+    /// Whether the condition holds for a field whose decoded text is `text`.
+    pub fn holds(&self, text: &[u8]) -> bool {
+        match self {
             Condition::Compare(op, target) => target.compare(*op, text),
             Condition::In(targets) => targets.iter().any(|t| t.compare(Compare::Eq, text)),
             Condition::Contains(needle) => memmem::find(text, needle).is_some(),
             Condition::ContainsAnyCase(needle) => contains_any_case(text, needle),
-            Condition::Matches { .. } => return None,
+            Condition::Matches { regex, negated } => regex.is_match(text) != *negated,
             Condition::Exists => true,
-        })
+        }
     }
+}
+
+/// Compiles `pattern` in ASCII mode, within the memory limits.
+fn compile(pattern: &str) -> Result<Regex, Problem> {
+    RegexBuilder::new(pattern)
+        .unicode(false)
+        .size_limit(PATTERN_BYTES)
+        .dfa_size_limit(PATTERN_CACHE_BYTES)
+        .build()
+        .map_err(|e| match e {
+            regex::Error::CompiledTooBig(_) => Problem::PatternTooBig,
+            // The crate's message draws the pattern with a caret; only its
+            // last line, the reason, is wanted.
+            other => {
+                let text = other.to_string();
+                let reason = text.lines().rev().find_map(|l| l.strip_prefix("error: "));
+                Problem::BadPattern(reason.unwrap_or("it can't be read").to_string())
+            }
+        })
 }
 
 /// Whether `lower`, already lowered, appears in `text` ignoring the case of
@@ -194,7 +222,7 @@ mod tests {
         let crate::query::Expr::Test(test) = query.expr() else {
             panic!("{search} is not one condition")
         };
-        Condition::new(&test.check).holds(text.as_bytes()).unwrap()
+        Condition::new(&test.check).unwrap().holds(text.as_bytes())
     }
 
     #[test]
@@ -235,6 +263,39 @@ mod tests {
         assert!(!holds("== true", "TRUE"));
         assert!(holds("!= true", "false"));
         assert!(holds("< true", "false"));
+    }
+
+    #[test]
+    fn patterns_match_bytes_in_ascii_mode() {
+        assert!(holds("=~ \"^/api/v2/pay\"", "/api/v2/payments"));
+        assert!(!holds("=~ \"^/api/v2/pay\"", "x/api/v2/payments"));
+        assert!(holds("=~ \"\\d{3}\"", "status 503"));
+        assert!(holds("=~ \"(?i)reset\"", "RESET"));
+        assert!(
+            holds("=~ \"caf.\"", "caf\u{e9}"),
+            ". is one byte, the first of é"
+        );
+        assert!(holds("=~ \"café\"", "café"));
+        assert!(holds("!~ \"x\"", "abc"));
+        assert!(!holds("!~ \"b\"", "abc"));
+    }
+
+    fn problem(pattern: &str) -> Problem {
+        let check = Check::Matches {
+            pattern: pattern.into(),
+            negated: false,
+        };
+        Condition::new(&check).unwrap_err()
+    }
+
+    #[test]
+    fn bad_patterns_say_why_in_one_line() {
+        let Problem::BadPattern(reason) = problem("(unclosed") else {
+            panic!("not BadPattern")
+        };
+        assert_eq!(reason, "unclosed group");
+        assert!(matches!(problem("\\p{Greek}"), Problem::BadPattern(_)));
+        assert_eq!(problem("(a{1000}){1000}"), Problem::PatternTooBig);
     }
 
     #[test]

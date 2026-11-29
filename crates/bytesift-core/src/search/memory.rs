@@ -30,6 +30,20 @@ impl RowSet {
         }
     }
 
+    /// Every row, out of `len`.
+    pub fn all(len: usize) -> RowSet {
+        let mut set = RowSet::empty(len);
+        for (w, word) in set.words.iter_mut().enumerate() {
+            let left = len - w * 64;
+            *word = if left >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << left) - 1
+            };
+        }
+        set
+    }
+
     /// Whether `row` is in the set; false past the end.
     pub fn contains(&self, row: usize) -> bool {
         row < self.len
@@ -65,6 +79,11 @@ impl RowSet {
                 *word |= 1 << (row % 64);
             }
         }
+    }
+
+    /// One word per 64 rows: bit `i` of word `w` is row `w * 64 + i`.
+    pub fn words(&self) -> &[u64] {
+        &self.words
     }
 
     /// Rows the set can hold.
@@ -156,11 +175,11 @@ enum Tri {
 }
 
 impl Tri {
-    fn of(holds: Option<bool>) -> Tri {
-        match holds {
-            Some(true) => Tri::Yes,
-            Some(false) => Tri::No,
-            None => Tri::Maybe,
+    fn of(holds: bool) -> Tri {
+        if holds {
+            Tri::Yes
+        } else {
+            Tri::No
         }
     }
 
@@ -629,7 +648,7 @@ fn column_rows(
                     .iter()
                     .map(|&(op, c)| {
                         if exact {
-                            Tri::of(Some(holds(op, f64::from(v), c)))
+                            Tri::of(holds(op, f64::from(v), c))
                         } else {
                             near(v, op, c)
                         }
