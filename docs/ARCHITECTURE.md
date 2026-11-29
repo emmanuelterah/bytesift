@@ -442,9 +442,10 @@ are half as long; WebAssembly manages about two-thirds of that. On an
 eight-core Windows machine in Chrome, a 500 MB CSV took 1.5 seconds with
 fields stored in the same pass as indexing, against 0.37 seconds for the
 index alone. That is why fields are now filled in a second pass (step 8
-above). In Chromium in a two-core test machine, scrolling now starts after
-about half a second for a 300 MB file, and the fields are ready one to one
-and a half seconds later.
+above). On the eight-core Windows machine, a 2 GB file of JSON lines can be
+scrolled after about one second, and its seven fields are ready about four
+and a half seconds after that, in both Chrome and Edge. "Milestone 2
+results" has the details.
 
 I checked every stored value against a fresh read of its record, for every
 record of generated JSON lines and CSV files, along with every block summary.
@@ -894,6 +895,48 @@ it: Edge's stream speed rose from 1,265 to 1,967 MB/s, while its slices stayed
 slow and erratic. Both runs pointed the same way, and the first is kept in the
 git history of `benchmarks/results/`.
 
+### Milestone 2 results
+
+M2 is done. As with M1, I closed it on Chrome and Edge on real hardware, with
+Firefox and Safari still to be measured on a real machine. The saved reports
+are the `scroll-*` files in `benchmarks/results/`.
+
+The test file was 2 GB of generated JSON lines: 11,928,721 records, split
+across 8 shards, with 7 fields kept. On the same 8-core Windows machine, with
+a 60 Hz display, where each frame has 16.7 ms:
+
+| Measure | Chrome | Edge |
+| --- | --- | --- |
+| Until scrolling can start | 1,147 ms | 989 ms |
+| Until the fields are ready | 4,403 ms | 4,528 ms |
+| Frame time, 95% of frames, steady scrolling | 17.0 ms | 17.1 ms |
+| Frame time, 95% of frames, fast flings | 17.1 ms | 17.0 ms |
+| Frames that missed their slot | 0 | 0 |
+| Time to fill the screen after a jump, 95% | 17.1 ms | 17.0 ms |
+| bytesift's own work per frame, 95% | 0.5 ms | 0.5 ms |
+| Memory for kept fields | 191 MB | 191 MB |
+| Memory for the WebAssembly side in total | 221 MB | 221 MB |
+
+The pass marks were 95% of frames within 20.9 ms, a quarter over the display's
+frame time, and 95% of jumps filled within 100 ms. Both browsers cleared them
+easily. Three things came out of it:
+
+- **Scrolling is limited by the display, not by bytesift.** Every frame landed
+  on the display's 60 Hz beat, and bytesift's share of each was half a
+  millisecond, about 3% of the time a frame has. There is plenty of room for
+  faster displays and slower machines.
+- **Jumps feel instant.** Jumping anywhere in the file filled the screen in
+  the very next frame, because a page of rows is read straight from the
+  sparse index and a small slice of the file.
+- **Memory stays within the budget for typical logs.** With seven fields, the
+  file costs 16 bytes per record in fields, about 110 MB for each 1 GB of
+  these logs. "Yet to decide" covers files of very short lines.
+
+In headless test runs, Chromium and Firefox pass too. WebKit misses at about
+26 ms per frame, but bytesift's work there is still under 1 ms per frame;
+the time goes into painting in the headless build. I'll check this on a real
+Mac before reading anything into it.
+
 ## Risks
 
 The biggest risk is simply how fast browsers can read a local file. Text
@@ -936,8 +979,11 @@ fields at 16 bytes per record put a 1 GB file of short lines just over the
 150 MB budget. I could stop adding fields once a file's estimated cost passes
 the budget, dropping the least useful ones first, or accept going over for
 files of very short lines. The field picker in the next step lets people
-drop fields themselves either way; I'll decide once the end-of-M2
-measurements show real files' costs.
+drop fields themselves either way. The end-of-M2 measurements put a 2 GB
+file of JSON lines with seven fields at 221 MB in total, so about 110 MB for
+1 GB of these logs, comfortably inside the budget. Only files of very short
+lines, such as compact CSV, go over: about 156 MB for 1 GB. I haven't yet
+decided whether that small overrun is worth an automatic limit.
 
 **Which CSV files to accept beyond the standard.** Right now a CSV file must
 use commas, double quotes and a header row. Files separated by tabs or

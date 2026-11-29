@@ -145,10 +145,11 @@ per frame at the 95th percentile.
 
 ## Results so far
 
-The speed test's first results, from Chrome and Edge on an 8-core Windows
-machine, are in `results/`, and the "Milestone 1 results" section of
-`docs/ARCHITECTURE.md` explains what they showed. Firefox and Safari still
-need runs on real machines; their reports are welcome.
+Results from Chrome and Edge on an 8-core Windows machine are in `results/`:
+the `read-*` files are the file reading speed test, and the `scroll-*` files
+are the scroll test on a 2 GB file. The "Milestone 1 results" and "Milestone 2
+results" sections of `docs/ARCHITECTURE.md` explain what they showed. Firefox
+and Safari still need runs on real machines; their reports are welcome.
 
 ## Folders
 

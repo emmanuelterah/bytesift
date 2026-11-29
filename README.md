@@ -6,16 +6,16 @@ logfmt or CSV, gzipped or not, and you can start scrolling through it in
 seconds. The file stays on your disk the whole time; the browser only reads the
 parts it needs, when it needs them.
 
-> **Where things stand:** the first milestone is done. Files open, get indexed
-> using every CPU core, and scroll smoothly however large they are. In Chrome,
-> reading a file reaches about 98% of native speed. I'm now on the second
-> milestone: CSV files, including values that span several lines, split safely
-> across every core; every format's fields and timestamps can be read; and the
-> most useful fields are kept in memory in 16 bytes per record. Rows are
-> coloured by log level, you can choose which fields are kept, and any record
-> can be read in full. What's left of this milestone is measuring a 2 GB file
-> in every browser; then comes searching. I've written up the full design in
-> `docs/ARCHITECTURE.md`.
+> **Where things stand:** the first two milestones are done. Files open, get
+> indexed using every CPU core, and scroll smoothly however large they are. In
+> Chrome, reading a file reaches about 98% of native speed. CSV files,
+> including values that span several lines, split safely across every core;
+> every format's fields and timestamps can be read; and the most useful fields
+> are kept in memory in 16 bytes per record. Rows are coloured by log level,
+> you can choose which fields are kept, and any record can be read in full. A
+> 2 GB file can be scrolled after about a second, and every frame lands on
+> time in Chrome and Edge. Next comes searching. I've written up the full
+> design in `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
 
@@ -108,10 +108,11 @@ and Safari 16.4 or later, and only uses features all four support.
 1. **Foundations** (done). Project set-up, the workers, the line index, gzip
    support, custom scrolling, and a speed test measured in Chrome and Edge.
    Firefox and Safari are still to be measured on real machines.
-2. **Indexing and viewing** (in progress). CSV records and safe splitting,
-   reading fields and timestamps, keeping the most useful fields in memory,
-   level colours, the field picker and reading records in full are done.
-   Still to come: measuring a 2 GB file in every browser.
+2. **Indexing and viewing** (done). CSV records and safe splitting, reading
+   fields and timestamps, keeping the most useful fields in memory, level
+   colours, the field picker, reading records in full, and a 2 GB file
+   measured scrolling smoothly in Chrome and Edge. Firefox and Safari are
+   still to be measured on real machines.
 3. **Searching.** A search language, fast answers from memory, quick text
    search across all cores, and a histogram of matches over time.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
