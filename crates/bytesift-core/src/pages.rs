@@ -49,8 +49,8 @@ impl<T: Copy + Default, const N: usize> Pages<T, N> {
         if index < self.len {
             if let Some(cell) = self
                 .pages
-                .get_mut(index / PAGE)
-                .and_then(|p| p.get_mut(index % PAGE))
+                .get_mut(index / N)
+                .and_then(|p| p.get_mut(index % N))
             {
                 *cell = value;
             }
@@ -71,6 +71,12 @@ impl<T: Copy + Default, const N: usize> Pages<T, N> {
     pub fn heap_bytes(&self) -> usize {
         self.pages.len() * N * core::mem::size_of::<T>()
             + self.pages.capacity() * core::mem::size_of::<Box<[T]>>()
+    }
+
+    /// The filled part of page `index`; `None` past the last page.
+    pub fn page(&self, index: usize) -> Option<&[T]> {
+        let filled = self.len.checked_sub(index * N)?.min(N);
+        self.pages.get(index)?.get(..filled)
     }
 
     /// Every value in order.
@@ -119,6 +125,12 @@ impl Bits {
                 .is_some_and(|w| w & (1 << (index % 64)) != 0)
     }
 
+    /// The words holding bits `index * PAGE` up to the next page, bit `i` of
+    /// word `w` being bit `w * 64 + i` of the page; `None` past the end.
+    pub fn page(&self, index: usize) -> Option<&[u64]> {
+        self.words.page(index)
+    }
+
     /// How many bits are set.
     pub fn count(&self) -> usize {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
@@ -150,6 +162,17 @@ mod tests {
     }
 
     #[test]
+    fn pages_hand_out_their_filled_part() {
+        let mut p: Pages<u8, 4> = Pages::new();
+        for i in 0..6 {
+            p.push(i);
+        }
+        assert_eq!(p.page(0), Some(&[0, 1, 2, 3][..]));
+        assert_eq!(p.page(1), Some(&[4, 5][..]));
+        assert_eq!(p.page(2), None);
+    }
+
+    #[test]
     fn bits_record_each_position() {
         let mut b = Bits::new();
         for i in 0..200 {
@@ -157,5 +180,27 @@ mod tests {
         }
         assert!(b.get(0) && !b.get(1) && b.get(198) && !b.get(200));
         assert_eq!(b.count(), 67);
+    }
+
+    #[test]
+    fn bits_past_the_first_page_are_kept() {
+        let mut b = Bits::new();
+        for i in 0..3 * PAGE + 7 {
+            b.push(i % 1000 == 999);
+        }
+        for i in 0..3 * PAGE + 7 {
+            assert_eq!(b.get(i), i % 1000 == 999, "bit {i}");
+        }
+        assert_eq!(b.count(), (3 * PAGE + 7) / 1000);
+    }
+
+    #[test]
+    fn set_reaches_every_page_of_small_pages() {
+        let mut p: Pages<u8, 4> = Pages::new();
+        for _ in 0..10 {
+            p.push(0);
+        }
+        p.set(9, 7);
+        assert_eq!(p.get(9), Some(7));
     }
 }

@@ -117,6 +117,39 @@ mod stored {
         assert!(per_record < 21.0, "{per_record} bytes per record");
     }
 
+    /// Values missing in every block, the first and last rows of blocks
+    /// included, must read back as missing.
+    #[test]
+    fn missing_values_stay_missing_in_every_block() {
+        use bytesift_core::FieldSpec;
+        let fields = [
+            FieldSpec {
+                name: "n".into(),
+                column: None,
+                kind: StoredKind::SmallInt,
+            },
+            FieldSpec {
+                name: "s".into(),
+                column: None,
+                kind: StoredKind::Category,
+            },
+        ];
+        let rows = 3 * BLOCK_RECORDS + 10;
+        let gap = |r: usize| r % 997 == 0 || r % BLOCK_RECORDS == 0 || r % BLOCK_RECORDS == 4095;
+        let lines: Vec<String> = (0..rows)
+            .map(|r| match gap(r) {
+                true => "{\"other\":1}".to_string(),
+                false => format!("{{\"n\":{},\"s\":\"v{}\"}}", r % 100, r % 7),
+            })
+            .collect();
+        let store = store_all(lines.iter().map(|l| l.as_bytes()), &fields, Format::Jsonl);
+        for r in 0..rows {
+            let want = (!gap(r)).then_some(Cell::Number((r % 100) as f64));
+            assert_eq!(store.cell(r, 0), want, "row {r}");
+            assert_eq!(store.cell(r, 1).is_none(), gap(r), "row {r}");
+        }
+    }
+
     #[test]
     fn jsonl_columns_match_their_records() {
         let mut data = Vec::new();
