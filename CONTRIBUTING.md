@@ -1,11 +1,15 @@
-# Rules for working on bytesift
+# bytesift — Rules for every change
 
-These are the rules I follow for every change to bytesift, and I ask the same
-of anyone who contributes. Most of them are checked automatically, and the
-section at the end says which. The rest rely on care and on review.
+- **Applies to:** every file in the repository, and every change, mine or anyone else's.
+- **Companion docs:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (how the parts fit
+  together, and why) and [`AGENTS.md`](AGENTS.md) (the short version, for coding agents).
+- **Enforcement:** most rules are checked on every push; §10 says which, and how. The rest
+  rely on care and on review.
 
-If a rule ever gets in the way of doing the right thing, I'd rather talk about
-changing the rule than quietly break it.
+If a rule ever gets in the way of doing the right thing, I'd rather talk about changing the
+rule than quietly break it.
+
+---
 
 ## 1. Look things up before writing code
 
@@ -16,6 +20,8 @@ that turn out to matter, like "Safari supports this" or "this call doesn't
 copy", get confirmed first and then written down in a comment or in
 `docs/ARCHITECTURE.md`.
 
+---
+
 ## 2. Keep the core separate from the outside world
 
 bytesift follows the hexagonal style of design, also called ports and adapters.
@@ -23,7 +29,7 @@ The idea is simple: the code that decides things never talks to the outside
 world directly.
 
 - **The core** (`crates/bytesift-core`) holds the logic: recognising formats,
-  finding records, and later running searches. It works on plain data it is
+  finding records, storing fields and running searches. It works on plain data it is
   handed. It never opens files, reads the clock, touches the network, or knows
   it is running in a browser.
 - **Ports** are the interfaces the core uses when it needs something from
@@ -38,6 +44,8 @@ world directly.
 The test for any new code is to ask which of the three it belongs to. If logic
 creeps into an adapter, it moves into the core. If the core starts needing a
 browser or the file system, it gets a port instead.
+
+---
 
 ## 3. Follow the SOLID principles
 
@@ -59,11 +67,13 @@ this project:
   own ports, never on adapters. Adapters depend on the core, never the other
   way round.
 
+---
+
 ## 4. Stored data must survive anything (ACID)
 
 bytesift has no database, but it does write to the browser's private storage:
-unpacked gzip files, sample files, and saved indexes. Every one of those
-writes follows the four ACID guarantees databases make:
+unpacked gzip files today, and (M4) sample files and saved indexes. Every one
+of those writes follows the four ACID guarantees databases make:
 
 - **All or nothing.** A write either finishes completely or leaves nothing
   that looks finished. Data is written first and a "complete" marker last, so
@@ -81,6 +91,8 @@ writes follows the four ACID guarantees databases make:
 The same thinking applies to state in memory. A change to shared state
 happens completely or not at all, and is never left half-applied after an error.
 
+---
+
 ## 5. Write code that is easy to read
 
 - **Lines are at most 100 characters.** This applies to every source file.
@@ -90,6 +102,8 @@ happens completely or not at all, and is never left half-applied after an error.
 - **Clear over clever.** If an optimisation makes code harder to follow, it
   comes with a short comment saying what it does and why it is worth it, plus
   a measurement that proves it.
+
+---
 
 ## 6. Short, accurate docs, and nothing obvious
 
@@ -115,6 +129,8 @@ type can't carry the meaning: units, an unusual range, why a value was chosen.
 Inline comments explain why, never what. If a comment restates the line below
 it, delete it.
 
+---
+
 ## 7. Handle every error, and say what went wrong
 
 - **No crashing on bad input.** Library and app code never uses `unwrap`,
@@ -130,9 +146,11 @@ it, delete it.
   data. A line from someone's log file never ends up in an error message or
   the console.
 - **Clean up on failure.** When something fails halfway, it undoes what it
-  started: partial files are removed and workers are stopped (see rule 4).
+  started: partial files are removed and workers are stopped (§4).
 - **The user always finds out.** Every failure ends in a clear message on
   screen, never a page that silently stops responding.
+
+---
 
 ## 8. Fast and lean by design
 
@@ -158,6 +176,8 @@ correctness, not an extra.
 - **Measure, don't guess.** A performance claim needs a measurement, taken
   the way `benchmarks/README.md` describes.
 
+---
+
 ## 9. Security first
 
 People open production logs in bytesift. Those files contain customer data,
@@ -181,20 +201,25 @@ so every change is judged by what it could leak or break.
 - **No secrets in the repo.** Keys, tokens and credentials never get
   committed. `.gitignore` guards against the common cases, but care comes first.
 
-## What is checked automatically
+---
 
-Every push runs these checks, and a change can't be merged until they pass:
+## 10. What is checked, and how
 
-| Rule | How it's checked |
-| --- | --- |
-| Lines of at most 100 characters | `rustfmt` for Rust, plus `scripts/check-line-length.sh` for every source file |
-| Every public Rust item has a doc comment | Compiler warnings for missing docs, treated as errors |
-| No `unwrap`, `expect`, `panic!` or `todo!` outside tests | Clippy lints, treated as errors |
-| No `unsafe` Rust | Forbidden for the whole workspace |
-| Consistent formatting | `cargo fmt --check` |
-| Tests pass | `cargo test` |
-| TypeScript is type-correct | `tsc` in strict mode |
-| No known vulnerable dependencies | `cargo audit` and `npm audit` |
+Every push runs the automatic checks in `.github/workflows/ci.yml`, and a change can't be
+merged until they pass. One check is too slow for every push and is run by hand.
+
+| Rule | How it's checked | When |
+| --- | --- | --- |
+| Lines of at most 100 characters | `rustfmt` for Rust, plus `scripts/check-line-length.sh` for every source file | Every push |
+| Consistent formatting | `cargo fmt --all --check` | Every push |
+| Every public Rust item has a doc comment | `missing_docs`, denied for the whole workspace | Every push |
+| No `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!` or `dbg!` outside tests | Clippy lints, denied | Every push |
+| No `unsafe` Rust | `unsafe_code`, forbidden for the whole workspace | Every push |
+| No other lint warnings, native or in the browser build | `cargo clippy -- -D warnings`, for both targets | Every push |
+| Tests pass | `cargo test --workspace` | Every push |
+| TypeScript is type-correct, and the site builds | `tsc` in strict mode, as part of `npm run build` | Every push |
+| No known vulnerable dependencies | `cargo audit`, and `npm audit` at high severity | Every push |
+| Searches give the same rows as the TypeScript baseline | `npm run check-baseline` in `web/` | By hand, for any change to what a search matches |
 
 The rest (the architecture, accurate descriptions, plain language, no races,
 batching) are checked by reading the change carefully before it's merged.

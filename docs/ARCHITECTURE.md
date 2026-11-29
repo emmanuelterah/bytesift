@@ -1,12 +1,20 @@
-# How bytesift works
+# bytesift — Architecture
 
-This is my write-up of how bytesift is put together and why I built it this
-way. I've tried to make it readable start to finish by someone new to the
-project, and still useful as a reference afterwards. Where something is
-planned but not built yet, I've noted the milestone it belongs to in brackets,
-like (M2). The rules every change has to follow are in `CONTRIBUTING.md`.
+- **Status:** M1 to M3 done, M4 next (29 November 2026).
+- **Companion docs:** [`README.md`](../README.md) (the results and how to try it),
+  [`CONTRIBUTING.md`](../CONTRIBUTING.md) (the rules every change follows) and
+  [`benchmarks/README.md`](../benchmarks/README.md) (how the speed tests are run).
+- **Scope:** how bytesift is put together, why I built it this way, what I measured, and
+  what's still open. Where something is planned but not built yet, I've marked the
+  milestone it belongs to, like (M4). Section numbers, like §6.5, point within this
+  document.
 
-## What bytesift is for
+I've tried to make it readable start to finish by someone new to the project, and still
+useful as a reference afterwards.
+
+---
+
+## 1. What bytesift is for
 
 When a production system misbehaves, the evidence is usually in its logs, and
 those logs often arrive as one enormous file: a few gigabytes pulled off a
@@ -21,28 +29,68 @@ them anywhere. The file stays on your disk. The browser keeps only a small map o
 where each line starts, plus a handful of the most useful values from each
 line, and reads the rest from disk as you scroll or search.
 
-For the first release, I want bytesift to:
+### 1.1 The promise
 
-- open a 1 GB log file (JSON lines, logfmt or CSV, plain or gzipped) and let
-  you start scrolling within a few seconds;
-- answer simple searches like "status at least 500 and slower than 1.2
-  seconds" in well under a tenth of a second once the file is open;
-- run free-text searches as fast as the disk can be read, using every CPU core;
-- stay under about 150 MB of memory for a 1 GB file of typical logs;
-- work in current Chrome, Edge, Firefox and Safari with no special server set-up;
-- make no network requests after the page has loaded, in a way anyone can check;
-- open several files at once, such as the logs of a few services from the same
-  incident, and show them as one list in time order;
-- count the values of a field among a search's matches, such as errors by
-  service.
+> **Whatever bytesift answers, from memory or from the raw text, on one core or eight, it
+> gives exactly the rows a plain reading of the file would. And the file never leaves your
+> machine.**
 
-I've deliberately left some things out of the first release: following a log
-file as it grows, making sense of free-form text logs beyond plain text
-search, and anything involving a server, accounts or syncing.
+Everything else in this document serves one half or the other. The gate in §13.3 checks the
+first half on every test file; the security policy in §9 enforces the second.
 
-## The big decisions
+### 1.2 Targets for the first release
 
-Eight choices shape everything else in the design. Here is what I chose, and what I chose it over.
+| Target | Where it stands |
+| --- | --- |
+| Open a 1 GB file (JSON lines, logfmt or CSV, plain or gzipped) and start scrolling within a few seconds | A 2 GB file scrolls after about 1 s in Chrome and Edge (§13.2) |
+| Answer simple searches like "status at least 500 and slower than 1.2 seconds" in well under a tenth of a second | 7 ms on 2.9 million records, one core (§6.5) |
+| Run free-text searches as fast as the disk can be read, on every core | 0.11 s for 500 MB on two cores, from the operating system's cache (§6.6) |
+| Stay under about 150 MB of memory for 1 GB of typical logs | About 120 MB; files of very short lines go up to about 156 MB (§5.3) |
+| Work in current Chrome, Edge, Firefox and Safari, with no special server set-up | Measured in Chrome and Edge; Firefox and Safari on real machines in M4 (§10) |
+| Make no network requests after the page has loaded, in a way anyone can check | Blocked by the security policy and counted on screen (§9) |
+| Open several files at once, such as a few services' logs from one incident, as one list in time order | Planned for M4 (§5.5) |
+| Count a field's values among a search's matches, such as errors by service | Planned for M4 (§6.8) |
+
+### 1.3 What matters most
+
+When two of these pull in different directions, the higher one wins. A search that memory
+can't settle exactly is read from disk: slower, but right.
+
+| Rank | What | What it means in practice |
+| --- | --- | --- |
+| 1 | Privacy | Log data never leaves the machine, and never reaches the console or an error message |
+| 2 | Correct answers | Every search gives the rows a plain reading of the file would, checked by an independent version |
+| 3 | Responsiveness | The page never freezes: heavy work runs in workers, and the view draws one screen of rows at a time |
+| 4 | Bounded memory | Everything that grows with the file has a known cost per record, and everything a file or search can push has a limit |
+| 5 | Runs anywhere | Any static web host, four browsers, no server, no install |
+
+### 1.4 Left out of the first release
+
+I've deliberately left these out, to keep the first release about one hard problem done
+well:
+
+- following a log file as it grows;
+- making sense of free-form text logs beyond plain text search;
+- anything involving a server, accounts or syncing.
+
+---
+
+## 2. The big decisions
+
+Nine choices shape everything else in the design. The table sums them up; the paragraphs
+after it give the reasons.
+
+| # | I chose | Over |
+| --- | --- | --- |
+| 1 | Independent workers, one per core, each owning a slice of the file | A shared thread pool, which needs special server headers and a less stable Rust toolchain |
+| 2 | A sparse index, saving where every 64th record starts | Saving every record's position: 128 MB for 8 million lines |
+| 3 | Copying the most useful fields into memory once, up front | Reading the file again for every search |
+| 4 | Matches kept as one bit per row, by each shard | Merging millions of row numbers in one place |
+| 5 | Letting each file format decide where a record ends | Treating every line as a record, which cuts CSV values in half |
+| 6 | Unpacking gzipped files once, into the browser's private storage | Decompressing from the start for every read |
+| 7 | An engine with nothing browser-specific in it | An engine written for the browser alone |
+| 8 | My own scrolling | The browser's, which can't draw an element that tall |
+| 9 | A hand-written search reader | A parser library, whose error messages were vaguer (§6.2) |
 
 **Several independent workers, each owning part of the file.** The browser
 lets a page run code on background threads, called workers. bytesift splits
@@ -61,15 +109,16 @@ position of only every 64th line. To reach any other line it jumps to the
 nearest recorded one and counts forward, which means reading a few kilobytes
 at most. The whole index for 8 million lines fits in about 1 MB.
 
-**Pull out the useful fields once, up front** (M2). Most searches filter on a
-few fields: time, level, status code, latency, service name. While indexing,
-bytesift copies those values into compact arrays in memory. Searches on them
+**Pull out the useful fields once, up front.** Most searches filter on a
+few fields: time, level, status code, latency, service name. Once the file is
+indexed, bytesift copies those values into compact arrays in memory. Searches on them
 then never touch the disk. Only free-text searches go back to the raw file.
 
-**Keep search results as compressed sets** (M3). A search result is a list of
-matching line numbers, and it can be millions long. bytesift stores it as a
-*roaring bitmap*, a compressed set format that stays small and can be
-combined with other sets very quickly.
+**Keep each shard's matches as one bit per row.** A search can match millions
+of lines. Each shard keeps its own matches as one bit per row, 64 rows to a
+word, so a word says at once whether a stretch of 64 records needs reading.
+To show the results in order, the coordinator only counts each shard's
+matches; it never merges millions of row numbers (§6.4).
 
 **Each file format decides where a record ends.** In JSON-lines and logfmt
 files, every line is one record. CSV is different: a quoted value may contain
@@ -92,7 +141,14 @@ at 22 pixels each would need 440 million. So the log view keeps a small set of
 row elements on screen and tracks its position as a line number rather than a
 pixel offset. The scrollbar is drawn by bytesift too.
 
-## How the pieces fit together
+**A hand-written search reader.** I built the same part of the search
+grammar with two parser libraries and by hand, and only the hand-written one
+pointed at the exact word of every mistake in plain words. §6.2 has the
+trial.
+
+---
+
+## 3. How the pieces fit together
 
 bytesift runs on three levels. The page itself (the main thread) only draws
 the screen and reacts to input. Behind it, one *coordinator* worker is in
@@ -131,7 +187,7 @@ Requests travel down this picture and answers travel back up. The coordinator
 is the only part that thinks about the file as a whole. Each shard only ever
 looks at its own slice.
 
-## Where things live in the repository
+### 3.1 Where things live in the repository
 
 The Rust code lives under `crates/` and the web app under `web/`. The Rust
 engine has no browser code in it, so it can be tested and timed like any
@@ -141,19 +197,19 @@ ordinary Rust library.
 bytesift/
 ├─ crates/
 │  ├─ bytesift-core/     the engine
-│  │   ├─ src/index.rs       record index, for lines and CSV (M1, M2)
-│  │   ├─ src/csv.rs         CSV record starts mid-file, and CSV fields (M2)
-│  │   ├─ src/fields.rs      one record's fields, in any format (M2)
-│  │   ├─ src/json.rs        JSON field reader (M2)
-│  │   ├─ src/logfmt.rs      logfmt field reader (M2)
-│  │   ├─ src/time.rs        reading and writing timestamps (M2)
-│  │   ├─ src/level.rs       log levels (M2)
-│  │   ├─ src/schema.rs      choosing the fields to keep (M2)
-│  │   ├─ src/columns.rs     kept fields and block summaries (M2)
-│  │   ├─ src/pages.rs       arrays that grow a page at a time (M2)
-│  │   ├─ src/format.rs      recognising the file format (M1)
-│  │   ├─ src/query/         reading searches (M3)
-│  │   └─ src/search/        running searches, and counts over time (M3)
+│  │   ├─ src/index.rs       record index, for lines and CSV
+│  │   ├─ src/csv.rs         CSV record starts mid-file, and CSV fields
+│  │   ├─ src/fields.rs      one record's fields, in any format
+│  │   ├─ src/json.rs        JSON field reader
+│  │   ├─ src/logfmt.rs      logfmt field reader
+│  │   ├─ src/time.rs        reading and writing timestamps
+│  │   ├─ src/level.rs       log levels
+│  │   ├─ src/schema.rs      choosing the fields to keep
+│  │   ├─ src/columns.rs     kept fields and block summaries
+│  │   ├─ src/pages.rs       arrays that grow a page at a time
+│  │   ├─ src/format.rs      recognising the file format
+│  │   ├─ src/query/         reading searches
+│  │   └─ src/search/        running searches, and counts over time
 │  ├─ bytesift-wasm/     connects the engine to the browser
 │  ├─ bytesift-cli/      the same engine as a command-line tool
 │  └─ bytesift-gen/      makes realistic sample logs
@@ -163,21 +219,23 @@ bytesift/
 │  ├─ src/protocol/      the messages they send each other
 │  ├─ src/bench/         the file-reading speed test page (bench.html)
 │  ├─ src/baseline/      a plain TypeScript version of searching: the check on
-│  │                     bytesift's answers (M3), and for fair speed tests (M4)
+│  │                     bytesift's answers, and (M4) for fair speed tests
 │  └─ scripts/           the engine build, and the gate that compares answers
-├─ scripts/             checks run by CI, like the line-length check
+├─ scripts/              checks run by CI, like the line-length check
 ├─ benchmarks/           speed tests and their results
 └─ docs/                 this document
 ```
 
 The engine leans on a few well-established Rust libraries: `memchr` for
-finding characters in text very quickly, `regex` for pattern search, `roaring`
-for compressed result sets, and `wasm-bindgen` to talk to the browser. It does
+finding characters in text very quickly, `regex` for pattern search, and
+`wasm-bindgen` to talk to the browser. It does
 not use a general JSON parser on the hot path; a small purpose-built reader
 pulls out just the fields it needs. The web app uses Vite, SolidJS, TypeScript
 and Tailwind.
 
-## Opening a file
+---
+
+## 4. Opening a file
 
 Opening a file means turning one large file into several slices, each with
 its own index, ready to be scrolled and searched. Here is what happens, in
@@ -195,17 +253,17 @@ order.
    of `key=value` pairs) or CSV (a header row, then rows with the same number
    of fields, with commas and line breaks inside quotes not counted). The
    first megabyte must hold the header and at least one whole record for a
-   file to be recognised as CSV. You can override the guess.
+   file to be recognised as CSV. There's no way yet to override the guess.
 4. **The useful fields are chosen.** From the records in the first megabyte
    (up to ten thousand), bytesift picks up to eight fields worth keeping in
    memory: a timestamp, a log level, numbers that appear in nearly every
    record, and text fields that only take a limited number of values, such as
-   service names. "What is kept in memory" below has the exact rules. You can
+   service names. §5.1 has the exact rules. You can
    change the choice with the field picker.
 5. **The file is split.** The file is divided into equal slices, one per CPU
    core, up to eight. Each cut is then moved forward to the start of the next
    record, so no record is ever split between two shards (for CSV, see
-   "Splitting a CSV file safely" below). Files under 32 MB
+   §4.2). Files under 32 MB
    get a single shard, because starting several workers would take longer
    than the work itself.
 6. **Every shard indexes its slice at the same time.** Each shard reads its
@@ -236,7 +294,7 @@ Blank lines are ignored throughout: they are not counted and never appear in
 the view. The code that builds the index and the code that later finds a line
 follow exactly the same rule, so they can never disagree.
 
-### Where a record ends
+### 4.1 Where a record ends
 
 | Format | A record ends at | Notes |
 | --- | --- | --- |
@@ -244,7 +302,7 @@ follow exactly the same rule, so they can never disagree.
 | logfmt | each line break | Values can be quoted, but never across lines |
 | CSV | a line break outside quotes | A quoted value may contain line breaks, so plain line breaks are not enough |
 
-### Splitting a CSV file safely
+### 4.2 Splitting a CSV file safely
 
 CSV makes splitting tricky. A shard that starts reading halfway through the
 file cannot tell whether it has landed inside a quoted value. To be certain,
@@ -280,7 +338,7 @@ above the rows. A header longer than 1 MB is refused with a clear message.
 **Line breaks inside values** are shown as ↵, so every record stays one row
 tall in the view.
 
-### Reading field values
+### 4.3 Reading field values
 
 Every format has a small reader that walks a record's top-level fields in
 order, without copying anything. Each value comes back as the bytes it was
@@ -333,11 +391,10 @@ odd spacing. The CSV reader agrees with Python's `csv` module on every field of
 a 300 MB generated file, 3.3 million records including multi-line values.
 
 Reading every field of every record, timestamp included, runs at about
-600–660 MB/s on one core natively, for all three formats. Step 3 copies only
-the chosen fields during indexing, and I'll measure that in the browser before
-deciding whether the readers need to be faster.
+600–660 MB/s on one core natively, for all three formats. Storing the kept
+fields is slower, and §5.3 has what that costs in the browser.
 
-### Gzipped files
+### 4.4 Gzipped files
 
 Before unpacking, bytesift checks how much private storage the browser will
 allow. The unpacked size is not known in advance (the gzip format only records
@@ -365,9 +422,11 @@ Writing these copies follows the same all-or-nothing rules a database would:
 - If unpacking fails partway, the partial copy is deleted.
 
 Log rotation often produces gzip files made of several pieces joined
-together. These need testing in every browser; see the risks below.
+together. These need testing in every browser; see §14.
 
-## What is kept in memory
+---
+
+## 5. What is kept in memory
 
 Each shard keeps three things:
 
@@ -378,9 +437,9 @@ Each shard keeps three things:
   block, bytesift notes the earliest and latest timestamp, the smallest and
   largest value of each number field, and which log levels appear. A search
   for errors after 14:00 can then skip whole blocks without looking inside
-  them (M3).
+  them.
 
-### Which fields are kept
+### 5.1 Which fields are kept
 
 A field qualifies if at least 90% of the sampled records have it and at least
 95% of those values read the same way. Then, up to eight fields:
@@ -401,7 +460,7 @@ A field qualifies if at least 90% of the sampled records have it and at least
 
 Fields then keep the order they first appear in, after the time and level.
 
-### How values are stored
+### 5.2 How values are stored
 
 | Kind of field | Stored as | Bytes per record |
 | --- | --- | --- |
@@ -431,7 +490,7 @@ Arrays grow one page at a time, a page being one block's worth of values,
 rather than by doubling: memory given to WebAssembly is never given back, and
 doubling would leave up to twice the space reserved for good.
 
-### Measured
+### 5.3 What it costs, measured
 
 For the generated logs, the seven chosen fields (time, level, service,
 status, latency, path and message) take **16.0 bytes per record**: 15 for the
@@ -460,23 +519,23 @@ are half as long; WebAssembly manages about two-thirds of that. On an
 eight-core Windows machine in Chrome, a 500 MB CSV took 1.5 seconds with
 fields stored in the same pass as indexing, against 0.37 seconds for the
 index alone. That is why fields are now filled in a second pass (step 8
-above). On the eight-core Windows machine, a 2 GB file of JSON lines can be
+in §4). On the eight-core Windows machine, a 2 GB file of JSON lines can be
 scrolled after about one second, and its seven fields are ready about four
-and a half seconds after that, in both Chrome and Edge. "Milestone 2
-results" has the details.
+and a half seconds after that, in both Chrome and Edge. §13.2 has the
+details.
 
 I checked every stored value against a fresh read of its record, for every
 record of generated JSON lines and CSV files, along with every block summary.
 In the browser, the values each engine shows match the command line's on
 every row checked, in Chromium, Firefox and WebKit.
 
-### Saved indexes (M4)
+### 5.4 Saved indexes (M4)
 
 A shard will be able to save its index and stored fields into the browser's
 private storage, labelled so that the same file is recognised later. Reopening
 the file then takes moments instead of re-reading it.
 
-### Several files at once (M4)
+### 5.5 Several files at once (M4)
 
 During an incident the evidence is often spread over a few files: one per
 service, or one per server. bytesift will open several at once and show them
@@ -502,7 +561,9 @@ its own fields, so a condition on a field one file doesn't have simply
 doesn't match there, the same rule as for a single file. Matches are shown in
 the same merged order, and the histogram adds up every file's counts.
 
-## Searching (M3)
+---
+
+## 6. Searching
 
 A search combines conditions on fields with plain words to look for anywhere
 in a record. Some examples:
@@ -518,6 +579,8 @@ Writing two conditions side by side means both must hold, the same as `AND`.
 Keywords can be written in any case. `=~` matches a regular expression,
 `CONTAINS` looks for text inside a field, and `@ts` always means "the
 timestamp field", whatever it is called in the file.
+
+### 6.1 The edge cases
 
 A few rules decide the edge cases:
 
@@ -549,7 +612,7 @@ A few rules decide the edge cases:
   hold up to 1,000 conditions and listed values. No one types more by hand,
   and the limits keep a pasted search from using unbounded time or memory.
 
-### How a search is read
+### 6.2 How a search is read
 
 I wrote the reader by hand rather than with a parser library. In a trial, I
 built the same part of the grammar three times, with `nom`, with `winnow` and
@@ -561,7 +624,7 @@ hand-written reader also compiled the smallest, and it needs no dependency.
 
 Reading takes three steps. The text is split into tokens: brackets,
 operators, quoted text, names in backticks and bare words. The tokens are
-read into a tree by following the grammar in the appendix. Then the tree is
+read into a tree by following the grammar in Appendix A. Then the tree is
 tidied into a standard shape:
 
 - NOT is moved onto single conditions, so `NOT (a OR b)` becomes
@@ -585,7 +648,7 @@ matches, and that any input at all gives either a search or an error that
 points inside the text. `bytesift-cli check "<search>"` prints a search's
 standard form or points at its mistake.
 
-### What a condition means
+### 6.3 What a condition means
 
 Every condition is decided from the field's text, with escapes decoded. How
 the value was written doesn't matter: `500`, `"500"` and `5e2` are the same
@@ -616,7 +679,7 @@ only makes an answer faster, and tests check that it never changes one.
   single byte except a line break. Literal letters such as `é` match as
   written.
 
-### How a search runs
+### 6.4 How a search runs
 
 bytesift tries to answer as much as it can from memory before touching the
 disk, and to touch the disk as little as possible when it must.
@@ -643,9 +706,6 @@ could turn other bytes into the word. Only the records that pass are read
 properly and checked, the cheapest parts of each AND and OR first. Tests
 check that the shortcut never turns away a matching record.
 
-Each shard sends back how many lines matched, and keeps the matching lines
-themselves for paging and the histogram.
-
 Each shard keeps its own matches, one bit per row, and the coordinator works
 out, for any position in the results, which shard and which line it is, by
 counting the matches of the shards before it. So it never has to merge
@@ -657,9 +717,9 @@ search replaces the one still running. Each shard checks whether a newer
 search has started before every read, and stops if one has, while still
 answering requests for rows in between.
 
-The exact grammar is in the appendix at the end.
+The exact grammar is in Appendix A.
 
-### Answering from memory
+### 6.5 Answering from memory
 
 Memory answers every row with yes, no or maybe. Yes and no are certain, and
 only the maybe rows have their records read and checked. Several things keep
@@ -697,54 +757,7 @@ on generated files and on a file made to be awkward in every way the store
 can be. `bytesift-cli search <file> "<search>" --check-all` does the same
 for any file.
 
-### The histogram
-
-The histogram counts lines, or a search's matches, over time, from the kept
-timestamp field: the one `@ts` stands for. Each shard counts its own rows
-from memory, skipping blocks whose time range falls outside the histogram,
-and the coordinator adds the counts up. Error and fatal lines are counted
-apart and drawn in red on top.
-
-The coordinator first finds the file's earliest and latest time from the
-block summaries, then picks the narrowest round bar width (1 second, 5
-seconds, a minute, 15 minutes, an hour, a day and so on) that covers them in
-at most 120 bars. Bar edges then fall on whole seconds, minutes or hours, and
-the axis stays the same when a search is shown, so bars can be compared.
-
-Dragging across the bars adds a range to the search, such as
-`@ts >= "2026-11-28T09:10:00.000Z" AND @ts < "2026-11-28T10:25:00.000Z"`.
-What was in the search box goes in brackets, so an OR in it can't swallow
-the range. A second drag replaces the range rather than adding another, and
-"Clear time range" takes it away. A range on a search is a narrower search,
-so it only checks the earlier matches, usually settling them from memory.
-
-The histogram needs the timestamp field kept in memory. If it isn't, because
-the file has none or it was left out in the field picker, the histogram
-says so instead of reading the file. Lines without a time are counted and
-shown as a number beside it.
-
-### Counting by field (M4)
-
-Searching finds the lines; counting says what they have in common. Picking a
-field, from the field picker or by clicking one in a record's details, shows
-its most common values among the current search's matches, with how many
-lines have each, such as errors by service. Twenty values are shown at most,
-with the rest added up as "other". Clicking a value adds it to the search,
-so `level == error` becomes `level == error AND service == "ledger"`.
-
-A kept field is counted from memory. Each shard counts the codes of its
-matching rows, which takes a few milliseconds even for millions of lines,
-and the coordinator adds the counts up and turns the codes back into text.
-For a kept number field, bytesift shows the smallest, largest and average
-value instead, since counting every distinct number rarely helps.
-
-A field that isn't kept has to be read from each matching record, the same
-way the raw text is searched, with the same progress line and the same
-limits on memory. Each shard keeps at most 100,000 distinct values; past
-that, the counts are marked as partial rather than growing without limit.
-The gate checks every count against the baseline, as it does for searches.
-
-### Searching the raw text
+### 6.6 Searching the raw text
 
 For regular expressions, bytesift uses the `regex` crate, which matches in
 linear time whatever the pattern, so a crafted pattern can't hang a tab. I
@@ -793,82 +806,99 @@ records searches in about the same time in Chromium, Firefox and WebKit:
 `"connection reset"` in 0.2 to 0.3 s; and `trace_id =~ "^ab"`, whose field
 isn't kept, in 0.3 to 0.4 s.
 
-## How the parts talk to each other
+### 6.7 The histogram
+
+The histogram counts lines, or a search's matches, over time, from the kept
+timestamp field: the one `@ts` stands for. Each shard counts its own rows
+from memory, skipping blocks whose time range falls outside the histogram,
+and the coordinator adds the counts up. Error and fatal lines are counted
+apart and drawn in red on top.
+
+The coordinator first finds the file's earliest and latest time from the
+block summaries, then picks the narrowest round bar width (1 second, 5
+seconds, a minute, 15 minutes, an hour, a day and so on) that covers them in
+at most 120 bars. Bar edges then fall on whole seconds, minutes or hours, and
+the axis stays the same when a search is shown, so bars can be compared.
+
+Dragging across the bars adds a range to the search, such as
+`@ts >= "2026-11-28T09:10:00.000Z" AND @ts < "2026-11-28T10:25:00.000Z"`.
+What was in the search box goes in brackets, so an OR in it can't swallow
+the range. A second drag replaces the range rather than adding another, and
+"Clear time range" takes it away. A range on a search is a narrower search,
+so it only checks the earlier matches, usually settling them from memory.
+
+The histogram needs the timestamp field kept in memory. If it isn't, because
+the file has none or it was left out in the field picker, the histogram
+says so instead of reading the file. Lines without a time are counted and
+shown as a number beside it.
+
+### 6.8 Counting by field (M4)
+
+Searching finds the lines; counting says what they have in common. Picking a
+field, from the field picker or by clicking one in a record's details, shows
+its most common values among the current search's matches, with how many
+lines have each, such as errors by service. Twenty values are shown at most,
+with the rest added up as "other". Clicking a value adds it to the search,
+so `level == error` becomes `level == error AND service == "ledger"`.
+
+A kept field is counted from memory. Each shard counts the codes of its
+matching rows, which takes a few milliseconds even for millions of lines,
+and the coordinator adds the counts up and turns the codes back into text.
+For a kept number field, bytesift shows the smallest, largest and average
+value instead, since counting every distinct number rarely helps.
+
+A field that isn't kept has to be read from each matching record, the same
+way the raw text is searched, with the same progress line and the same
+limits on memory. Each shard keeps at most 100,000 distinct values; past
+that, the counts are marked as partial rather than growing without limit.
+The gate checks every count against the baseline, as it does for searches.
+
+---
+
+## 7. How the parts talk to each other
 
 The page, the coordinator and the shards communicate only by sending messages.
 Every message type is written down in one place, `web/src/protocol/`, and all
 three sides use the same definitions, so a change in one place shows up as an
 error everywhere it matters. The page only ever talks to the coordinator; the
-coordinator is the only thing that talks to shards. Each request carries a
-number, and the reply carries the same number back.
+coordinator is the only thing that talks to shards.
 
-`web/src/protocol/messages.ts` holds the messages that exist so far. The full
-set I'm working towards is below; the search and histogram messages are
-already built.
+`web/src/protocol/messages.ts` is the source of truth: every message is
+defined there, with a short note on each field. This is the set as built.
 
-From the page to the coordinator:
+**Page to coordinator.** Each request carries an `id`, and its replies carry
+the same one.
 
-```ts
-type UiRequest =
-  | { id: number; type: "open"; file: File; format?: Format }
-  | { id: number; type: "setFields"; kept: number[] }   // indexes into the opened file's candidates
-  | { id: number; type: "search"; text: string }           // a newer search replaces an older one
-  | { id: number; type: "rows"; from: number; count: number; search?: number }
-  | { id: number; type: "histogram"; buckets: number; search?: number }
-  | { id: number; type: "record"; row: number }            // one full record, for the details panel
-  | { id: number; type: "close" };
-```
+| Request | What it asks for | Replies with |
+| --- | --- | --- |
+| `open` | Open this file | `progress`, then `opened`; the fields follow as `fieldsProgress` and `fieldsReady` |
+| `rows` | Up to 200 rows from a position, in the file or in a finished search's matches | `rows` |
+| `search` | Run this text, replacing any search still running | `searchStarted`, `searchCleared` or `searchMistake`; then `searchProgress` and `searchDone` |
+| `histogram` | Rows, or a search's matches, over time in at most this many bars | `histogram`, or why there is none |
+| `setFields` | Keep these fields instead | `fieldsStarted`, then the field messages again |
+| `close` | Close the file | — |
 
-From the coordinator back to the page:
+Anything that fails replies with `error`, or `searchFailed` and
+`fieldsFailed` for work already under way. Field and search messages also
+carry a `run` number: each set of fields stored, and each search, is a new
+run, and the page ignores messages from runs it has replaced.
 
-```ts
-type UiEvent =
-  | { type: "progress"; phase: "decompress" | "index"; bytesDone: number; bytesTotal: number; mbPerSec: number }
-  | { type: "opened"; id: number; format: Format; rows: number; fields: FieldInfo[]; timeRange?: [number, number] }
-  | { type: "fieldsProgress"; openId: number; bytesDone: number; bytesTotal: number }
-  | { type: "fieldsReady"; openId: number; ready: FieldsReady }   // missing counts, memory, time
-  | { type: "fieldsFailed"; openId: number; message: string }
-  | { type: "searchStarted"; id: number; run: number; standard: string }
-  | { type: "searchCleared"; id: number }                      // the search was blank
-  | { type: "searchMistake"; id: number; message: string; start: number; end: number }
-  | { type: "searchProgress"; run: number; bytesDone: number; bytesTotal: number }
-  | { type: "searchDone"; run: number; result: SearchResult }  // matches, settled, read, time
-  | { type: "searchFailed"; run: number; message: string }
-  | { type: "rows"; id: number; from: number; rows: RowView[] }  // RowView = { row, text, truncated }
-  | { type: "histogram"; id: number; histogram: HistogramView | null; unavailable?: string }
-    // HistogramView = { start, width, counts, errors, untimed }
-  | { type: "telemetry"; wasmBytes: number; shards: number; cacheHits: number };
-```
+**Coordinator to shard.**
 
-Between the coordinator and each shard:
+| Request | What it asks for |
+| --- | --- |
+| `init` | Index this slice of the file; it carries the engine, compiled once and shared |
+| `storeFields` | Read the slice again and store these fields; a newer run stops an older one |
+| `rows` | Rows from a shard-local position, in the slice or in a finished search's matches |
+| `search` | Run this standard form, narrowing an earlier run if given, and keep these finished runs |
+| `stopSearch` | Stop any unfinished search |
+| `timeRange` | The first and last time in the kept timestamp field |
+| `histogram` | Count rows, or a search's matches, into bars of this width |
 
-```ts
-type ShardRequest =
-  | { type: "init"; shard: number; module: WebAssembly.Module; file: File;
-      start: number; end: number; averageRecordBytes: number; format: Format;
-      fields: FieldSpec[] }
-  | { type: "search"; run: number; standard: string; header: string | null;
-      timestamp: string | null; within: number | null; keep: number[] }
-  | { type: "stopSearch"; keep: number[] }
-  | { type: "rows"; reqId: number; localFrom: number; count: number; search?: number }
-  | { type: "storeFields" }   // the second pass, sent once indexing is done
-  | { type: "timeRange"; reqId: number; timestamp: string; header: string | null }
-  | { type: "histogram"; reqId: number; timestamp: string; header: string | null;
-      search?: number; start: number; width: number; count: number };
-
-type ShardEvent =
-  | { type: "indexed"; shard: number; records: number; quotes: number }
-  | { type: "fieldsProgress"; shard: number; bytesDone: number }
-  | { type: "fieldsStored"; shard: number; fieldBytes: number; missing: number[];
-      storedKinds: number[] }
-  | { type: "searchProgress"; shard: number; run: number; bytesDone: number; bytesTotal: number }
-  | { type: "searchDone"; shard: number; run: number; matches: number; certain: number;
-      checked: number; bytesRead: number }
-  | { type: "searchFailed"; shard: number; run: number; message: string }
-  | { type: "rows"; reqId: number; rows: ShardRow[]; localRows: number[] }
-  | { type: "timeRange"; reqId: number; range: number[] }   // [first, last], or empty
-  | { type: "histogram"; reqId: number; values: number[] };   // counts, errors, untimed
-```
+A shard answers with `progress` and `indexed`, `fieldsProgress` and
+`fieldsStored`, `rows`, `searchProgress` and `searchDone`, `timeRange` and
+`histogram`, or one of `fieldsFailed`, `searchFailed` and `error`. `indexed`
+carries the shard's quote count for CSV, which the check in §4.2 needs.
 
 A few habits keep this fast and predictable. Showing a page of lines costs one
 message to one shard, one read from disk and one call into the engine, however
@@ -881,19 +911,21 @@ WebAssembly engine once and gives the compiled copy to every shard, instead of
 each shard compiling its own. Searches are checked once by the coordinator and
 sent to shards in their standard form. Large results are handed over to the
 receiver rather than copied. Line requests are limited to 200 lines at a time,
-and each line to 16 KB of text; the details panel fetches the full record
-separately when you need it. And the page ignores any reply that belongs to a
+and each line to 16 KB of text; the details panel shows the same text, and
+says when a record was cut short. And the page ignores any reply that belongs to a
 search you have already replaced, so typing quickly never shows stale results.
 
-## What you see on screen
+---
+
+## 8. What you see on screen
 
 The page never touches the log data itself. One module, `engine.ts`, wraps the
 conversation with the coordinator and exposes simple values the screen can
 react to: progress, the open file's details, and the lines to show.
 
-### Scrolling
+### 8.1 Scrolling
 
-As explained in the decisions above, the log view does its own scrolling. It
+As decision 8 in §2 explains, the log view does its own scrolling. It
 keeps a small set of row elements and reuses them as you move. Its position is
 a line number. The mouse wheel, trackpad and keyboard (Page Up/Down, Home, End,
 and `j`/`k`) all move it in lines, and the scrollbar maps its position straight
@@ -902,25 +934,26 @@ million.
 
 Lines are fetched 200 at a time and the most recently used pages are kept,
 along with the pages just above and below the view. A line that hasn't
-arrived yet shows as a placeholder, so the view never jumps. You'll also be
-able to jump straight to a time (M3) or a line number.
+arrived yet shows as a placeholder, so the view never jumps. Jumping straight
+to a time or a line number is still to come.
 
-### Parts of the screen
+### 8.2 Parts of the screen
 
 | Part | What it does |
 | --- | --- |
 | Search bar | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from the log view. A mistake is underlined under the exact word, with the reason below. A line below says how a search is going, or what it found, how much memory settled and how much was read |
 | Stats bar | File size, line count, indexing speed, memory used, and the network-request counter |
+| Scroll test | Measures scrolling on the open file, once its fields are read (see `benchmarks/README.md`) |
 | Histogram | Lines over time, or a search's matches, with errors in red on top. Hover over a bar for its counts; drag across bars to search that time range |
 | Log view | The scrolling list of lines, with line numbers and a coloured bar per log level. After a search, only the matches, each with its line number in the file |
-| Record details | The selected record in full, with its real line breaks, and its kept fields. In M3, a tree or table where clicking a value adds it to the search |
+| Record details | The selected record in full, with its real line breaks, and its kept fields |
 | Field picker | Every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Pick up to eight |
 | File list (M4) | The files open together, each with its format, line count and colour, and why one couldn't be placed by time |
 | Counts panel (M4) | A field's most common values among the current matches, with counts. Click a value to add it to the search |
 | Speed test panel (M4) | Runs the benchmarks in your own browser |
 | Sample loader (M4) | Creates the sample outage file and opens it |
 
-### Reading records
+### 8.3 Reading records
 
 Every row is one line tall, whatever the record holds, because rows of fixed
 height are what let the view scroll through millions of records without
@@ -936,7 +969,7 @@ and debug, green for info, amber for warnings, red for errors and a brighter
 purple for fatal. It comes from the stored level field, so it appears once the
 fields have been read, and not at all for files without a level.
 
-### Changing which fields are kept
+### 8.4 Changing which fields are kept
 
 The field picker lists every field found in the first megabyte, in the order
 they first appear, with the share of records that have it and how it would be
@@ -956,13 +989,15 @@ allow.
 If more than one time or level field is kept, the block summaries use the
 first of each.
 
-### Staying smooth
+### 8.5 Staying smooth
 
 At 60 frames per second, each frame has about 16 milliseconds. Scrolling
 updates only the sixty or so visible rows, the histogram redraws only when its
 data changes, and the stats bar updates at most four times a second.
 
-## Keeping your data private
+---
+
+## 9. Keeping your data private
 
 Saying "your logs never leave your machine" is easy. bytesift is built so the
 browser enforces it and anyone can check it.
@@ -998,7 +1033,9 @@ unpacked gzip files, sample files, and (M4) saved indexes. A storage panel
 (M4) will show how much space each one uses and let you delete them. Log
 content is never written to the browser console or included in error messages.
 
-## Browser support
+---
+
+## 10. Browser support
 
 bytesift aims at the current desktop versions of Chrome, Edge, Firefox and
 Safari, and uses only features all four have. I checked the first version of
@@ -1038,7 +1075,9 @@ special server headers), Chrome's own file-picker API (other browsers don't
 have it), and GPU computing. Phones are not supported in the first release,
 because mobile browsers allow each tab far less memory.
 
-## Measuring speed honestly
+---
+
+## 11. Measuring speed honestly
 
 Speed claims are easy to inflate, so I hold bytesift to a few rules.
 Every published number is measured, never estimated. Every test file can be
@@ -1077,13 +1116,15 @@ typical (median) result and the slow end (95th percentile). Every saved result
 records the machine, the browser and version, and the exact code version, and
 lives in `benchmarks/results/`.
 
-## The sample outage
+---
+
+## 12. The sample outage
 
 `bytesift-gen` creates realistic log files that come out identical, byte for
 byte, every time you give it the same seed. I wrote it for two reasons: the
 speed tests need repeatable files, and anyone trying bytesift should be able to
 load a sample and solve a realistic incident in three searches. The same Rust
-code runs on the command line and, later, inside the web app.
+code runs on the command line and (M4) inside the web app.
 
 To keep the output identical everywhere, it uses its own small random number
 generator (SplitMix64) rather than a library that might change between
@@ -1092,7 +1133,7 @@ time, 2026-11-28 at 08:00 UTC. And it never relies on anything whose order
 could vary between runs. A test checks that the same seed always produces the
 same bytes.
 
-Today (M1) it produces six hours of ordinary background traffic. In M4 it will
+Today it produces six hours of ordinary background traffic. In M4 it will
 tell a story. Over a six-hour window, five services (`api-gateway`,
 `payments`, `ledger`, `auth` and `healthcheck`) handle normal daily traffic
 with the usual scattering of errors. Three hours and eight minutes in, a new
@@ -1115,42 +1156,30 @@ the cause:
 The sample generator writes the same events as JSON lines, CSV or logfmt, at
 any size; a gzipped file is one of them compressed with `gzip`.
 
-## Milestones
+---
+
+## 13. Milestones
 
 I've split the work into four milestones. Each ends with a check that has
 to pass before I start the next one. The first milestone deals with the
 biggest unknown, how fast browsers can actually read a local file, before anything
 else depends on the answer.
 
-```text
-┌──────────────────────┬──────────────────────┬──────────────────────┬──────────────────────┐
-│ M1                   │ M2                   │ M3                   │ M4                   │
-│ Foundations          │ Indexing and viewing │ Searching            │ Polish and proof     │
-├──────────────────────┼──────────────────────┼──────────────────────┼──────────────────────┤
-│ Project set-up       │ Stored field values  │ Reading searches     │ Sample outage        │
-│ Coordinator + shards │ Block summaries      │ Answering from memory│ Speed test panel     │
-│ Line index           │ logfmt and CSV       │ Quick text check     │ Saved indexes        │
-│ Gzip support         │ Safe CSV splitting   │ Result sets          │ Storage panel        │
-│ Custom scrolling     │ Field picker         │ Histogram            │ Tests in 3 browsers  │
-│                      │                      │                      │ Several files at once│
-│                      │                      │                      │ Counting by field    │
-│                      │                      │                      │ Gzip in 3 browsers   │
-├──────────────────────┼──────────────────────┼──────────────────────┼──────────────────────┤
-│ Done when:           │ Done when:           │ Done when:           │ Done when:           │
-│ file reading speed   │ a 2 GB file scrolls  │ searches give the    │ measured results     │
-│ is measured in       │ smoothly in all      │ same answers as the  │ are published in     │
-│ Chrome, Firefox and  │ three browsers       │ TypeScript baseline  │ the README           │
-│ Safari               │                      │ on every test file   │ and merged files and │
-│                      │                      │                      │ counts agree with    │
-│                      │                      │                      │ the baseline         │
-└──────────────────────┴──────────────────────┴──────────────────────┴──────────────────────┘
-```
+| | Milestone | What it covers | Done when | Status |
+| --- | --- | --- | --- | --- |
+| M1 | Foundations | Project set-up, the coordinator and shards, the line index, gzip support, custom scrolling | File reading speed is measured in Chrome, Firefox and Safari | Done in Chrome and Edge (§13.1) |
+| M2 | Indexing and viewing | Stored field values, block summaries, logfmt and CSV, safe CSV splitting, the field picker | A 2 GB file scrolls smoothly in all three browsers | Done in Chrome and Edge (§13.2) |
+| M3 | Searching | Reading searches, answering from memory, the quick text check, result sets, the histogram | Searches give the same answers as the TypeScript baseline on every test file | Done (§13.3) |
+| M4 | Polish and proof | Several files at once, counting by field, the sample outage, a speed test panel, saved indexes, a storage panel, tests in three browsers, gzip in all three | Measured results are published in the README, and merged files and counts agree with the baseline | Next |
+
+Firefox and Safari still have to be measured on real machines for M1 and M2;
+the headless runs so far are in §13.2.
 
 CSV and gzip support are both in the first release. Gzip comes first, in M1,
 because it affects how files are read at the most basic level. CSV comes in
 M2, alongside logfmt.
 
-### Milestone 1 results
+### 13.1 Milestone 1 results
 
 M1 is done. I closed it on the browsers I could measure on real hardware,
 Chrome and Edge on Windows, with Firefox and Safari still to be measured on a
@@ -1191,7 +1220,7 @@ it: Edge's stream speed rose from 1,265 to 1,967 MB/s, while its slices stayed
 slow and erratic. Both runs pointed the same way, and the first is kept in the
 git history of `benchmarks/results/`.
 
-### Milestone 2 results
+### 13.2 Milestone 2 results
 
 M2 is done. As with M1, I closed it on Chrome and Edge on real hardware, with
 Firefox and Safari still to be measured on a real machine. The saved reports
@@ -1234,14 +1263,14 @@ In headless test runs, Chromium and Firefox pass too. WebKit misses at about
 the time goes into painting in the headless build. I'll check this on a real
 Mac before reading anything into it.
 
-### Milestone 3 results
+### 13.3 Milestone 3 results
 
 M3 is done: on every test file, bytesift gives the same answer as the
 TypeScript baseline to every search, row for row.
 
 The baseline, in `web/src/baseline/`, is a plain TypeScript version of
-searching. I wrote it from the rules in this document, "What a condition
-means" and the grammar in the appendix, rather than by translating the Rust,
+searching. I wrote it from the rules in this document, §6.3 and the
+grammar in Appendix A, rather than by translating the Rust,
 so a mistake in one is unlikely to be repeated in the other. It splits a file
 into records, reads every record's fields, and checks each search the
 straightforward way, with no memory, block summaries or quick checks. The
@@ -1289,10 +1318,13 @@ Three things the gate doesn't cover:
   ones made of several joined pieces, and check they give the same counts
   as the plain files.
 - **The browser itself.** The gate uses the command-line tool, which runs
-  the same engine. The browser tests in Chromium, Firefox and WebKit check
-  that searches give the command-line tool's counts.
+  the same engine. I've checked in Chromium, Firefox and WebKit that searches
+  give the command-line tool's counts; automated tests in all three come in
+  M4.
 
-## Risks
+---
+
+## 14. Risks
 
 The biggest risk is simply how fast browsers can read a local file. Text
 searches can never be faster than that, and the speed may differ a lot between
@@ -1308,15 +1340,18 @@ browsers. That's why I measure it in M1, before building anything on top of it.
 | Starting eight engines takes noticeable time | Slower first open | The engine is compiled once and shared with every shard (already done) |
 | Safari limits memory or the number of workers more tightly | Large files fail in Safari | Use fewer shards and smaller buffers in Safari; test a 5 GB file there in M4 |
 
-## Yet to decide
+---
+
+## 15. Yet to decide
 
 These are choices I haven't made yet, and what each one depends on.
 
 **How many shards a file should get.** Right now files under 32 MB get one
 shard and everything else gets one per core. A smoother rule, scaling the
-number of shards with file size, might open medium-sized files faster. I'll
-decide once M1's measurements show where starting a worker stops being worth
-it.
+number of shards with file size, might open medium-sized files faster. M1
+measured reading speed, not what each extra worker costs to start, so I'll
+decide once I've timed opening medium-sized files with different numbers of
+shards.
 
 **Whether to handle free-form text logs better.** Plain `.log` files with no
 structure can only be searched as text for now. A later version could let
@@ -1327,8 +1362,9 @@ out of any log. It's useful, but not needed for the first release.
 use commas, double quotes and a header row. Files separated by tabs or
 semicolons, and files with no header, are common in practice. Supporting them
 means guessing the separator and whether the first row is a header, and both
-guesses can be wrong in ways that are hard to notice. I'll decide once
-field reading (the next step) shows how much a wrong guess would hurt.
+guesses can be wrong in ways that are hard to notice: a wrong separator
+gives every row the wrong columns. I'll decide once I've seen how often real
+exports need it.
 
 **Whether saved indexes are on by default.** Saving an index makes reopening a
 file nearly instant, but it leaves a summary of the file in the browser's
@@ -1349,7 +1385,9 @@ local time with no zone. A setting to shift one file's times by a fixed
 amount would fix most cases. I'll decide whether it's needed once I've
 merged real logs from a few machines.
 
-## Rules to keep
+---
+
+## 16. Rules to keep
 
 A few things are easy to break by accident and expensive to notice late, so
 I hold to these rules.
@@ -1372,7 +1410,9 @@ policy allows.
 **No network after load.** After opening any file, the network-request counter
 must still read 0.
 
-## Appendix: the search grammar
+---
+
+## Appendix A. The search grammar
 
 This is the exact grammar the search reader follows. Words in quotes are
 written literally; braces mean "repeated any number of times"; square

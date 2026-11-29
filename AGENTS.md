@@ -1,9 +1,10 @@
-# Working on bytesift with a coding agent
+# bytesift — Guide for coding agents
 
-This file is for coding agents (Codex, Cursor, Copilot, Claude Code and
-others) and the people directing them. It says where things are, how to check
-your work, and what must never break. The binding rules are in
-`CONTRIBUTING.md`; this file doesn't replace them, it points the way.
+- **For:** coding agents (Codex, Cursor, Copilot, Claude Code and others) and the people
+  directing them.
+- **Binding rules:** [`CONTRIBUTING.md`](CONTRIBUTING.md). This file doesn't replace them; it
+  says where things are, how to check your work, and what must never break.
+- **Design:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), by section number.
 
 This is the one agent guide for the project, read directly by most coding
 tools. Claude Code reads it on its own when no `CLAUDE.md` exists. If you keep
@@ -11,10 +12,12 @@ a personal `CLAUDE.md` (git ignores it), add the line `@AGENTS.md` to it so
 Claude Code follows this guide too.
 
 bytesift is a browser-based log analyzer. A Rust engine, compiled to
-WebAssembly, indexes multi-gigabyte log files in parallel workers. The file
-never leaves the user's machine. `docs/ARCHITECTURE.md` explains how it works.
+WebAssembly, indexes and searches multi-gigabyte log files in parallel
+workers. The file never leaves the user's machine.
 
-## Read before changing anything
+---
+
+## 1. Read before changing anything
 
 1. `CONTRIBUTING.md`: the rules every change must follow.
 2. The section of `docs/ARCHITECTURE.md` that covers what you're changing.
@@ -26,7 +29,9 @@ support a feature before it's used: current Chrome, Edge, Firefox and Safari,
 inside workers where that matters. If something can't be confirmed, say so
 rather than guess.
 
-## Where code goes
+---
+
+## 2. Where code goes
 
 bytesift uses a ports-and-adapters design. Decide which layer a change
 belongs to before writing it.
@@ -41,12 +46,15 @@ belongs to before writing it.
 | Page | `web/src/engine.ts`, `web/src/ui`, `web/src/App.tsx` | Display and input only. Never touches log bytes |
 | Sample data | `crates/bytesift-gen` | Deterministic log generator |
 | Speed test | `web/src/bench`, `web/src/workers/readBench.ts` | File-reading speed test page (`bench.html`) |
+| Baseline | `web/src/baseline`, `web/scripts/check-baseline.ts` | The plain TypeScript version of searching, and the gate that compares it with the engine. Written from the rules in the docs, never translated from the Rust |
 
 If logic starts to appear in an adapter, move it into the core. If the core
 starts to need something from outside, add a trait (a port) in the core and
 implement it in an adapter.
 
-## Commands
+---
+
+## 3. Commands
 
 Run from the repository root unless noted.
 
@@ -71,7 +79,9 @@ npm run check-baseline   # bytesift's answers against the TypeScript baseline
 cargo run --release -p bytesift-gen -- --size-mb 100 --seed 42 --out sample.jsonl
 ```
 
-## Done means all of this passes
+---
+
+## 4. Done means all of this passes
 
 - `cargo fmt --all --check`, both `cargo clippy` commands and `cargo test`
 - `./scripts/check-line-length.sh`
@@ -86,7 +96,9 @@ cargo run --release -p bytesift-gen -- --size-mb 100 --seed 42 --out sample.json
 Report what you actually ran and what it showed. If a check couldn't be run,
 say so; don't describe it as passing.
 
-## Rules that are easy to miss
+---
+
+## 5. Rules that are easy to miss
 
 These are all in `CONTRIBUTING.md`. They're repeated here because agents tend
 to get them wrong.
@@ -114,7 +126,9 @@ to get them wrong.
 - **No new dependency without a stated reason.** Each one is a security and
   maintenance cost.
 
-## Things specific to this codebase
+---
+
+## 6. Things specific to this codebase
 
 - **Record rule.** `RecordIndexer` and `find_records` in
   `crates/bytesift-core/src/index.rs` must agree on what a record is (non-blank,
@@ -142,7 +156,9 @@ to get them wrong.
 - **`.cargo/config.toml` turns on WebAssembly SIMD.** Don't remove it: the fast
   search paths depend on it.
 
-## Writing docs and commits
+---
+
+## 7. Writing docs and commits
 
 - Docs are written in first person, in plain language, with technical terms
   explained the first time they appear. They never link to outside websites;

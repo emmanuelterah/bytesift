@@ -150,26 +150,26 @@ file. [`benchmarks/README.md`](benchmarks/README.md) explains how to run it and 
 2. **Cut slices on whole records.** A slice boundary can't fall inside a record, even in CSV,
    where a quoted value may hold line breaks. Each shard checks its first cut and redoes its
    work if the guess was wrong, so the result is right either way
-   ([details](docs/ARCHITECTURE.md#splitting-a-csv-file-safely)).
+   ([details](docs/ARCHITECTURE.md#42-splitting-a-csv-file-safely)).
 3. **Keep a little, compactly.** Up to eight fields, picked automatically and changeable in the
    field picker, are stored at about 16 bytes a record, with a summary per block of 4,096
    records: its time range, its levels and the range of each number
-   ([details](docs/ARCHITECTURE.md#what-is-kept-in-memory)).
+   ([details](docs/ARCHITECTURE.md#5-what-is-kept-in-memory)).
 4. **Answer from memory first.** A search is planned against the kept fields. Each block is
    judged from its summary as no, yes or mixed, and only mixed blocks look at their rows. Most
    searches on kept fields finish without reading the file at all
-   ([details](docs/ARCHITECTURE.md#answering-from-memory)).
+   ([details](docs/ARCHITECTURE.md#65-answering-from-memory)).
 5. **Read only what's left.** What memory can't settle is checked in the raw text, but only in
    the stretches that still have records to check, with a quick byte-level test first. Regular
    expressions use an engine that runs in linear time, so no pattern can hang a tab
-   ([details](docs/ARCHITECTURE.md#searching-the-raw-text)).
+   ([details](docs/ARCHITECTURE.md#66-searching-the-raw-text)).
 6. **Narrow, don't restart.** A search that narrows the previous one, such as adding a time range
    by dragging across the histogram, only rechecks the earlier matches.
 7. **Draw only what's visible.** Browsers can't draw an element tall enough for tens of millions
    of lines, so the log view does its own scrolling and asks for one screen of rows at a time.
 8. **Lock the page.** The security policy lets the page load only its own files and send data
    nowhere, and the stats bar counts requests so anyone can check
-   ([details](docs/ARCHITECTURE.md#keeping-your-data-private)).
+   ([details](docs/ARCHITECTURE.md#9-keeping-your-data-private)).
 
 ## Searching
 
@@ -193,8 +193,8 @@ path =~ "^/api/v2/payments" message CONTAINS "timeout"
 | `"plain words"` | Text anywhere in the record |
 
 A mistake is underlined under the exact word, with the reason below it. The full rules, including
-every edge case, are in [Searching](docs/ARCHITECTURE.md#searching-m3) and the grammar in the
-[appendix](docs/ARCHITECTURE.md#appendix-the-search-grammar).
+every edge case, are in [Searching](docs/ARCHITECTURE.md#6-searching) and the grammar in the
+[appendix](docs/ARCHITECTURE.md#appendix-a-the-search-grammar).
 
 ## Milestones
 
@@ -219,7 +219,7 @@ replacement for a hosted log platform. Here's where it stands, plainly:
 | Files | One file at a time | Several at once, merged by time (M4) |
 | Analysis | Finding lines, and counting them over time | Counting a field's values among the matches (M4) |
 | Live logs | A file as it is when opened | Following a file as it grows isn't planned |
-| Formats | JSON lines, logfmt and CSV with commas and a header | Tabs, semicolons and headerless CSV are [yet to decide](docs/ARCHITECTURE.md#yet-to-decide) |
+| Formats | JSON lines, logfmt and CSV with commas and a header | Tabs, semicolons and headerless CSV are [yet to decide](docs/ARCHITECTURE.md#15-yet-to-decide) |
 | Free-form text | Plain text search only | Describing your own line format, later |
 | Reopening | Each open re-reads the file | Saved indexes, so reopening takes moments (M4) |
 | Browsers | Measured in Chrome and Edge | Firefox and Safari on real machines, tests in all three (M4) |
