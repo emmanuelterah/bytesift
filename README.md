@@ -14,8 +14,10 @@ parts it needs, when it needs them.
 > are kept in memory in 16 bytes per record. Rows are coloured by log level,
 > you can choose which fields are kept, and any record can be read in full. A
 > 2 GB file can be scrolled after about a second, and every frame lands on
-> time in Chrome and Edge. Next comes searching. I've written up the full
-> design in `docs/ARCHITECTURE.md`.
+> time in Chrome and Edge. I'm now on the third milestone, searching:
+> searches can be read and checked, with mistakes pointed out word by word,
+> but can't be run yet. I've written up the full design in
+> `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
 
@@ -52,7 +54,7 @@ you can confirm in your browser's developer tools.
 
 | Folder | What it holds |
 | --- | --- |
-| `crates/bytesift-core` | The engine: recognising file formats, finding lines, and (later) searching |
+| `crates/bytesift-core` | The engine: recognising file formats, finding lines, and searching |
 | `crates/bytesift-wasm` | The small layer that connects the engine to the browser |
 | `crates/bytesift-cli` | The same engine as a command-line tool |
 | `crates/bytesift-gen` | A generator for realistic sample log files |
@@ -82,6 +84,8 @@ cargo run --release -p bytesift-cli -- index sample.jsonl
 cargo run --release -p bytesift-cli -- fields sample.jsonl 0
 # See which fields it keeps in memory, and what that costs
 cargo run --release -p bytesift-cli -- columns sample.jsonl
+# Check a search: prints its standard form, or points at the mistake
+cargo run --release -p bytesift-cli -- check 'status >= 500 AND latency_ms > 2s'
 
 # Start the web app
 cd web
@@ -113,8 +117,9 @@ and Safari 16.4 or later, and only uses features all four support.
    colours, the field picker, reading records in full, and a 2 GB file
    measured scrolling smoothly in Chrome and Edge. Firefox and Safari are
    still to be measured on real machines.
-3. **Searching.** A search language, fast answers from memory, quick text
-   search across all cores, and a histogram of matches over time.
+3. **Searching** (in progress). Reading searches is done. Still to come: fast
+   answers from memory, quick text search across all cores, result sets, and
+   a histogram of matches over time.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
    test, saved indexes, and automated tests in all three browser engines.
 

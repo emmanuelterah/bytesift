@@ -495,6 +495,59 @@ A few rules decide the edge cases:
 - Selecting a time range on the histogram adds an `@ts` condition to the search.
 - When a search has a mistake in it, the error points at the exact word, and
   the search bar underlines it.
+- Keywords are reserved. To search for a word like "in" or "and", put it in
+  quotes: `user logged "in"`.
+- Text values go in double quotes. Bare values can only be numbers,
+  durations, `true` and `false`, so `level == ERROR` is a mistake and
+  `level == "ERROR"` is right.
+- Inside double quotes, `\"` is a quote and `\\` a backslash. Any other
+  backslash stays as written, so regular expressions such as `"\d+\.json"`
+  need no doubling.
+- `@ts` takes any time bytesift can read in a log, quoted or not, Unix time
+  included: `@ts >= 1764340200`. A field actually called `@ts` is written in
+  backticks.
+- Names with characters such as spaces go in backticks: `` `user name` ``.
+  Dots in a plain name separate the parts of a path into nested values, as in
+  `http.status`; inside backticks they're part of the name.
+- A search can be up to 16 KB long, nest brackets and NOT up to 64 deep, and
+  hold up to 1,000 conditions and listed values. No one types more by hand,
+  and the limits keep a pasted search from using unbounded time or memory.
+
+### How a search is read
+
+I wrote the reader by hand rather than with a parser library. In a trial, I
+built the same part of the grammar three times, with `nom`, with `winnow` and
+by hand, and gave each the same ten broken searches. Only the hand-written
+one pointed at the exact word every time and said what was wrong in plain
+words. The libraries reported a position with a generic or internal message,
+and one quietly read `12xs` as the number 12 followed by the word "xs". The
+hand-written reader also compiled the smallest, and it needs no dependency.
+
+Reading takes three steps. The text is split into tokens: brackets,
+operators, quoted text, names in backticks and bare words. The tokens are
+read into a tree by following the grammar in the appendix. Then the tree is
+tidied into a standard shape:
+
+- NOT is moved onto single conditions, so `NOT (a OR b)` becomes
+  `NOT a AND NOT b`. It is never folded into an operator, because
+  `NOT status == 500` holds for records without `status` and `status != 500`
+  doesn't.
+- ANDs inside ANDs and ORs inside ORs are merged, their parts are sorted, and
+  repeats are dropped. `IN` lists are sorted the same way, and `IN` with one
+  value becomes `==`.
+- Durations become milliseconds, and times for `@ts` become timestamps.
+
+The tidied tree is then written back out as text, the search's standard form.
+Two searches that mean the same thing have the same standard form, which is
+how a remembered search is recognised. It is also what the coordinator sends
+to the shards, instead of a separate binary form. Each shard reads it again,
+which takes microseconds, so there is only one reader to keep correct.
+
+Tests check that thousands of generated searches read back from their
+standard form unchanged, that tidying never changes which records a search
+matches, and that any input at all gives either a search or an error that
+points inside the text. `bytesift-cli check "<search>"` prints a search's
+standard form or points at its mistake.
 
 ### How a search runs
 
@@ -574,7 +627,7 @@ type ShardRequest =
   | { type: "init"; shard: number; module: WebAssembly.Module; file: File;
       start: number; end: number; averageRecordBytes: number; format: Format;
       fields: FieldSpec[] }
-  | { type: "query"; queryId: number; ast: Uint8Array }   // the search, already checked by the coordinator
+  | { type: "query"; queryId: number; standard: string }  // the search, already checked by the coordinator
   | { type: "rows"; queryId: number | null; localRows: Uint32Array }
   | { type: "storeFields" }   // the second pass, sent once indexing is done
   | { type: "histogram"; queryId: number | null; t0: number; bucketMs: number; buckets: number };
@@ -598,7 +651,7 @@ never grows past 16 MB, so one enormous line can't use unbounded memory; a
 line longer than that is shown cut short. The coordinator compiles the
 WebAssembly engine once and gives the compiled copy to every shard, instead of
 each shard compiling its own. Searches are checked once by the coordinator and
-sent to shards in a compact form. Large results are handed over to the
+sent to shards in their standard form. Large results are handed over to the
 receiver rather than copied. Line requests are limited to 200 lines at a time,
 and each line to 16 KB of text; the details panel fetches the full record
 separately when you need it. And the page ignores any reply that belongs to a
@@ -972,11 +1025,6 @@ number of shards with file size, might open medium-sized files faster. I'll
 decide once M1's measurements show where starting a worker stops being worth
 it.
 
-**Which Rust library reads searches.** The two main candidates, `nom` and
-`winnow`, can both do the job. What matters most is how clearly they let me
-point at the exact mistake in a search. I'll build a small trial with each at
-the start of M3 and keep whichever gives better error messages.
-
 **Whether to handle free-form text logs better.** Plain `.log` files with no
 structure can only be searched as text for now. A later version could let
 people describe their own line format with a pattern, so fields can be pulled
@@ -1020,9 +1068,11 @@ must still read 0.
 
 ## Appendix: the search grammar
 
-For anyone implementing the search reader, this is the exact grammar. Words
-in quotes are written literally; braces mean "repeated any number of times";
-square brackets mean "optional".
+This is the exact grammar the search reader follows. Words in quotes are
+written literally; braces mean "repeated any number of times"; square
+brackets mean "optional". Keywords (AND, OR, NOT, CONTAINS, ICONTAINS, IN and
+EXISTS) can be written in any case, and are never read as a word or a plain
+field name.
 
 ```text
 query      = or_expr ;
@@ -1036,8 +1086,12 @@ predicate  = field cmp value
            | field "IN" "(" value { "," value } ")"
            | field "EXISTS" ;
 cmp        = "==" | "!=" | ">" | ">=" | "<" | "<=" ;
-field      = name { "." name } | "`" { any - "`" } "`" ;
-value      = number | string | duration | timestamp ;
-term       = string | word ;                        (* searched for anywhere in the record *)
+field      = "@ts" | name { "." name } | "`" { any - "`" } "`" ;
+name       = name_char { name_char } ;               (* letters, digits, _ - @ $ *)
+value      = number | duration | "true" | "false" | string ;   (* after @ts: any time *)
+number     = [ "-" ] digits [ "." digits ] [ ( "e" | "E" ) [ "+" | "-" ] digits ] ;
 duration   = number ( "ms" | "s" | "m" | "h" ) ;
+term       = string | word ;                        (* searched for anywhere in the record *)
+word       = any characters up to a space or one of ( ) " ` , = ! < > ;
+string     = '"' { any - '"' | '\"' | '\\' } '"' ;   (* other backslashes stay as written *)
 ```
