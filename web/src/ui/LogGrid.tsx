@@ -1,7 +1,9 @@
 import {
   createEffect,
   createMemo,
+  createRenderEffect,
   createSignal,
+  For,
   Index,
   on,
   onCleanup,
@@ -9,23 +11,22 @@ import {
   Show,
 } from "solid-js";
 import { engine, fetchRows, keptFields } from "../engine";
-import type { RowView } from "../protocol/messages";
+import type { Candidate, RowView } from "../protocol/messages";
 import FieldPicker from "./FieldPicker";
 import { count, oneLine } from "./format";
-import { levelClass } from "./levels";
+import { levelClass, levelWord } from "./levels";
 import RecordDetail from "./RecordDetail";
 import { registerScrollControl } from "./scrollControl";
-import ScrollTest from "./ScrollTest";
+import ScrollTestPanel from "./ScrollTest";
 import Histogram from "./Histogram";
 import SearchBar from "./SearchBar";
-import { focusSearch } from "./searchFocus";
 
 /**
- * Must match `h-[22px]` and `leading-[22px]`. Fixed sizes are CSS classes:
+ * Must match `h-[24px]` and `leading-[24px]`. Fixed sizes are CSS classes:
  * Solid writes constant styles as a style="" attribute, which the production
  * security policy blocks.
  */
-const ROW_HEIGHT = 22;
+const ROW_HEIGHT = 24;
 const PAGE_SIZE = 200;
 /** The pages furthest from the view are dropped first. */
 const MAX_CACHED_PAGES = 50;
@@ -102,7 +103,8 @@ export default function LogGrid() {
     }),
   );
 
-  // A new set of rows starts at the top, with nothing selected.
+  // A new set of rows starts at the top, with nothing selected. The rows settle
+  // in as the timeline's bars do: one beat, on the one element holding them.
   createEffect(
     on(
       searchKey,
@@ -111,6 +113,7 @@ export default function LogGrid() {
         setSelected(null);
         setDetailOpen(false);
         setLoadError(null);
+        settle(viewport);
       },
       { defer: true },
     ),
@@ -197,7 +200,8 @@ export default function LogGrid() {
   /**
    * Arrows, j/k, Page Up/Down, Space, Home, End scroll. With a row selected,
    * the arrows and j/k move the selection instead. Enter shows the selected
-   * row in full; Escape closes it, then clears the selection.
+   * row in full; Escape closes it, then clears the selection. "/" is handled
+   * by the search field, from anywhere.
    */
   const onKey = (event: KeyboardEvent) => {
     const chosen = selected();
@@ -211,11 +215,6 @@ export default function LogGrid() {
     if (event.key === "Escape") {
       if (detailOpen()) setDetailOpen(false);
       else setSelected(null);
-      event.preventDefault();
-      return;
-    }
-    if (event.key === "/") {
-      focusSearch();
       event.preventDefault();
       return;
     }
@@ -273,119 +272,280 @@ export default function LogGrid() {
     if (event.target === track) dragTo(event.clientY, thumbHeight() / 2);
   };
 
+  const columns = createMemo(() => keptFields().map(columnFor));
+  const fieldsWords = () => {
+    const state = engine.fields();
+    if (state.status === "reading") {
+      const share = state.bytesTotal ? (100 * state.bytesDone) / state.bytesTotal : 0;
+      return `Reading the kept fields, ${Math.min(99, share).toFixed(0)}%`;
+    }
+    if (state.status === "failed") return `The kept fields couldn't be read: ${state.message}`;
+    return "";
+  };
+
   return (
-    <div class="flex min-h-0 flex-1 flex-col gap-2">
+    <div class="flex min-h-0 flex-1 flex-col gap-4">
       <SearchBar />
       <Histogram />
-      <div class="flex items-center gap-3 text-xs text-zinc-500">
-        <span>
-          Click a row, then Enter to see it in full; double-click works too.
-        </span>
-        <span class="ml-auto" />
-        <ScrollTest />
-        <FieldPicker />
-      </div>
-      <Show when={loadError()}>
-        <div
-          class="rounded-md border border-red-900 bg-red-950/40 px-3 py-2 text-sm
-            text-red-300"
-        >
-          Some lines could not be loaded: {loadError()}
-        </div>
-      </Show>
-      <div
-        class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-md border border-zinc-800
-          bg-zinc-900"
+      <section
+        class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-panel border border-hairline
+          bg-layer"
+        aria-label="Log lines"
       >
-        <Show when={engine.info()?.header}>
-          {(header) => (
-            <div
-              class="flex h-[22px] shrink-0 whitespace-pre border-b border-zinc-800 font-mono
-                text-[12.5px] leading-[22px] text-zinc-500"
-              title="CSV header row"
+        <div class="flex h-11 shrink-0 items-center gap-4 border-b border-hairline px-4">
+          <span class="text-[13px] text-ink-2">
+            <Show
+              when={engine.shown()}
+              fallback={
+                <>
+                  <span class="font-medium text-ink">{count(totalRows())}</span> lines
+                </>
+              }
             >
-              <span class="w-1 shrink-0" />
-              <span class="w-24 shrink-0 select-none pr-3 text-right">header</span>
-              <span class="truncate">{oneLine(header())}</span>
-            </div>
-          )}
-        </Show>
-        <div class="flex min-h-0 flex-1">
-          <div
-            ref={viewport}
-            class="relative min-w-0 flex-1 overflow-hidden font-mono text-[12.5px] outline-none
-            focus-visible:ring-1 focus-visible:ring-sky-600"
-            tabindex="0"
-            onWheel={onWheel}
-            onKeyDown={onKey}
-            aria-label={
-              engine.shown()
-                ? `Matching log lines, ${count(totalRows())} in total`
-                : `Log lines, ${count(totalRows())} in total`
-            }
-          >
-            {/* Index keeps one element per on-screen slot and only updates what's
-                inside, so scrolling never rebuilds rows. */}
-            <Index each={shownRows()}>
-              {(item, i) => (
-                <div
-                  class="absolute right-0 left-0 flex h-[22px] cursor-default whitespace-pre
-                  leading-[22px] hover:bg-zinc-800/60"
-                  classList={{ "bg-sky-900/50 hover:bg-sky-900/60": selected() === item().row }}
-                  // A slot's position never changes. Set directly: a constant style
-                  // becomes a style="" attribute, which the security policy blocks.
-                  ref={(el) => (el.style.top = `${i * ROW_HEIGHT}px`)}
-                  onClick={() => {
-                    setSelected(item().row);
-                    viewport.focus();
-                  }}
-                  onDblClick={() => {
-                    setSelected(item().row);
-                    setDetailOpen(true);
-                  }}
-                >
-                  <span
-                    class={`w-1 shrink-0 ${levelClass(
-                      levelAt() >= 0 ? item().view?.fields[levelAt()] : undefined,
-                    )}`}
-                  />
-                  <span class="w-24 shrink-0 select-none pr-3 text-right text-zinc-600">
-                    {item().view ? item().view!.row + 1 : ""}
-                  </span>
-                  <span
-                    class="truncate text-zinc-300"
-                    classList={{ "text-zinc-700": !item().view }}
-                  >
-                    {item().view ? oneLine(item().view!.text) : "…"}
-                  </span>
-                </div>
-              )}
-            </Index>
-          </div>
-          <div
-            ref={track}
-            class="relative w-3 shrink-0 border-l border-zinc-800 bg-zinc-950"
-            onPointerDown={onTrackDown}
-          >
-            <div
-              class="absolute right-0.5 left-0.5 cursor-grab rounded bg-zinc-600 hover:bg-zinc-500"
-              style={{ top: `${thumbTop()}px`, height: `${thumbHeight()}px` }}
-              onPointerDown={onThumbDown}
-            />
+              <span class="font-medium text-ink">{count(totalRows())}</span>{" "}
+              {totalRows() === 1 ? "match" : "matches"} of {count(engine.info()?.rows ?? 0)} lines
+            </Show>
+          </span>
+          <Show when={fieldsWords()}>
+            <span
+              class="truncate text-[12.5px]"
+              classList={{
+                "text-error": engine.fields().status === "failed",
+                "text-ink-3": engine.fields().status !== "failed",
+              }}
+            >
+              {fieldsWords()}
+            </span>
+          </Show>
+          <div class="ml-auto flex items-center gap-4">
+            <span class="hidden text-[12px] text-ink-3 xl:inline">
+              Select a row and press Enter to read it in full
+            </span>
+            <FieldPicker />
           </div>
         </div>
-      </div>
-      <Show when={detailOpen() && selected() !== null}>
-        <RecordDetail
-          row={viewOf(selected()!)?.row ?? selected()!}
-          view={viewOf(selected()!)}
-          onClose={() => {
-            setDetailOpen(false);
-            viewport.focus();
-          }}
-        />
-      </Show>
+        <div class="flex min-h-0 flex-1">
+          <div class="flex min-w-0 flex-1 flex-col">
+            <Show when={loadError()}>
+              <div class="border-b border-hairline px-4 py-2 text-[12.5px] text-error" role="alert">
+                Some lines couldn't be loaded: {loadError()}
+              </div>
+            </Show>
+            <div
+              class="flex h-8 shrink-0 items-center gap-4 border-b border-hairline pr-6 font-mono
+                text-[12.5px] whitespace-pre"
+              aria-hidden="true"
+            >
+              <span class="w-[3px] shrink-0 self-stretch" />
+              <span class="w-[8ch] shrink-0 pr-1 text-right font-sans text-[12px] text-ink-3">
+                Row
+              </span>
+              <For each={columns()}>
+                {(column) => (
+                  <span
+                    class={`${column.width} shrink-0 truncate font-sans text-[12px] text-ink-3`}
+                  >
+                    {column.name}
+                  </span>
+                )}
+              </For>
+              <span class="min-w-0 flex-1 truncate font-sans text-[12px] text-ink-3">
+                <Show when={engine.info()?.header} fallback="Record">
+                  {(header) => <span class="font-mono text-[12px]">{oneLine(header())}</span>}
+                </Show>
+              </span>
+            </div>
+            <div class="flex min-h-0 flex-1">
+              <div
+                ref={viewport}
+                class="relative min-w-0 flex-1 overflow-hidden font-mono text-[12.5px]
+                  outline-none focus-visible:[box-shadow:inset_0_0_0_2px_var(--accent)]"
+                tabindex="0"
+                onWheel={onWheel}
+                onKeyDown={onKey}
+                aria-label={
+                  engine.shown()
+                    ? `Matching log lines, ${count(totalRows())} in total`
+                    : `Log lines, ${count(totalRows())} in total`
+                }
+              >
+                <Show when={totalRows() === 0 && engine.shown()}>
+                  <div
+                    class="flex h-full items-center justify-center font-sans text-[13px]
+                      text-ink-3"
+                  >
+                    No lines match this search. Press Escape in the search field to clear it.
+                  </div>
+                </Show>
+                {/* Index keeps one element per on-screen slot and only updates what's
+                    inside, so scrolling never rebuilds rows. */}
+                <Index each={shownRows()}>
+                  {(item, i) => (
+                    <div
+                      class="absolute right-0 left-0 flex h-[24px] cursor-default items-stretch
+                        gap-4 whitespace-pre leading-[24px] [contain:strict]"
+                      classList={{
+                        "bg-accent-soft": selected() === item().row,
+                        "hover:bg-[var(--hover-tint)]": selected() !== item().row,
+                      }}
+                      // A slot's position never changes. Set directly: a constant style
+                      // becomes a style="" attribute, which the security policy blocks.
+                      ref={(el) => (el.style.top = `${i * ROW_HEIGHT}px`)}
+                      onClick={() => {
+                        setSelected(item().row);
+                        viewport.focus();
+                      }}
+                      onDblClick={() => {
+                        setSelected(item().row);
+                        setDetailOpen(true);
+                      }}
+                    >
+                      <span
+                        class={`w-[3px] shrink-0 ${levelClass(
+                          levelAt() >= 0 ? item().view?.fields[levelAt()] : undefined,
+                        )}`}
+                      />
+                      <span class="w-[8ch] shrink-0 select-none pr-1 text-right text-ink-3">
+                        {item().view ? count(item().view!.row + 1) : ""}
+                      </span>
+                      <Cells columns={columns()} fields={item().view?.fields} />
+                      <span
+                        class="min-w-0 flex-1 truncate pr-4"
+                        classList={{
+                          "text-ink-2": columns().length > 0 && !!item().view,
+                          "text-ink": columns().length === 0 && !!item().view,
+                          "text-ink-3": !item().view,
+                        }}
+                      >
+                        {item().view ? oneLine(item().view!.text) : "…"}
+                      </span>
+                    </div>
+                  )}
+                </Index>
+              </div>
+              <div
+                ref={track}
+                class="group relative w-3 shrink-0"
+                onPointerDown={onTrackDown}
+              >
+                <div
+                  class="absolute right-[3px] left-[3px] cursor-grab rounded-full
+                    bg-[var(--hairline-strong)] group-hover:bg-ink-3"
+                  classList={{ invisible: lastTopRow() === 0 }}
+                  style={{ top: `${thumbTop()}px`, height: `${thumbHeight()}px` }}
+                  onPointerDown={onThumbDown}
+                />
+              </div>
+            </div>
+          </div>
+          <Show when={detailOpen() && selected() !== null}>
+            <RecordDetail
+              row={viewOf(selected()!)?.row ?? selected()!}
+              view={viewOf(selected()!)}
+              onClose={() => {
+                setDetailOpen(false);
+                viewport.focus();
+              }}
+            />
+          </Show>
+        </div>
+      </section>
+      <ScrollTestPanel />
     </div>
+  );
+}
+
+/**
+ * A row's kept-field cells. One effect writes every cell, and only what
+ * changed: scrolling replaces every row's values each frame, and an effect per
+ * cell cost a third more time per frame.
+ */
+function Cells(props: { columns: Column[]; fields: (string | null)[] | undefined }) {
+  const spans: HTMLSpanElement[] = [];
+  createRenderEffect(() => {
+    const fields = props.fields;
+    props.columns.forEach((column, c) => {
+      const span = spans[c];
+      if (!span) return;
+      const value = fields?.[c] ?? null;
+      const text = fields ? column.show(value) : "";
+      const cls = `${column.width} shrink-0 truncate ${column.tone(value)}`;
+      if (span.textContent !== text) span.textContent = text;
+      if (span.className !== cls) span.className = cls;
+    });
+  });
+  return (
+    <Index each={props.columns}>
+      {(_, c) => <span ref={(el) => (spans[c] = el)} />}
+    </Index>
+  );
+}
+
+/** How a kept field shows as a column: its width, its text, and its tone. */
+interface Column {
+  name: string;
+  /** Tailwind classes, sized in characters of the log font. */
+  width: string;
+  show: (value: string | null) => string;
+  tone: (value: string | null) => string;
+}
+
+/** A column for a kept field, by how the field is stored. */
+function columnFor(field: Candidate): Column {
+  const quiet = (value: string | null) => (value === null ? "text-ink-3" : "text-ink");
+  const dash = (value: string | null) => value ?? "–";
+  switch (field.kind) {
+    case 0:
+      return {
+        name: field.name,
+        width: "w-[12ch]",
+        show: (v) => (v === null ? "–" : timeOfDay(v)),
+        tone: () => "text-ink-2",
+      };
+    case 1:
+      return {
+        name: field.name,
+        width: "w-[5ch]",
+        show: (v) => levelWord(v).name || "–",
+        tone: (v) => levelWord(v).text || "text-ink-3",
+      };
+    case 2:
+      return { name: field.name, width: "w-[6ch] text-right", show: dash, tone: quiet };
+    case 3:
+      return { name: field.name, width: "w-[8ch] text-right", show: dash, tone: quiet };
+    default:
+      return { name: field.name, width: "w-[16ch]", show: dash, tone: quiet };
+  }
+}
+
+/**
+ * The time of day in a kept timestamp, `HH:MM:SS.mmm` in UTC, or the value as
+ * written when it isn't one bytesift can place.
+ */
+function timeOfDay(value: string): string {
+  const digits = /^(\d{9,19})(?:\.\d+)?$/.exec(value.trim());
+  if (digits) {
+    const n = Number(value);
+    const length = digits[1]!.length;
+    const ms = length <= 11 ? n * 1000 : length <= 14 ? n : length <= 17 ? n / 1e3 : n / 1e6;
+    const date = new Date(ms);
+    if (!Number.isNaN(date.getTime())) return date.toISOString().slice(11, 23);
+  }
+  const clock = /(\d{2}:\d{2}:\d{2})(?:[.,](\d{1,3}))?/.exec(value);
+  if (clock) return `${clock[1]}.${(clock[2] ?? "000").padEnd(3, "0")}`;
+  return value;
+}
+
+/** Settles new rows in: a short rise and fade on their container, unless motion is reduced. */
+function settle(element: HTMLElement | undefined): void {
+  if (!element || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const easing = getComputedStyle(document.documentElement).getPropertyValue("--ease-spring");
+  element.animate(
+    [
+      { opacity: 0.35, transform: "translateY(4px)" },
+      { opacity: 1, transform: "none" },
+    ],
+    { duration: 300, easing: easing.trim() || "ease-out" },
   );
 }
 

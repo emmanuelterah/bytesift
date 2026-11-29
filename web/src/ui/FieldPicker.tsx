@@ -1,14 +1,14 @@
 import { createSignal, For, Show } from "solid-js";
 import { chooseFields, engine } from "../engine";
 import { MAX_KEPT_FIELDS, STORED_KINDS } from "../protocol/messages";
+import Popover from "./Popover";
 
 /**
- * The fields button and its panel: every field found when the file opened,
- * with how often it appears and how it would be stored, or why it can't be.
- * Ticking up to eight and applying refills the kept fields in the background.
+ * The "Choose fields" button and its panel: every field found when the file
+ * opened, with how often it appears and how it would be stored, or why it
+ * can't be. Keeping up to eight refills the kept fields in the background.
  */
 export default function FieldPicker() {
-  const [open, setOpen] = createSignal(false);
   const [picked, setPicked] = createSignal<Set<number>>(new Set());
   const [problem, setProblem] = createSignal<string | null>(null);
 
@@ -19,13 +19,6 @@ export default function FieldPicker() {
     return state.status === "none" ? [] : state.kept;
   };
   const busy = () => engine.fields().status === "reading";
-
-  /** Opens with the kept fields ticked. */
-  const show = () => {
-    setPicked(new Set(kept()));
-    setProblem(null);
-    setOpen(true);
-  };
 
   const toggle = (i: number) =>
     setPicked((now) => {
@@ -40,90 +33,102 @@ export default function FieldPicker() {
     return now.size === picked().size && [...picked()].every((i) => now.has(i));
   };
 
-  const apply = async () => {
+  const apply = async (close: () => void) => {
     try {
       // In the order shown: the order fields were found in the file.
       await chooseFields([...picked()].sort((a, b) => a - b));
-      setOpen(false);
+      close();
     } catch (err) {
       setProblem(err instanceof Error ? err.message : String(err));
     }
   };
 
   return (
-    <div class="relative">
-      <button
-        class="rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300
-          hover:border-sky-600 hover:text-sky-300"
-        onClick={() => (open() ? setOpen(false) : show())}
-        disabled={candidates().length === 0}
-        title="Choose which fields are kept in memory"
-      >
-        Fields {kept().length}/{MAX_KEPT_FIELDS}
-      </button>
-      <Show when={open()}>
-        <div
-          class="absolute top-full right-0 z-20 mt-1 w-[30rem] rounded-md border border-zinc-700
-            bg-zinc-900 p-3 text-sm shadow-xl"
-          onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
-        >
-          <p class="mb-2 text-xs text-zinc-500">
-            Kept fields fill the level colours now, and power searches later. Up to{" "}
-            {MAX_KEPT_FIELDS}; found in the first {sampled().toLocaleString("en-US")} records.
-          </p>
-          <ul class="max-h-80 overflow-y-auto">
+    <Popover
+      label={`Choose fields`}
+      title="Choose which fields are kept in memory, as columns and for fast searches"
+      disabled={candidates().length === 0}
+      width="w-[32rem]"
+      onOpen={() => {
+        setPicked(new Set(kept()));
+        setProblem(null);
+      }}
+    >
+      {(close) => (
+        <div class="flex flex-col">
+          <div class="px-3 pt-3 pb-2">
+            <p class="text-[13px] font-semibold text-ink">Kept fields</p>
+            <p class="mt-1 text-[12.5px] leading-relaxed text-ink-2">
+              Kept fields become columns, colour the levels, and make searches on them
+              instant. Keep up to {MAX_KEPT_FIELDS}; {picked().size} chosen. Found in the
+              first {sampled().toLocaleString("en-US")} records.
+            </p>
+          </div>
+          <ul class="max-h-[min(20rem,40vh)] overflow-y-auto px-1">
             <For each={candidates()}>
               {(c, i) => {
                 const keepable = c.kind !== 255;
                 const full = () => !picked().has(i()) && picked().size >= MAX_KEPT_FIELDS;
                 const share = () => (sampled() ? Math.round((100 * c.present) / sampled()) : 0);
                 return (
-                  <li class="flex items-center gap-2 py-0.5">
-                    <input
-                      type="checkbox"
-                      class="accent-sky-500"
-                      checked={picked().has(i())}
-                      disabled={!keepable || full()}
-                      onChange={() => toggle(i())}
-                      aria-label={`Keep ${c.name}`}
-                    />
-                    <span class="min-w-0 flex-1 truncate font-mono text-zinc-200">{c.name}</span>
-                    <span class="w-10 text-right text-xs text-zinc-500">{share()}%</span>
-                    <span
-                      class="w-56 text-xs leading-4"
-                      classList={{ "text-zinc-400": keepable, "text-zinc-600": !keepable }}
+                  <li>
+                    <label
+                      class="flex h-8 items-center gap-3 rounded-inner px-2"
+                      classList={{
+                        "cursor-pointer hover:bg-[var(--hover-tint)]": keepable && !full(),
+                        "opacity-60": !keepable || full(),
+                      }}
                     >
-                      {keepable ? STORED_KINDS[c.kind] : `can't keep: ${c.refusal}`}
-                    </span>
+                      <input
+                        type="checkbox"
+                        class="size-3.5 accent-[var(--accent)]"
+                        checked={picked().has(i())}
+                        disabled={!keepable || full()}
+                        onChange={() => toggle(i())}
+                      />
+                      <span class="min-w-0 flex-1 truncate font-mono text-[12.5px] text-ink">
+                        {c.name}
+                      </span>
+                      <span class="w-10 text-right text-[12px] text-ink-3">{share()}%</span>
+                      <span class="w-52 truncate text-[12px] text-ink-2">
+                        {keepable ? STORED_KINDS[c.kind] : `Can't keep: ${c.refusal}`}
+                      </span>
+                    </label>
                   </li>
                 );
               }}
             </For>
           </ul>
           <Show when={problem()}>
-            <p class="mt-2 text-xs text-red-300">{problem()}</p>
+            <p class="px-3 pt-2 text-[12.5px] text-error">{problem()}</p>
           </Show>
-          <div class="mt-3 flex items-center justify-end gap-2">
+          <div
+            class="mt-1 flex items-center justify-end gap-2 border-t border-hairline px-2 pt-2
+              pb-1"
+          >
             <Show when={busy()}>
-              <span class="mr-auto text-xs text-zinc-500">Still reading the current fields…</span>
+              <span class="mr-auto pl-1 text-[12px] text-ink-3">
+                Still reading the current fields
+              </span>
             </Show>
             <button
-              class="rounded-md px-3 py-1 text-xs text-zinc-400 hover:text-zinc-200"
-              onClick={() => setOpen(false)}
+              class="press h-8 rounded-full px-3.5 text-[12.5px] text-ink-2 hover:bg-raised
+                hover:text-ink"
+              onClick={() => close()}
             >
               Cancel
             </button>
             <button
-              class="rounded-md bg-sky-600 px-3 py-1 text-xs font-medium text-white
-                hover:bg-sky-500 disabled:opacity-40"
-              disabled={unchanged()}
-              onClick={() => void apply()}
+              class="press h-8 rounded-full bg-accent px-4 text-[12.5px] font-medium
+                text-on-accent hover:bg-accent-hover disabled:opacity-40"
+              disabled={unchanged() || picked().size === 0}
+              onClick={() => void apply(close)}
             >
-              Apply
+              Keep these fields
             </button>
           </div>
         </div>
-      </Show>
-    </div>
+      )}
+    </Popover>
   );
 }

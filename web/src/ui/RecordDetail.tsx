@@ -2,10 +2,12 @@ import { For, Show } from "solid-js";
 import { engine, keptFields } from "../engine";
 import type { RowView } from "../protocol/messages";
 import { count } from "./format";
+import { CloseIcon } from "./icons";
 
 /**
- * The selected record in full, with its real line breaks, and its kept
- * fields. `view` is undefined while the record is still loading.
+ * The inspector beside the rows: the selected record in full, with its real
+ * line breaks, then its kept fields. `view` is undefined while the record is
+ * still loading.
  */
 export default function RecordDetail(props: {
   row: number;
@@ -14,41 +16,44 @@ export default function RecordDetail(props: {
 }) {
   const reading = () => engine.fields().status === "reading";
   return (
-    <section
-      class="flex h-64 shrink-0 flex-col rounded-md border border-zinc-800 bg-zinc-900"
-      aria-label={`Row ${props.row + 1} in full`}
+    <aside
+      class="arrive flex w-[26rem] shrink-0 flex-col border-l border-hairline bg-layer
+        max-lg:w-80"
+      aria-label={`Row ${count(props.row + 1)} in full`}
     >
-      <header class="flex items-center gap-3 border-b border-zinc-800 px-3 py-1.5 text-xs">
-        <span class="font-medium text-zinc-300">Row {count(props.row + 1)}</span>
-        <Show when={props.view?.truncated}>
-          <span class="text-amber-400">cut short: the record is longer than shown</span>
-        </Show>
+      <header class="flex h-8 shrink-0 items-center gap-3 border-b border-hairline pr-2 pl-4">
+        <h2 class="text-[12px] font-semibold text-ink">Row {count(props.row + 1)}</h2>
+        <span class="ml-auto truncate text-[12px] text-ink-3">Up and down move between rows</span>
         <button
-          class="ml-auto text-zinc-500 hover:text-zinc-200"
+          class="press flex size-6 shrink-0 items-center justify-center rounded-full text-ink-2
+            hover:bg-raised hover:text-ink"
           onClick={() => props.onClose()}
-          title="Close (Esc)"
+          aria-label="Close (Escape)"
+          title="Close (Escape)"
         >
-          Close
+          <CloseIcon class="size-3.5" />
         </button>
       </header>
-      <div class="flex min-h-0 flex-1">
+      <div class="min-h-0 flex-1 overflow-y-auto">
+        <Show when={props.view?.truncated}>
+          <p class="px-4 pt-3 text-[12.5px] text-warn">
+            Cut short: the record is longer than shown here.
+          </p>
+        </Show>
         <pre
-          class="min-w-0 flex-1 overflow-auto whitespace-pre-wrap break-all px-3 py-2 font-mono
-            text-[12.5px] text-zinc-200"
+          class="px-4 py-3 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap
+            text-ink [overflow-wrap:anywhere]"
         >
-          {props.view ? props.view.text : "Loading…"}
+          {props.view ? props.view.text : "Loading"}
         </pre>
         <Show when={keptFields().length > 0}>
-          <dl
-            class="w-80 shrink-0 overflow-auto border-l border-zinc-800 px-3 py-2 text-xs
-              leading-5"
-          >
+          <dl class="mx-4 border-t border-hairline py-3">
             <For each={keptFields()}>
               {(field, i) => (
-                <div class="flex gap-2">
-                  <dt class="w-24 shrink-0 truncate text-zinc-500">{field.name}</dt>
-                  <dd class="min-w-0 break-all font-mono text-zinc-300">
-                    {props.view?.fields[i()] ?? (reading() ? "…" : "—")}
+                <div class="flex gap-3 py-1 leading-5">
+                  <dt class="w-24 shrink-0 truncate text-[12.5px] text-ink-2">{field.name}</dt>
+                  <dd class="min-w-0 font-mono text-[12.5px] text-ink [overflow-wrap:anywhere]">
+                    {props.view?.fields[i()] ?? (reading() ? "…" : "–")}
                   </dd>
                 </div>
               )}
@@ -56,6 +61,6 @@ export default function RecordDetail(props: {
           </dl>
         </Show>
       </div>
-    </section>
+    </aside>
   );
 }
