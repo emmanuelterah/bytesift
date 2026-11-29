@@ -1,6 +1,7 @@
 //! Running searches: what conditions mean, answering from memory, and
 //! checking records.
 
+pub mod histogram;
 pub mod meaning;
 pub mod memory;
 pub mod plan;

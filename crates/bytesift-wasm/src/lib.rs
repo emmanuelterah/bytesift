@@ -5,6 +5,7 @@
 //! Formats are passed by name; an unknown name throws.
 
 use bytesift_core::schema::{chosen_specs, survey_sample, Candidate};
+use bytesift_core::search::histogram::{histogram, time_column, time_range, Buckets};
 use bytesift_core::search::{self, pick_records, RowSet, Schema, ShardSearch};
 use bytesift_core::{
     self as core, csv, ColumnStore, CsvHeader, FieldSpec, Format, Query, RecordIndexer, RecordRule,
@@ -450,7 +451,70 @@ impl Shard {
     }
 }
 
+/// The histogram: rows counted over time from the kept timestamp field.
+#[wasm_bindgen]
 impl Shard {
+    /// The earliest and latest kept time of field `timestamp` (with `header`,
+    /// a CSV file's header record), as `[first, last]` in milliseconds; empty
+    /// if it isn't kept, has no times, or fields aren't all stored yet.
+    #[wasm_bindgen(js_name = timeRange)]
+    pub fn time_range(&self, timestamp: &str, header: Option<String>) -> Vec<f64> {
+        let Some((store, column)) = self.time_store(timestamp, header) else {
+            return Vec::new();
+        };
+        time_range(store, column).map_or(Vec::new(), |(lo, hi)| vec![lo as f64, hi as f64])
+    }
+
+    /// Counts rows in `count` buckets of `width` ms from `start`: every row,
+    /// or with `search`, a finished run, its matches. Returns the counts, then
+    /// the error counts, then how many rows had no time. Throws if the field
+    /// isn't kept, fields aren't all stored, or the search isn't kept.
+    pub fn histogram(
+        &self,
+        timestamp: &str,
+        header: Option<String>,
+        search: Option<u32>,
+        start: f64,
+        width: f64,
+        count: u32,
+    ) -> Result<Vec<f64>, JsError> {
+        let (store, column) = self
+            .time_store(timestamp, header)
+            .ok_or_else(|| JsError::new("the timestamp field isn't kept in memory"))?;
+        let rows = match search {
+            Some(run) => Some(
+                self.finished
+                    .iter()
+                    .find(|(r, _)| *r == run)
+                    .map(|(_, s)| s.matched())
+                    .ok_or_else(|| JsError::new("this search's results are no longer kept"))?,
+            ),
+            None => None,
+        };
+        let buckets = Buckets {
+            start: start as i64,
+            width: (width as i64).max(1),
+            count: count as usize,
+        };
+        let found = histogram(store, column, store.summarised().1, rows, &buckets);
+        let mut out: Vec<f64> = found.counts.iter().map(|&c| f64::from(c)).collect();
+        out.extend(found.errors.iter().map(|&e| f64::from(e)));
+        out.push(found.untimed as f64);
+        Ok(out)
+    }
+}
+
+impl Shard {
+    /// The finished store and its time column for `timestamp`.
+    fn time_store(&self, timestamp: &str, header: Option<String>) -> Option<(&ColumnStore, usize)> {
+        let store = self.store.as_ref().filter(|_| self.fields_done)?;
+        let csv_column = header.and_then(|h| CsvHeader::parse(h.as_bytes()).column(timestamp));
+        if self.format == Format::Csv && csv_column.is_none() {
+            return None;
+        }
+        Some((store, time_column(store, timestamp, csv_column)?))
+    }
+
     /// Fails unless `run` is the search being read.
     fn running(&self, run: u32) -> Result<(), JsError> {
         match &self.active {
@@ -766,6 +830,14 @@ pub fn check_search(
             end: utf16(e.span.end),
         },
     })
+}
+
+/// At most `at_most` round buckets covering `first` to `last` (milliseconds),
+/// as `[start, width, count]`. See `Buckets::covering`.
+#[wasm_bindgen(js_name = histogramBuckets)]
+pub fn histogram_buckets(first: f64, last: f64, at_most: u32) -> Vec<f64> {
+    let b = Buckets::covering(first as i64, last as i64, at_most as usize);
+    vec![b.start as f64, b.width as f64, b.count as f64]
 }
 
 /// Whether search `narrower` only matches records `broader` matches, both
