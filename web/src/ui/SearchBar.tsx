@@ -1,8 +1,9 @@
-import { createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { createMemo, onCleanup, Show } from "solid-js";
 import { engine, runSearch } from "../engine";
 import type { SearchResult } from "../protocol/messages";
 import { bytes, count } from "./format";
 import { registerSearchFocus } from "./searchFocus";
+import { searchText, setSearchText } from "./searchText";
 
 /**
  * The search box. Enter runs the search and Escape clears it. A mistake is
@@ -12,7 +13,7 @@ import { registerSearchFocus } from "./searchFocus";
  */
 export default function SearchBar() {
   let input!: HTMLInputElement;
-  const [text, setText] = createSignal("");
+  const [text, setText] = [searchText, setSearchText];
 
   /** The mistake, while the text is still what was searched. */
   const mistake = createMemo(() => {

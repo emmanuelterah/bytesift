@@ -16,6 +16,7 @@ import { levelClass } from "./levels";
 import RecordDetail from "./RecordDetail";
 import { registerScrollControl } from "./scrollControl";
 import ScrollTest from "./ScrollTest";
+import Histogram from "./Histogram";
 import SearchBar from "./SearchBar";
 import { focusSearch } from "./searchFocus";
 
@@ -275,6 +276,7 @@ export default function LogGrid() {
   return (
     <div class="flex min-h-0 flex-1 flex-col gap-2">
       <SearchBar />
+      <Histogram />
       <div class="flex items-center gap-3 text-xs text-zinc-500">
         <span>
           Click a row, then Enter to see it in full; double-click works too.
