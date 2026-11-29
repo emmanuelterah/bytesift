@@ -416,6 +416,11 @@ A few edge cases:
 - Text is looked up by its raw bytes and only checked as UTF-8 when it is new,
   using a hash table that resists flooding, so a crafted file can't make it
   slow.
+- Each block notes which columns had a value they couldn't store, and which
+  32-bit float columns had to round a value. Each level column remembers how
+  each level was written: `ERROR` every time, or more than one way. Searches
+  use these to know when an answer from memory is certain. They cost two
+  bytes per block and a few bytes per level.
 
 Arrays grow one page at a time, a page being one block's worth of values,
 rather than by doubling: memory given to WebAssembly is never given back, and
@@ -549,6 +554,33 @@ matches, and that any input at all gives either a search or an error that
 points inside the text. `bytesift-cli check "<search>"` prints a search's
 standard form or points at its mistake.
 
+### What a condition means
+
+Every condition is decided from the field's text, with escapes decoded. How
+the value was written doesn't matter: `500`, `"500"` and `5e2` are the same
+number. Whether the field is kept in memory doesn't matter either. Memory
+only makes an answer faster, and tests check that it never changes one.
+
+- A field's value is the first one in the record with its name. In JSON, a
+  dotted name like `http.status` is a key with that whole name if the record
+  has one, and otherwise `status` inside the object `http`.
+- Text reads as a number if, with spaces trimmed, it starts with a digit,
+  `-`, `+` or `.` and is a finite decimal number. It reads as a time if
+  bytesift can read it as a time in a log.
+- Comparing with a number compares numbers, and a value that isn't a number
+  fails. Comparing with text compares numbers if both sides read as numbers,
+  otherwise times if both read as times, otherwise the text byte by byte. So
+  `ts > "2026-11-28T14:00:00Z"` compares times however `ts` is written, and
+  `status == "500"` matches `500`.
+- `true` and `false` match the text `true` and `false`.
+- `!=` holds for any value that `==` doesn't, so `status != 500` matches a
+  `status` of `"unknown"` but not a record without a `status`.
+- `CONTAINS` looks in the field's text. `ICONTAINS` ignores the case of the
+  letters A to Z only, which keeps it exact and fast: `é` and `É` differ.
+- Text on its own, like `"timeout"`, matches if it appears in the record as
+  written, or in the decoded text of a top-level key or value, so `"café"`
+  finds `"caf\u00e9"`.
+
 ### How a search runs
 
 bytesift tries to answer as much as it can from memory before touching the
@@ -562,7 +594,7 @@ summaries to skip whole blocks. That alone often settles the search.
 Whatever is left needs the raw text. Before parsing any record, bytesift works
 out which words *must* appear in a matching record and does a very fast check
 for them. Most records fail this check and are skipped without further work.
-(Records containing escaped characters such as `A` skip this shortcut,
+(Records containing escaped characters such as `\u0041` skip this shortcut,
 since the word might be written in escaped form.) Only the records that pass
 are read properly and checked against the remaining conditions, cheapest
 checks first.
@@ -578,6 +610,45 @@ previous results. A new search cancels the one still running: shards pause
 briefly every few milliseconds to check whether they've been told to stop.
 
 The exact grammar is in the appendix at the end.
+
+### Answering from memory
+
+Memory answers every row with yes, no or maybe. Yes and no are certain, and
+only the maybe rows have their records read and checked. Several things keep
+every yes and no exact and maybe rare:
+
+- A missing value usually means the record doesn't have the field, so a
+  condition on it is no. But a block whose column had values it couldn't
+  store says so, such as a far-off time, a quoted number in a number column,
+  or text past a full value list. In that block, a missing value is maybe.
+- Text columns are answered per distinct value: each value in the list is
+  checked once, and then every row is a lookup. That is exact for any
+  condition.
+- A level is stored as one of seven, which loses how it was written. Each
+  level column remembers the spelling of each level, and while a level was
+  always written the same way, conditions on it are exact. `level == "ERROR"`
+  is exact in a file that always writes `ERROR`, and maybe for the error rows
+  of a file that writes both `ERROR` and `error`.
+- Numbers compare exactly, except in a block where a 32-bit float had to
+  round a value. There, a row whose value is too close to the compared number
+  to tell is maybe. The text of a number could be `500` or `500.0`, so
+  `CONTAINS` on a number column is maybe.
+- Before any rows are looked at, each block is judged from its summary: its
+  time range, its levels, and the range of each number column. A block where
+  no row can match is skipped. Only the first time and level columns have
+  summaries.
+
+On one core, for 2.9 million records (500 MB of generated JSON lines),
+`status >= 500 AND latency_ms > 1200` is answered in 7 ms, skipping 278 of
+711 blocks. A five-minute time range takes 0.2 ms, skipping 701 blocks, and
+`path CONTAINS "payments" OR status == "404"` takes 19 ms. With eight
+shards, each answers its own part at the same time.
+
+Tests compare memory's answers with every record for thousands of searches,
+on generated files and on a file made to be awkward in every way the store
+can be. `bytesift-cli search <file> "<search>" --check-all` does the same
+for any file. Regular expressions can't be searched for yet; they come with
+searching the raw text.
 
 ## How the parts talk to each other
 

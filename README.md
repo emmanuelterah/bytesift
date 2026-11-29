@@ -16,8 +16,9 @@ parts it needs, when it needs them.
 > 2 GB file can be scrolled after about a second, and every frame lands on
 > time in Chrome and Edge. I'm now on the third milestone, searching:
 > searches can be read and checked, with mistakes pointed out word by word,
-> but can't be run yet. I've written up the full design in
-> `docs/ARCHITECTURE.md`.
+> and answered from the fields kept in memory in milliseconds. For now they
+> run from the command line; fast text search and the search bar come next.
+> I've written up the full design in `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
 
@@ -86,6 +87,8 @@ cargo run --release -p bytesift-cli -- fields sample.jsonl 0
 cargo run --release -p bytesift-cli -- columns sample.jsonl
 # Check a search: prints its standard form, or points at the mistake
 cargo run --release -p bytesift-cli -- check 'status >= 500 AND latency_ms > 2s'
+# Run a search; --check-all also checks every record against the answer
+cargo run --release -p bytesift-cli -- search sample.jsonl 'status >= 500 AND latency_ms > 1200'
 
 # Start the web app
 cd web
@@ -117,9 +120,10 @@ and Safari 16.4 or later, and only uses features all four support.
    colours, the field picker, reading records in full, and a 2 GB file
    measured scrolling smoothly in Chrome and Edge. Firefox and Safari are
    still to be measured on real machines.
-3. **Searching** (in progress). Reading searches is done. Still to come: fast
-   answers from memory, quick text search across all cores, result sets, and
-   a histogram of matches over time.
+3. **Searching** (in progress). Reading searches and answering them from
+   memory are done. Still to come: quick text search across all cores,
+   regular expressions, result sets and the search bar, and a histogram of
+   matches over time.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
    test, saved indexes, and automated tests in all three browser engines.
 
