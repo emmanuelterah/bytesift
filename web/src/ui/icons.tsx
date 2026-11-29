@@ -61,10 +61,16 @@ export const CloseIcon = (props: { class?: string }) => (
   </Icon>
 );
 
-/** A page with a folded corner, for opening a file. */
-export const FileIcon = (props: { class?: string }) => (
-  <Icon class={props.class}>
-    <path d="M4 1.75h5.25L12.5 5v9.25H4Z" />
-    <path d="M9 1.75V5.25h3.5" />
-  </Icon>
+/**
+ * bytesift's mark: a tile holding three lines of a log, each shorter than
+ * the last, the last one kept. It's drawn on its own 24-unit grid with fills,
+ * so it holds up at the size of the wordmark and at the size of a heading.
+ */
+export const Logomark = (props: { class?: string }) => (
+  <svg viewBox="0 0 24 24" class={`shrink-0 ${props.class ?? "size-5"}`} aria-hidden="true">
+    <rect width="24" height="24" rx="6.5" class="fill-ink" />
+    <rect x="5.5" y="6.5" width="13" height="2.5" rx="1.25" class="fill-ground opacity-90" />
+    <rect x="5.5" y="10.75" width="9.5" height="2.5" rx="1.25" class="fill-ground opacity-60" />
+    <rect x="5.5" y="15" width="6" height="2.5" rx="1.25" class="fill-accent" />
+  </svg>
 );

@@ -8,7 +8,7 @@
 const LEVELS: Record<string, { name: string; bar: string; text: string }> = {
   trace: { name: "Trace", bar: "bg-level-quiet", text: "text-ink-3" },
   debug: { name: "Debug", bar: "bg-level-quiet", text: "text-ink-3" },
-  info: { name: "Info", bar: "bg-level-info", text: "text-ink-2" },
+  info: { name: "Info", bar: "bg-level-info", text: "text-ink-3" },
   warn: { name: "Warn", bar: "bg-warn", text: "text-warn" },
   error: { name: "Error", bar: "bg-error", text: "text-error" },
   fatal: { name: "Fatal", bar: "bg-fatal", text: "text-fatal font-medium" },

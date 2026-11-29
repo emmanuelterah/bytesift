@@ -54,6 +54,9 @@
   --grid: #e7e9ec;
   --axis: #cfd3d9;
   --hover-tint: rgb(23 25 28 / 0.05);
+  --tab-on: #ffffff;
+  --tok-field: #2a5fb8;
+  --bar-cap: #7d838c;
   --glass: rgb(255 255 255 / 0.78);
   --glass-edge: rgb(255 255 255 / 0.9);
   --shadow-float: 0 1px 2px rgb(23 25 28 / 0.06), 0 12px 32px rgb(23 25 28 / 0.12);
@@ -85,6 +88,9 @@
     --grid: #262a2f;
     --axis: #3d424a;
   --hover-tint: rgb(255 255 255 / 0.05);
+  --tab-on: #3d424a;
+  --tok-field: #82b4ee;
+  --bar-cap: #a3a8b0;
     --glass: rgb(38 42 47 / 0.8);
     --glass-edge: rgb(255 255 255 / 0.07);
     --shadow-float: 0 1px 2px rgb(0 0 0 / 0.3), 0 16px 40px rgb(0 0 0 / 0.45);
@@ -116,6 +122,9 @@
   --grid: #262a2f;
   --axis: #3d424a;
   --hover-tint: rgb(255 255 255 / 0.05);
+  --tab-on: #3d424a;
+  --tok-field: #82b4ee;
+  --bar-cap: #a3a8b0;
   --glass: rgb(38 42 47 / 0.8);
   --glass-edge: rgb(255 255 255 / 0.07);
   --shadow-float: 0 1px 2px rgb(0 0 0 / 0.3), 0 16px 40px rgb(0 0 0 / 0.45);
@@ -228,6 +237,13 @@
     transition:
       transform var(--dur-moment) var(--ease-spring),
       fill var(--dur-small) ease-out;
+  }
+  /* The bright top edge of a bar, moving with it. */
+  .bar-edge {
+    transition:
+      transform var(--dur-moment) var(--ease-spring),
+      fill var(--dur-small) ease-out,
+      opacity var(--dur-small) ease-out;
   }
 
   /* A panel arriving: rises a little and settles. */

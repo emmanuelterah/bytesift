@@ -1,19 +1,96 @@
-import { createMemo, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { engine, runSearch } from "../engine";
-import type { SearchResult } from "../protocol/messages";
+import { STORED_KINDS, type SearchResult } from "../protocol/messages";
 import { bytes, count } from "./format";
 import { SearchIcon } from "./icons";
+import { page, showPage } from "./pages";
 import { searchText, setSearchText } from "./searchText";
+import { asWritten, fieldBeingTyped, pieces, type Tone } from "./searchTokens";
+
+/** How each kind of piece is coloured in the field. */
+const TONES: Record<Tone, string> = {
+  field: "text-[var(--tok-field)]",
+  keyword: "text-ink-3 font-medium",
+  operator: "text-ink-3",
+  value: "text-ink",
+  word: "text-ink",
+  plain: "text-ink-2",
+};
+
+/** At most this many field names are suggested at once. */
+const MAX_SUGGESTIONS = 6;
 
 /**
- * The search field. Enter runs the search and Escape clears it. A mistake is
- * underlined in the field itself: an invisible copy of the text lies exactly
- * over the input, and only its mistaken part shows, as a wavy underline. The
- * underline stays until the text is edited.
+ * The search field. Enter runs the search and Escape clears it. The text is
+ * coloured as it's typed: field names, keywords, values. The input's own text
+ * is transparent, and a copy lies exactly under it in colour, moved with the
+ * input when it scrolls sideways. A mistake is underlined the same way, until
+ * the text is edited. Where a field name could go, matching names from the
+ * file are suggested: the arrow keys choose, Tab completes, Escape closes.
  */
 export default function SearchBar() {
   let input!: HTMLInputElement;
+  let layers!: HTMLDivElement;
   const [text, setText] = [searchText, setSearchText];
+  const [caret, setCaret] = createSignal(0);
+  const [chosen, setChosen] = createSignal(0);
+  const [dismissed, setDismissed] = createSignal(false);
+  const [charWidth, setCharWidth] = createSignal(7.5);
+
+  const coloured = createMemo(() => pieces(text()));
+
+  /** Names a field could be, with how they're stored and how often they appear. */
+  const fieldNames = createMemo(() => {
+    const info = engine.info();
+    if (!info) return [];
+    const sampled = Math.max(1, info.sampled);
+    const names = info.candidates.map((c) => ({
+      name: c.name,
+      about:
+        c.kind === 255
+          ? `in ${Math.round((100 * c.present) / sampled)}% of records`
+          : `${STORED_KINDS[c.kind]}, in ${Math.round((100 * c.present) / sampled)}%`,
+    }));
+    return [{ name: "@ts", about: "the timestamp, whatever it's called" }, ...names];
+  });
+
+  /** The word being typed where a field name could go, and the names that fit it. */
+  const suggesting = createMemo(() => {
+    if (dismissed()) return null;
+    const at = fieldBeingTyped(text(), caret());
+    if (!at) return null;
+    const typed = at.typed.toLowerCase();
+    const all = fieldNames();
+    const starts = all.filter((f) => f.name.toLowerCase().startsWith(typed));
+    const within = all.filter(
+      (f) => !f.name.toLowerCase().startsWith(typed) && f.name.toLowerCase().includes(typed),
+    );
+    const list = [...starts, ...within]
+      .filter((f) => f.name !== at.typed)
+      .slice(0, MAX_SUGGESTIONS);
+    return list.length ? { start: at.start, list } : null;
+  });
+
+  /** Puts the chosen name in place of the word being typed. */
+  const complete = (name: string) => {
+    const s = suggesting();
+    if (!s) return;
+    const now = text();
+    const written = `${asWritten(name)} `;
+    const next = now.slice(0, s.start) + written + now.slice(caret()).replace(/^\s+/, "");
+    setText(next);
+    const at = s.start + written.length;
+    input.value = next;
+    input.setSelectionRange(at, at);
+    setCaret(at);
+    setChosen(0);
+  };
+
+  /** Follows the caret, and keeps the coloured copy under the input's text. */
+  const track = () => {
+    setCaret(input.selectionStart ?? text().length);
+    layers.style.transform = `translateX(${-input.scrollLeft}px)`;
+  };
 
   /** The mistake, while the text is still what was searched. */
   const mistake = createMemo(() => {
@@ -22,7 +99,18 @@ export default function SearchBar() {
   });
 
   const onKey = (event: KeyboardEvent) => {
-    if (event.key === "Enter") {
+    const s = suggesting();
+    if (s && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      setChosen((c) => (c + step + s.list.length) % s.list.length);
+      event.preventDefault();
+    } else if (s && event.key === "Tab" && !event.shiftKey) {
+      complete(s.list[Math.min(chosen(), s.list.length - 1)]!.name);
+      event.preventDefault();
+    } else if (s && event.key === "Escape") {
+      setDismissed(true);
+      event.preventDefault();
+    } else if (event.key === "Enter") {
       runSearch(text());
       event.preventDefault();
     } else if (event.key === "Escape") {
@@ -38,7 +126,11 @@ export default function SearchBar() {
     const target = event.target as HTMLElement | null;
     if (target?.closest("input, textarea, select, [contenteditable]")) return;
     event.preventDefault();
-    input.focus();
+    // The File page has no search field; searching starts on Lines.
+    if (page() === "file") {
+      showPage("lines");
+      requestAnimationFrame(() => input.focus());
+    } else input.focus();
   };
   document.addEventListener("keydown", onSlash);
   onCleanup(() => document.removeEventListener("keydown", onSlash));
@@ -55,13 +147,68 @@ export default function SearchBar() {
       >
         <SearchIcon class="text-ink-3" />
         <div class="relative min-w-0 flex-1">
+          <div class="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
+            <div
+              ref={layers}
+              class="relative h-8 font-mono text-[12.5px] leading-8 whitespace-pre"
+            >
+              <span>
+                <For each={coloured()}>
+                  {(piece, k) => (
+                    <>
+                      {text().slice(k() === 0 ? 0 : coloured()[k() - 1]!.end, piece.start)}
+                      <span class={TONES[piece.tone]}>{text().slice(piece.start, piece.end)}</span>
+                    </>
+                  )}
+                </For>
+              </span>
+              <span
+                ref={(el) => {
+                  // The log font's character width, for placing the suggestions.
+                  requestAnimationFrame(() => setCharWidth(el.getBoundingClientRect().width / 10));
+                }}
+                class="invisible absolute"
+              >
+                0000000000
+              </span>
+              <Show when={mistake()}>
+                {(m) => (
+                  <div class="absolute inset-0 text-transparent">
+                    <span>{m().text.slice(0, m().start)}</span>
+                    <span class="underline decoration-error decoration-wavy underline-offset-4">
+                      {m().text.slice(m().start, m().end) || " "}
+                    </span>
+                  </div>
+                )}
+              </Show>
+            </div>
+          </div>
           <input
             ref={input}
-            class="h-8 w-full bg-transparent font-mono text-[12.5px] text-ink outline-none
-              placeholder:font-sans placeholder:text-ink-3 focus-visible:outline-none"
+            class="relative h-8 w-full bg-transparent font-mono text-[12.5px] text-transparent
+              caret-[var(--ink)] outline-none selection:bg-accent-wash placeholder:font-sans
+              placeholder:text-ink-3 focus-visible:outline-none"
             value={text()}
-            onInput={(e) => setText(e.currentTarget.value)}
+            onInput={(e) => {
+              setText(e.currentTarget.value);
+              setDismissed(false);
+              setChosen(0);
+              track();
+            }}
+            onKeyUp={track}
+            onClick={track}
+            onScroll={track}
+            onSelect={track}
+            onBlur={() => setDismissed(true)}
+            onFocus={() => setDismissed(false)}
             onKeyDown={onKey}
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={suggesting() !== null}
+            aria-controls="field-suggestions"
+            aria-activedescendant={
+              suggesting() ? `field-suggestion-${chosen()}` : undefined
+            }
             placeholder='Search, such as status >= 500 AND "timeout"'
             spellcheck={false}
             autocomplete="off"
@@ -69,18 +216,39 @@ export default function SearchBar() {
             aria-invalid={mistake() !== null}
             aria-describedby="search-status"
           />
-          <Show when={mistake()}>
-            {(m) => (
-              <div
-                class="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre
-                  font-mono text-[12.5px] leading-8 text-transparent"
-                aria-hidden="true"
+          <Show when={suggesting()}>
+            {(s) => (
+              <ul
+                id="field-suggestions"
+                class="glass arrive absolute top-full z-30 mt-2.5 w-80 rounded-panel p-1"
+                role="listbox"
+                aria-label="Field names"
+                style={{ left: `${Math.max(0, s().start * charWidth() - 12)}px` }}
               >
-                <span>{m().text.slice(0, m().start)}</span>
-                <span class="underline decoration-error decoration-wavy underline-offset-4">
-                  {m().text.slice(m().start, m().end) || " "}
-                </span>
-              </div>
+                <For each={s().list}>
+                  {(f, k) => (
+                    <li
+                      class="flex h-8 cursor-default items-center justify-between gap-4
+                        rounded-inner px-3"
+                      classList={{ "bg-accent-soft": k() === chosen() }}
+                      id={`field-suggestion-${k()}`}
+                      role="option"
+                      aria-selected={k() === chosen()}
+                      // Before the input loses focus, so the click still completes.
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        complete(f.name);
+                      }}
+                    >
+                      <span class="truncate font-mono text-[12.5px] text-ink">{f.name}</span>
+                      <span class="shrink-0 text-[12px] text-ink-3">{f.about}</span>
+                    </li>
+                  )}
+                </For>
+                <li class="px-3 pt-1.5 pb-1 text-[11.5px] text-ink-3" role="presentation">
+                  Tab to complete, arrows to choose, Escape to close
+                </li>
+              </ul>
             )}
           </Show>
         </div>

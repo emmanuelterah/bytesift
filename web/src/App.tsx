@@ -1,8 +1,13 @@
-import { createSignal, Match, Switch } from "solid-js";
+import { createSignal, For, Match, Switch } from "solid-js";
 import { engine, openFile } from "./engine";
 import { bytes } from "./ui/format";
-import { FileIcon } from "./ui/icons";
+import { Logomark } from "./ui/icons";
+import FilePage from "./ui/FilePage";
+import Histogram from "./ui/Histogram";
 import LogGrid from "./ui/LogGrid";
+import { page } from "./ui/pages";
+import ScrollTestPanel from "./ui/ScrollTest";
+import SearchBar from "./ui/SearchBar";
 import TopBar from "./ui/TopBar";
 
 /** Offered in the picker; other files can still be dropped. */
@@ -44,6 +49,7 @@ export default function App() {
       onDrop={onDrop}
     >
       <TopBar onOpen={choose} />
+      <DropTarget shown={dragging()} />
       <input
         ref={picker}
         type="file"
@@ -58,7 +64,7 @@ export default function App() {
       <main class="flex min-h-0 flex-1 flex-col px-6 pt-4 pb-6">
         <Switch>
           <Match when={engine.phase() === "ready"}>
-            <LogGrid />
+            <Workspace />
           </Match>
           <Match when={engine.phase() === "decompress" || engine.phase() === "index"}>
             <Opening name={openingName()} />
@@ -67,7 +73,7 @@ export default function App() {
             <Failed message={engine.error() ?? ""} onOpen={choose} />
           </Match>
           <Match when={engine.phase() === "idle"}>
-            <Welcome dragging={dragging()} onOpen={choose} />
+            <Welcome onOpen={choose} />
           </Match>
         </Switch>
       </main>
@@ -75,39 +81,121 @@ export default function App() {
   );
 }
 
-/** The empty screen: one invitation, and the promise that nothing is uploaded. */
-function Welcome(props: { dragging: boolean; onOpen: () => void }) {
+/**
+ * An open file's three pages. Each stays mounted while hidden, so switching
+ * keeps its place: the scroll position, the selection, the open record. The
+ * search field serves Lines and Timeline alike, since one search drives both.
+ */
+function Workspace() {
+  return (
+    <div class="flex min-h-0 flex-1 flex-col gap-4">
+      <div classList={{ hidden: page() === "file" }}>
+        <SearchBar />
+      </div>
+      <div
+        class="flex min-h-0 flex-1 flex-col"
+        classList={{ hidden: page() !== "lines" }}
+        role="tabpanel"
+        aria-labelledby="tab-lines"
+      >
+        <LogGrid />
+      </div>
+      <div
+        class="flex min-h-0 flex-1 flex-col"
+        classList={{ hidden: page() !== "timeline" }}
+        role="tabpanel"
+        aria-labelledby="tab-timeline"
+      >
+        <Histogram />
+      </div>
+      <div
+        class="flex min-h-0 flex-1 flex-col"
+        classList={{ hidden: page() !== "file" }}
+        role="tabpanel"
+        aria-labelledby="tab-file"
+      >
+        <FilePage />
+      </div>
+      <ScrollTestPanel />
+    </div>
+  );
+}
+
+/** What the welcome screen promises, each one something the app makes true. */
+const FACTS = [
+  {
+    title: "Stays on this computer",
+    body:
+      "The file is read in place. The page's security policy blocks any request " +
+      "that could carry it off.",
+  },
+  {
+    title: "Answers from memory",
+    body: "An index is built while the file opens, so most searches come back in milliseconds.",
+  },
+  {
+    title: "Nothing to set up",
+    body: "The format and the fields are found from the file itself, gzipped or not.",
+  },
+];
+
+/** The empty screen: what bytesift is, the one thing to do, and why it's safe. */
+function Welcome(props: { onOpen: () => void }) {
+  return (
+    <div class="flex flex-1 items-center justify-center overflow-y-auto">
+      <div class="arrive flex w-full max-w-3xl flex-col items-center px-6 py-10 text-center">
+        <Logomark class="size-12" />
+        <h1 class="mt-7 text-[34px] leading-tight font-semibold tracking-tight text-ink">
+          Read a log without sending it anywhere
+        </h1>
+        <p class="mt-3 max-w-lg text-[15px] leading-relaxed text-ink-2">
+          Open a JSON lines, logfmt or CSV file and search every record in this tab. Nothing
+          is uploaded.
+        </p>
+        <div class="mt-8 flex items-center gap-4">
+          <button
+            class="press h-10 rounded-full bg-accent px-6 text-[14px] font-medium
+              text-on-accent hover:bg-accent-hover"
+            onClick={() => props.onOpen()}
+          >
+            Open log file
+          </button>
+          <span class="text-[13px] text-ink-3">or drop it anywhere</span>
+        </div>
+        <dl
+          class="mt-16 grid w-full grid-cols-3 gap-px overflow-hidden rounded-panel
+            border border-hairline bg-hairline text-left max-md:grid-cols-1"
+        >
+          <For each={FACTS}>
+            {(fact) => (
+              <div class="bg-ground px-5 py-4">
+                <dt class="text-[13px] font-medium text-ink">{fact.title}</dt>
+                <dd class="mt-1 text-[12.5px] leading-relaxed text-ink-2">{fact.body}</dd>
+              </div>
+            )}
+          </For>
+        </dl>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Covers the page while a file is held over it, so it's clear where it can
+ * land. Hidden, it's also invisible, so its blur costs nothing.
+ */
+function DropTarget(props: { shown: boolean }) {
   return (
     <div
-      class="flex flex-1 items-center justify-center rounded-panel border transition-colors
-        duration-[var(--dur-small)]"
-      classList={{
-        "border-accent bg-accent-soft": props.dragging,
-        "border-hairline bg-layer": !props.dragging,
-      }}
+      class="glass pointer-events-none fixed inset-3 z-50 flex flex-col items-center
+        justify-center gap-4 rounded-panel border-2 border-dashed border-accent
+        transition-[opacity,visibility] duration-[var(--dur-small)]"
+      classList={{ "invisible opacity-0": !props.shown }}
+      aria-hidden="true"
     >
-      <div class="arrive flex max-w-md flex-col items-center px-6 text-center">
-        <span
-          class="mb-5 flex size-12 items-center justify-center rounded-full bg-raised
-            text-ink-2"
-        >
-          <FileIcon class="size-5" />
-        </span>
-        <h2 class="text-xl font-semibold tracking-tight text-ink">
-          {props.dragging ? "Drop to open" : "Open a log file to begin"}
-        </h2>
-        <p class="mt-2 text-[13px] leading-relaxed text-ink-2">
-          Drop a JSON lines, logfmt or CSV file anywhere on this page, gzipped or not. It's
-          read from your disk in place; nothing is uploaded.
-        </p>
-        <button
-          class="press mt-6 h-9 rounded-full bg-accent px-5 text-[13px] font-medium
-            text-on-accent hover:bg-accent-hover"
-          onClick={() => props.onOpen()}
-        >
-          Open log file
-        </button>
-      </div>
+      <Logomark class="size-12" />
+      <span class="text-xl font-semibold tracking-tight text-ink">Drop to open</span>
+      <span class="text-[13px] text-ink-2">It's read here, and stays on this computer.</span>
     </div>
   );
 }

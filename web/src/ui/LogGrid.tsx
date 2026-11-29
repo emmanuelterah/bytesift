@@ -9,6 +9,7 @@ import {
   onCleanup,
   onMount,
   Show,
+  untrack,
 } from "solid-js";
 import { engine, fetchRows, keptFields } from "../engine";
 import type { Candidate, RowView } from "../protocol/messages";
@@ -17,9 +18,6 @@ import { count, oneLine } from "./format";
 import { levelClass, levelWord } from "./levels";
 import RecordDetail from "./RecordDetail";
 import { registerScrollControl } from "./scrollControl";
-import ScrollTestPanel from "./ScrollTest";
-import Histogram from "./Histogram";
-import SearchBar from "./SearchBar";
 
 /**
  * Must match `h-[24px]` and `leading-[24px]`. Fixed sizes are CSS classes:
@@ -242,11 +240,13 @@ export default function LogGrid() {
 
   /** Proportional to the share of rows in view, 24 px at least. */
   const thumbHeight = () => {
-    const trackHeight = track?.clientHeight ?? height();
+    // The track is as tall as the view. Reading its size here would make the
+    // browser lay out the page on every scroll step, so the view's height is used.
+    const trackHeight = height();
     return Math.max(24, totalRows() ? (trackHeight * visibleRows()) / totalRows() : trackHeight);
   };
   const thumbTop = () => {
-    const free = (track?.clientHeight ?? height()) - thumbHeight();
+    const free = height() - thumbHeight();
     return lastTopRow() ? (topRow() / lastTopRow()) * free : 0;
   };
   /** Puts the thumb, held `grabOffset` px below its top, at `clientY`. */
@@ -272,7 +272,34 @@ export default function LogGrid() {
     if (event.target === track) dragTo(event.clientY, thumbHeight() / 2);
   };
 
-  const columns = createMemo(() => keptFields().map(columnFor));
+  // Text columns are sized to what they hold, once per set of kept fields: from
+  // the first page to arrive, so the columns don't shift while scrolling.
+  const [fitted, setFitted] = createSignal<{ key: string; widths: (string | null)[] }>({
+    key: "",
+    widths: [],
+  });
+  createEffect(() => {
+    const state = engine.fields();
+    if (state.status !== "ready") return;
+    const key = `${engine.generation()}:${state.run}`;
+    if (untrack(fitted).key === key) return;
+    // Pages fetched before these fields were ready hold blanks.
+    const { generation, fieldsKey: pagesKey, pages } = cache();
+    if (generation !== engine.generation() || !pagesKey.endsWith(`|ready:${state.run}`)) return;
+    const sample = pages.values().next().value;
+    if (!sample) return;
+    const widths = keptFields().map((field, c) =>
+      field.kind === 4 ? textWidth(field.name, sample.map((v) => v.fields[c] ?? null)) : null,
+    );
+    setFitted({ key, widths });
+  });
+  const columns = createMemo(() =>
+    keptFields().map((field, c) => {
+      const column = columnFor(field);
+      const width = fitted().widths[c];
+      return width ? { ...column, width } : column;
+    }),
+  );
   const fieldsWords = () => {
     const state = engine.fields();
     if (state.status === "reading") {
@@ -284,175 +311,173 @@ export default function LogGrid() {
   };
 
   return (
-    <div class="flex min-h-0 flex-1 flex-col gap-4">
-      <SearchBar />
-      <Histogram />
-      <section
-        class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-panel border border-hairline
-          bg-layer"
-        aria-label="Log lines"
-      >
-        <div class="flex h-11 shrink-0 items-center gap-4 border-b border-hairline px-4">
-          <span class="text-[13px] text-ink-2">
-            <Show
-              when={engine.shown()}
-              fallback={
-                <>
-                  <span class="font-medium text-ink">{count(totalRows())}</span> lines
-                </>
+    <section
+      class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-panel border border-hairline
+        bg-layer"
+      aria-label="Log lines"
+    >
+      <div class="flex h-11 shrink-0 items-center gap-4 border-b border-hairline px-4">
+        <span class="text-[13px] text-ink-2">
+          <Show
+            when={engine.shown()}
+            fallback={
+              <>
+                <span class="font-medium text-ink">{count(totalRows())}</span> lines
+              </>
+            }
+          >
+            <span class="font-medium text-ink">{count(totalRows())}</span>{" "}
+            {totalRows() === 1 ? "match" : "matches"} of {count(engine.info()?.rows ?? 0)} lines
+          </Show>
+        </span>
+        <Show when={fieldsWords()}>
+          <span
+            class="truncate text-[12.5px]"
+            classList={{
+              "text-error": engine.fields().status === "failed",
+              "text-ink-3": engine.fields().status !== "failed",
+            }}
+          >
+            {fieldsWords()}
+          </span>
+        </Show>
+        <div class="ml-auto">
+          <FieldPicker />
+        </div>
+      </div>
+      <div class="flex min-h-0 flex-1">
+        <div class="flex min-w-0 flex-1 flex-col">
+          <Show when={loadError()}>
+            <div class="border-b border-hairline px-4 py-2 text-[12.5px] text-error" role="alert">
+              Some lines couldn't be loaded: {loadError()}
+            </div>
+          </Show>
+          <div
+            class="flex h-8 shrink-0 items-center gap-4 border-b border-hairline pr-6 font-mono
+              text-[12.5px] whitespace-pre"
+            aria-hidden="true"
+          >
+            {/* Each cell is sized in the log font, exactly as the rows' cells are,
+                since `ch` is a width in the element's own font; only the label
+                inside is set in the interface font. */}
+            <span class="w-[3px] shrink-0 self-stretch" />
+            <span class="w-[8ch] shrink-0 pr-1 text-right">
+              <Label>Row</Label>
+            </span>
+            <For each={columns()}>
+              {(column) => (
+                <span class={`${column.width} shrink-0 truncate`} title={column.name}>
+                  <Label>{column.name}</Label>
+                </span>
+              )}
+            </For>
+            <span class="min-w-0 flex-1 truncate font-sans text-[12px] text-ink-3">
+              <Show when={engine.info()?.header} fallback="Record">
+                {(header) => <span class="font-mono text-[12px]">{oneLine(header())}</span>}
+              </Show>
+            </span>
+          </div>
+          <div class="flex min-h-0 flex-1">
+            <div
+              ref={viewport}
+              class="relative min-w-0 flex-1 overflow-hidden font-mono text-[12.5px]
+                outline-none focus-visible:[box-shadow:inset_0_0_0_2px_var(--accent)]"
+              tabindex="0"
+              onWheel={onWheel}
+              onKeyDown={onKey}
+              aria-label={
+                engine.shown()
+                  ? `Matching log lines, ${count(totalRows())} in total`
+                  : `Log lines, ${count(totalRows())} in total`
               }
             >
-              <span class="font-medium text-ink">{count(totalRows())}</span>{" "}
-              {totalRows() === 1 ? "match" : "matches"} of {count(engine.info()?.rows ?? 0)} lines
-            </Show>
-          </span>
-          <Show when={fieldsWords()}>
-            <span
-              class="truncate text-[12.5px]"
-              classList={{
-                "text-error": engine.fields().status === "failed",
-                "text-ink-3": engine.fields().status !== "failed",
-              }}
-            >
-              {fieldsWords()}
-            </span>
-          </Show>
-          <div class="ml-auto flex items-center gap-4">
-            <span class="hidden text-[12px] text-ink-3 xl:inline">
-              Select a row and press Enter to read it in full
-            </span>
-            <FieldPicker />
-          </div>
-        </div>
-        <div class="flex min-h-0 flex-1">
-          <div class="flex min-w-0 flex-1 flex-col">
-            <Show when={loadError()}>
-              <div class="border-b border-hairline px-4 py-2 text-[12.5px] text-error" role="alert">
-                Some lines couldn't be loaded: {loadError()}
-              </div>
-            </Show>
-            <div
-              class="flex h-8 shrink-0 items-center gap-4 border-b border-hairline pr-6 font-mono
-                text-[12.5px] whitespace-pre"
-              aria-hidden="true"
-            >
-              <span class="w-[3px] shrink-0 self-stretch" />
-              <span class="w-[8ch] shrink-0 pr-1 text-right font-sans text-[12px] text-ink-3">
-                Row
-              </span>
-              <For each={columns()}>
-                {(column) => (
-                  <span
-                    class={`${column.width} shrink-0 truncate font-sans text-[12px] text-ink-3`}
-                  >
-                    {column.name}
-                  </span>
-                )}
-              </For>
-              <span class="min-w-0 flex-1 truncate font-sans text-[12px] text-ink-3">
-                <Show when={engine.info()?.header} fallback="Record">
-                  {(header) => <span class="font-mono text-[12px]">{oneLine(header())}</span>}
-                </Show>
-              </span>
-            </div>
-            <div class="flex min-h-0 flex-1">
-              <div
-                ref={viewport}
-                class="relative min-w-0 flex-1 overflow-hidden font-mono text-[12.5px]
-                  outline-none focus-visible:[box-shadow:inset_0_0_0_2px_var(--accent)]"
-                tabindex="0"
-                onWheel={onWheel}
-                onKeyDown={onKey}
-                aria-label={
-                  engine.shown()
-                    ? `Matching log lines, ${count(totalRows())} in total`
-                    : `Log lines, ${count(totalRows())} in total`
-                }
-              >
-                <Show when={totalRows() === 0 && engine.shown()}>
+              <Show when={totalRows() === 0 && engine.shown()}>
+                <div
+                  class="flex h-full items-center justify-center font-sans text-[13px]
+                    text-ink-3"
+                >
+                  No lines match this search. Press Escape in the search field to clear it.
+                </div>
+              </Show>
+              {/* Index keeps one element per on-screen slot and only updates what's
+                  inside, so scrolling never rebuilds rows. */}
+              <Index each={shownRows()}>
+                {(item, i) => (
                   <div
-                    class="flex h-full items-center justify-center font-sans text-[13px]
-                      text-ink-3"
+                    class="absolute right-0 left-0 flex h-[24px] cursor-default items-stretch
+                      gap-4 whitespace-pre leading-[24px] [contain:strict]"
+                    classList={{
+                      "bg-accent-soft": selected() === item().row,
+                      "hover:bg-[var(--hover-tint)]": selected() !== item().row,
+                    }}
+                    // A slot's position never changes. Set directly: a constant style
+                    // becomes a style="" attribute, which the security policy blocks.
+                    ref={(el) => (el.style.top = `${i * ROW_HEIGHT}px`)}
+                    onClick={() => {
+                      setSelected(item().row);
+                      viewport.focus();
+                    }}
+                    onDblClick={() => {
+                      setSelected(item().row);
+                      setDetailOpen(true);
+                    }}
                   >
-                    No lines match this search. Press Escape in the search field to clear it.
-                  </div>
-                </Show>
-                {/* Index keeps one element per on-screen slot and only updates what's
-                    inside, so scrolling never rebuilds rows. */}
-                <Index each={shownRows()}>
-                  {(item, i) => (
-                    <div
-                      class="absolute right-0 left-0 flex h-[24px] cursor-default items-stretch
-                        gap-4 whitespace-pre leading-[24px] [contain:strict]"
+                    <span
+                      class={`w-[3px] shrink-0 ${levelClass(
+                        levelAt() >= 0 ? item().view?.fields[levelAt()] : undefined,
+                      )}`}
+                    />
+                    <span class="w-[8ch] shrink-0 select-none pr-1 text-right text-ink-3">
+                      {item().view ? count(item().view!.row + 1) : ""}
+                    </span>
+                    <Cells columns={columns()} fields={item().view?.fields} />
+                    <span
+                      class="min-w-0 flex-1 truncate pr-4"
                       classList={{
-                        "bg-accent-soft": selected() === item().row,
-                        "hover:bg-[var(--hover-tint)]": selected() !== item().row,
-                      }}
-                      // A slot's position never changes. Set directly: a constant style
-                      // becomes a style="" attribute, which the security policy blocks.
-                      ref={(el) => (el.style.top = `${i * ROW_HEIGHT}px`)}
-                      onClick={() => {
-                        setSelected(item().row);
-                        viewport.focus();
-                      }}
-                      onDblClick={() => {
-                        setSelected(item().row);
-                        setDetailOpen(true);
+                        "text-ink-2": columns().length > 0 && !!item().view,
+                        "text-ink": columns().length === 0 && !!item().view,
+                        "text-ink-3": !item().view,
                       }}
                     >
-                      <span
-                        class={`w-[3px] shrink-0 ${levelClass(
-                          levelAt() >= 0 ? item().view?.fields[levelAt()] : undefined,
-                        )}`}
-                      />
-                      <span class="w-[8ch] shrink-0 select-none pr-1 text-right text-ink-3">
-                        {item().view ? count(item().view!.row + 1) : ""}
-                      </span>
-                      <Cells columns={columns()} fields={item().view?.fields} />
-                      <span
-                        class="min-w-0 flex-1 truncate pr-4"
-                        classList={{
-                          "text-ink-2": columns().length > 0 && !!item().view,
-                          "text-ink": columns().length === 0 && !!item().view,
-                          "text-ink-3": !item().view,
-                        }}
-                      >
-                        {item().view ? oneLine(item().view!.text) : "…"}
-                      </span>
-                    </div>
-                  )}
-                </Index>
-              </div>
+                      {item().view ? oneLine(item().view!.text) : "…"}
+                    </span>
+                  </div>
+                )}
+              </Index>
+            </div>
+            <div
+              ref={track}
+              class="group relative w-3 shrink-0"
+              onPointerDown={onTrackDown}
+            >
               <div
-                ref={track}
-                class="group relative w-3 shrink-0"
-                onPointerDown={onTrackDown}
-              >
-                <div
-                  class="absolute right-[3px] left-[3px] cursor-grab rounded-full
-                    bg-[var(--hairline-strong)] group-hover:bg-ink-3"
-                  classList={{ invisible: lastTopRow() === 0 }}
-                  style={{ top: `${thumbTop()}px`, height: `${thumbHeight()}px` }}
-                  onPointerDown={onThumbDown}
-                />
-              </div>
+                class="absolute right-[3px] left-[3px] cursor-grab rounded-full
+                  bg-[var(--hairline-strong)] group-hover:bg-ink-3"
+                classList={{ invisible: lastTopRow() === 0 }}
+                style={{ top: `${thumbTop()}px`, height: `${thumbHeight()}px` }}
+                onPointerDown={onThumbDown}
+              />
             </div>
           </div>
-          <Show when={detailOpen() && selected() !== null}>
-            <RecordDetail
-              row={viewOf(selected()!)?.row ?? selected()!}
-              view={viewOf(selected()!)}
-              onClose={() => {
-                setDetailOpen(false);
-                viewport.focus();
-              }}
-            />
-          </Show>
         </div>
-      </section>
-      <ScrollTestPanel />
-    </div>
+        <Show when={detailOpen() && selected() !== null}>
+          <RecordDetail
+            row={viewOf(selected()!)?.row ?? selected()!}
+            view={viewOf(selected()!)}
+            onClose={() => {
+              setDetailOpen(false);
+              viewport.focus();
+            }}
+          />
+        </Show>
+      </div>
+    </section>
   );
+}
+
+/** A column's name in the header row. */
+function Label(props: { children: string }) {
+  return <span class="font-sans text-[12px] text-ink-3">{props.children}</span>;
 }
 
 /**
@@ -461,23 +486,34 @@ export default function LogGrid() {
  * cell cost a third more time per frame.
  */
 function Cells(props: { columns: Column[]; fields: (string | null)[] | undefined }) {
-  const spans: HTMLSpanElement[] = [];
+  // Each cell keeps one text node, and what was last written to it, so an
+  // unchanged cell costs a comparison and a changed one a single write.
+  const cells: { span: HTMLSpanElement; text: Text; shown: string; cls: string }[] = [];
   createRenderEffect(() => {
     const fields = props.fields;
     props.columns.forEach((column, c) => {
-      const span = spans[c];
-      if (!span) return;
+      const cell = cells[c];
+      if (!cell) return;
       const value = fields?.[c] ?? null;
-      const text = fields ? column.show(value) : "";
+      const shown = fields ? column.show(value) : "";
       const cls = `${column.width} shrink-0 truncate ${column.tone(value)}`;
-      if (span.textContent !== text) span.textContent = text;
-      if (span.className !== cls) span.className = cls;
+      if (cell.shown !== shown) {
+        cell.text.data = shown;
+        cell.shown = shown;
+      }
+      if (cell.cls !== cls) {
+        cell.span.className = cls;
+        cell.cls = cls;
+      }
     });
   });
+  const keep = (span: HTMLSpanElement, c: number) => {
+    const text = document.createTextNode("");
+    span.append(text);
+    cells[c] = { span, text, shown: "", cls: "" };
+  };
   return (
-    <Index each={props.columns}>
-      {(_, c) => <span ref={(el) => (spans[c] = el)} />}
-    </Index>
+    <Index each={props.columns}>{(_, c) => <span ref={(el) => keep(el, c)} />}</Index>
   );
 }
 
@@ -509,13 +545,49 @@ function columnFor(field: Candidate): Column {
         show: (v) => levelWord(v).name || "–",
         tone: (v) => levelWord(v).text || "text-ink-3",
       };
+    // Number columns widen for a long name, such as latency_ms, so the header can be read.
     case 2:
-      return { name: field.name, width: "w-[6ch] text-right", show: dash, tone: quiet };
+      return {
+        name: field.name,
+        width: `${numberWidth(field.name, 6)} text-right`,
+        show: dash,
+        tone: quiet,
+      };
     case 3:
-      return { name: field.name, width: "w-[8ch] text-right", show: dash, tone: quiet };
+      return {
+        name: field.name,
+        width: `${numberWidth(field.name, 8)} text-right`,
+        show: dash,
+        tone: quiet,
+      };
     default:
       return { name: field.name, width: "w-[16ch]", show: dash, tone: quiet };
   }
+}
+
+/** A number column's width: wide enough for its values, and for a name up to 12 characters. */
+function numberWidth(name: string, values: 6 | 8): string {
+  if (name.length > 10) return "w-[12ch]";
+  if (name.length > values) return "w-[10ch]";
+  return values === 6 ? "w-[6ch]" : "w-[8ch]";
+}
+
+/** Widths a text column can take, two characters apart, written out so the build keeps them. */
+const TEXT_WIDTHS = [
+  "w-[6ch]", "w-[8ch]", "w-[10ch]", "w-[12ch]", "w-[14ch]", "w-[16ch]",
+  "w-[18ch]", "w-[20ch]", "w-[22ch]", "w-[24ch]", "w-[26ch]", "w-[28ch]",
+];
+
+/**
+ * A text column's width: room for nine in ten of `values` in full, and for
+ * its name, between 6 and 28 characters. A few long values are cut short
+ * rather than widening the column for everyone.
+ */
+function textWidth(name: string, values: (string | null)[]): string {
+  const lengths = values.map((v) => (v === null ? 1 : v.length)).sort((a, b) => a - b);
+  const typical = lengths.length ? lengths[Math.floor(lengths.length * 0.9)]! : 16;
+  const chars = Math.min(28, Math.max(6, typical + 1, name.length));
+  return TEXT_WIDTHS[Math.ceil((chars - 6) / 2)]!;
 }
 
 /**

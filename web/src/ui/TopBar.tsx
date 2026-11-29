@@ -1,25 +1,15 @@
 import { For, Show } from "solid-js";
-import { engine, keptFields } from "../engine";
-import { STORED_KINDS, type Format } from "../protocol/messages";
-import { bytes, count } from "./format";
-import { AutoIcon, MoonIcon, SunIcon } from "./icons";
+import { engine } from "../engine";
+import { bytes, count, FORMAT_NAMES } from "./format";
+import { AutoIcon, Logomark, MoonIcon, SunIcon } from "./icons";
 import { requestsSinceLoad } from "./networkAudit";
-import Popover from "./Popover";
-import { runScrollTest, scrollTestReady } from "./ScrollTest";
+import { page, PAGES, showPage } from "./pages";
 import { type Appearance, appearance, setAppearance } from "./theme";
 
 /** Shown on hover over the privacy line. */
 const PRIVACY_NOTE =
   "Counts requests since the page loaded that could carry data off it. " +
   "The security policy blocks them as well.";
-
-/** The formats, as people name them. */
-const FORMAT_NAMES: Record<Format, string> = {
-  jsonl: "JSON lines",
-  logfmt: "logfmt",
-  csv: "CSV",
-  text: "plain text",
-};
 
 /**
  * The bar across the top: the name, the open file in one line, the privacy
@@ -34,34 +24,30 @@ export default function TopBar(props: { onOpen: () => void }) {
     return `${count(file.rows)} rows, ${bytes(file.size)} of ${format}${unpacked}`;
   };
   return (
-    <header class="flex h-14 shrink-0 items-center gap-4 border-b border-hairline px-6">
-      <span class="text-[15px] font-semibold tracking-tight text-ink">bytesift</span>
+    <header
+      class="relative flex h-14 shrink-0 items-center gap-4 border-b border-hairline px-6"
+    >
+      <span class="flex items-center gap-2 text-[15px] font-semibold tracking-tight text-ink">
+        <Logomark class="size-[22px]" />
+        bytesift
+      </span>
       <Show when={engine.phase() === "ready" && engine.info()}>
         {(file) => (
-          <div class="flex min-w-0 items-baseline gap-3">
+          <div class="flex min-w-0 items-baseline gap-3 max-xl:max-w-[10rem]">
             <span class="h-4 w-px self-center bg-hairline" aria-hidden="true" />
             <span class="truncate text-[13px] font-medium text-ink" title={file().name}>
               {file().name}
             </span>
-            <span class="hidden truncate text-[12.5px] text-ink-2 lg:inline">{summary()}</span>
+            <span class="hidden truncate text-[12.5px] text-ink-2 2xl:inline">{summary()}</span>
           </div>
         )}
       </Show>
+      <Show when={engine.phase() === "ready"}>
+        <PageTabs />
+      </Show>
       <div class="ml-auto flex shrink-0 items-center gap-2">
         <Privacy />
-        <Show when={engine.phase() === "ready"}>
-          <Popover label="File details" width="w-[22rem]">
-            {(close) => <FileDetails close={close} />}
-          </Popover>
-        </Show>
         <AppearanceButton />
-        <a
-          class="press flex h-8 items-center rounded-full px-3 text-[12.5px] text-ink-2
-            hover:bg-raised hover:text-ink"
-          href="./bench.html"
-        >
-          Speed test
-        </a>
         <button
           class="press h-8 rounded-full bg-accent px-4 text-[12.5px] font-medium text-on-accent
             hover:bg-accent-hover"
@@ -124,79 +110,56 @@ function AppearanceButton() {
   );
 }
 
-/** What bytesift knows about the open file and what it costs, and the scroll test. */
-function FileDetails(props: { close: () => void }) {
-  const rows = (): [string, string][] => {
-    const file = engine.info();
-    if (!file) return [];
-    const seconds = Math.max(file.indexMs / 1000, 1e-3);
-    const state = engine.fields();
-    const engineBytes = state.status === "ready" ? state.ready.wasmBytes : file.wasmBytes;
-    const fieldsText =
-      state.status === "ready"
-        ? `${state.ready.fields.length}, using ${bytes(state.ready.fieldBytes)}`
-        : state.status === "reading"
-          ? "reading"
-          : state.status === "failed"
-            ? "couldn't be read"
-            : "none";
-    return [
-      ["Name", file.name],
-      ["Size", bytes(file.size)],
-      ["Format", FORMAT_NAMES[file.format]],
-      ["Rows", count(file.rows)],
-      ["Workers", String(file.shards)],
-      ["Indexed in", `${count(Math.round(file.indexMs))} ms`],
-      ["Indexing speed", `${(file.size / 1048576 / seconds).toFixed(0)} MB/s`],
-      ["Index memory", bytes(file.indexBytes)],
-      ["Kept fields", fieldsText],
-      ["Engine memory", bytes(engineBytes)],
-      ["Requests since load", count(requestsSinceLoad())],
-    ];
+/**
+ * Switches between the open file's pages: a segmented control whose highlight
+ * slides to the chosen page. The arrow keys move between pages, as in a tab list.
+ */
+function PageTabs() {
+  const at = () => PAGES.findIndex((p) => p.id === page());
+  const onKey = (event: KeyboardEvent) => {
+    const step: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1 };
+    const move = step[event.key];
+    if (move === undefined) return;
+    event.preventDefault();
+    const next = PAGES[(at() + move + PAGES.length) % PAGES.length]!;
+    showPage(next.id);
+    (event.currentTarget as HTMLElement).querySelector<HTMLElement>(`#tab-${next.id}`)?.focus();
   };
   return (
-    <div class="flex flex-col">
-      <dl class="rounded-inner px-3 py-2">
-        <For each={rows()}>
-          {([name, value]) => (
-            <div class="flex items-baseline justify-between gap-4 py-1">
-              <dt class="shrink-0 text-[12.5px] text-ink-2">{name}</dt>
-              <dd class="min-w-0 truncate text-right text-[12.5px] text-ink" title={value}>
-                {value}
-              </dd>
-            </div>
-          )}
-        </For>
-      </dl>
-      <Show when={keptFields().length > 0}>
-        <div class="mx-3 border-t border-hairline py-2">
-          <p class="py-1 text-[12.5px] text-ink-2">Kept in memory</p>
-          <For each={keptFields()}>
-            {(field) => (
-              <div class="flex items-baseline justify-between gap-4 py-0.5">
-                <span class="truncate font-mono text-[12px] text-ink">{field.name}</span>
-                <span class="shrink-0 text-[12px] text-ink-3">{STORED_KINDS[field.kind]}</span>
-              </div>
-            )}
-          </For>
-        </div>
-      </Show>
-      <div class="mx-3 flex items-center justify-between gap-4 border-t border-hairline py-3">
-        <span class="text-[12px] leading-snug text-ink-3">
-          Scrolls this file for about 16 seconds and measures how smooth it is.
-        </span>
-        <button
-          class="press h-8 shrink-0 rounded-full border border-hairline px-3.5 text-[12.5px]
-            text-ink hover:border-hairline-strong hover:bg-raised disabled:opacity-40"
-          disabled={!scrollTestReady()}
-          onClick={() => {
-            props.close();
-            void runScrollTest();
-          }}
-        >
-          Run scroll test
-        </button>
-      </div>
+    // Centred in the bar, whatever is either side of it.
+    <div
+      class="absolute left-1/2 flex -translate-x-1/2 rounded-full bg-raised p-0.5 ring-1
+        ring-hairline"
+      role="tablist"
+      aria-label="Pages"
+      onKeyDown={onKey}
+    >
+      <span
+        class="pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 w-24 rounded-full
+          bg-[var(--tab-on)] shadow-[0_1px_2px_rgb(0_0_0/0.12)] transition-transform
+          duration-[var(--dur-panel)] ease-[var(--ease-spring)]"
+        style={{ transform: `translateX(${at() * 100}%)` }}
+        aria-hidden="true"
+      />
+      <For each={PAGES}>
+        {(p) => (
+          <button
+            id={`tab-${p.id}`}
+            class="relative h-7 w-24 rounded-full text-[12.5px] transition-colors
+              duration-[var(--dur-small)]"
+            classList={{
+              "font-medium text-ink": page() === p.id,
+              "text-ink-2 hover:text-ink": page() !== p.id,
+            }}
+            role="tab"
+            aria-selected={page() === p.id}
+            tabindex={page() === p.id ? 0 : -1}
+            onClick={() => showPage(p.id)}
+          >
+            {p.name}
+          </button>
+        )}
+      </For>
     </div>
   );
 }

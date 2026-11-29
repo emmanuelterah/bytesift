@@ -12,25 +12,20 @@ import {
 import { engine, fetchHistogram, runSearch } from "../engine";
 import type { HistogramView } from "../protocol/messages";
 import { count } from "./format";
+import { showPage } from "./pages";
 import { searchText, setSearchText } from "./searchText";
 
 /** Bars across the timeline. */
 const BUCKETS = 120;
-/**
- * Heights in pixels: the main plot, shorter on short windows, then the gap,
- * the error lane and the time axis.
- */
-const TALL_PLOT = 128;
-const SHORT_PLOT = 80;
-const GAP = 12;
-const LANE = 28;
+/** Heights in pixels around the plot: the gap above the error lane, and the time axis. */
+const GAP = 16;
 const AXIS = 22;
 /** Room on the left for the count labels. */
 const GUTTER = 44;
 /** Room above the plot for the top count label. */
 const HEAD = 8;
-/** Windows this short or shorter get the shorter plot. */
-const SHORT_WINDOW = "(max-height: 820px)";
+/** The plot never gets shorter than this, however small the window. */
+const MIN_PLOT = 96;
 /** Told to screen readers with the chart. */
 const KEYS = "Use the arrow keys to read each bar, and Enter to search its time.";
 
@@ -52,12 +47,20 @@ export default function Histogram() {
   const [cursor, setCursor] = createSignal<number | null>(null);
   const [drag, setDrag] = createSignal<{ from: number; to: number } | null>(null);
   const [width, setWidth] = createSignal(800);
-  const short = matchMedia(SHORT_WINDOW);
-  const [plot, setPlot] = createSignal(short.matches ? SHORT_PLOT : TALL_PLOT);
-  const onShort = () => setPlot(short.matches ? SHORT_PLOT : TALL_PLOT);
-  short.addEventListener("change", onShort);
-  onCleanup(() => short.removeEventListener("change", onShort));
-  const total = () => HEAD + plot() + GAP + LANE + AXIS;
+  const [height, setHeight] = createSignal(320);
+  // The chart fills its page: the error lane takes about a fifth of the room,
+  // and the plot the rest.
+  const lane = () => Math.round(Math.min(72, Math.max(28, (height() - HEAD - AXIS) * 0.18)));
+  const plot = () => Math.max(MIN_PLOT, height() - HEAD - GAP - lane() - AXIS);
+  const total = () => HEAD + plot() + GAP + lane() + AXIS;
+  /** Gridlines: halves on a short plot; on a tall one, steps that land on round numbers. */
+  const grid = () => {
+    if (plot() < 200) return [0, 0.5, 1];
+    const lead = top() / 10 ** Math.floor(Math.log10(top()));
+    const steps = lead === 2 ? [0, 0.25, 0.5, 0.75, 1] : [0, 0.2, 0.4, 0.6, 0.8, 1];
+    // Counts are whole numbers, so their gridlines are too.
+    return steps.every((f) => Number.isInteger(f * top())) ? steps : [0, 0.5, 1];
+  };
   let box!: HTMLDivElement;
   let svg!: SVGSVGElement;
 
@@ -99,7 +102,10 @@ export default function Histogram() {
   );
 
   onMount(() => {
-    const observer = new ResizeObserver(() => setWidth(Math.max(320, box.clientWidth)));
+    const observer = new ResizeObserver(() => {
+      setWidth(Math.max(320, box.clientWidth));
+      setHeight(box.clientHeight);
+    });
     observer.observe(box);
     onCleanup(() => observer.disconnect());
   });
@@ -219,7 +225,8 @@ export default function Histogram() {
 
   return (
     <section
-      class="rounded-panel border border-hairline bg-layer px-4 pt-3 pb-2"
+      class="flex min-h-0 flex-1 flex-col rounded-panel border border-hairline bg-layer px-5
+        pt-4 pb-3"
       aria-label="Timeline"
     >
       <div class="flex h-6 items-center gap-4">
@@ -228,7 +235,7 @@ export default function Histogram() {
           <div class="flex items-center gap-4 text-[12px] text-ink-2">
             <Show
               when={searching()}
-              fallback={<Legend swatch="bg-[var(--bar)]">Lines</Legend>}
+              fallback={<Legend swatch="bg-[var(--bar-cap)]">Lines</Legend>}
             >
               <Legend swatch="bg-accent">Matches</Legend>
               <span class="flex items-center gap-1.5">
@@ -262,11 +269,12 @@ export default function Histogram() {
           </button>
         </Show>
       </div>
-      <div ref={box} class="mt-2">
+      <Show when={shown()}>{(v) => <Headlines view={v()} searching={searching()} />}</Show>
+      <div ref={box} class="mt-4 min-h-0 flex-1 overflow-hidden">
         <Show
           when={shown()}
           fallback={
-            <Placeholder message={placeholder(unavailable())} short={plot() === SHORT_PLOT} />
+            <Placeholder message={placeholder(unavailable())} />
           }
         >
           {(v) => (
@@ -287,7 +295,7 @@ export default function Histogram() {
               onKeyDown={onKey}
             >
               <g transform={`translate(0 ${HEAD})`}>
-                <For each={[0, 0.5, 1]}>
+                <For each={grid()}>
                   {(f) => (
                     <>
                       <line
@@ -310,15 +318,13 @@ export default function Histogram() {
                 </For>
                 <Index each={v().counts}>
                   {(n, i) => (
-                    <rect
+                    <Bar
                       x={GUTTER + i * barWidth() + barGap(barWidth()) / 2}
                       y={0}
                       width={Math.max(1, barWidth() - barGap(barWidth()))}
                       height={plot()}
-                      rx={1.5}
-                      class="bar"
-                      classList={{ "fill-accent": searching(), "fill-[var(--bar)]": !searching() }}
-                      style={{ transform: `scaleY(${n() / top()})` }}
+                      share={n() / top()}
+                      tone={searching() ? "fill-accent" : "fill-[var(--bar-cap)]"}
                     />
                   )}
                 </Index>
@@ -334,13 +340,13 @@ export default function Histogram() {
                 <line
                   x1={GUTTER}
                   x2={width()}
-                  y1={plot() + GAP + LANE + 0.5}
-                  y2={plot() + GAP + LANE + 0.5}
+                  y1={plot() + GAP + lane() + 0.5}
+                  y2={plot() + GAP + lane() + 0.5}
                   class="stroke-[var(--axis)]"
                 />
                 <text
                   x={GUTTER - 10}
-                  y={plot() + GAP + LANE - 2}
+                  y={plot() + GAP + lane() - 2}
                   text-anchor="end"
                   class="fill-ink-3 text-[11px]"
                 >
@@ -349,21 +355,20 @@ export default function Histogram() {
                 <Show
                   when={anyErrors()}
                   fallback={
-                    <text x={GUTTER} y={plot() + GAP + LANE - 8} class="fill-ink-3 text-[11px]">
+                    <text x={GUTTER} y={plot() + GAP + lane() - 8} class="fill-ink-3 text-[11px]">
                       None
                     </text>
                   }
                 >
                   <Index each={v().errors}>
                     {(n, i) => (
-                      <rect
+                      <Bar
                         x={GUTTER + i * barWidth() + barGap(barWidth()) / 2}
                         y={plot() + GAP}
                         width={Math.max(1, barWidth() - barGap(barWidth()))}
-                        height={LANE}
-                        rx={1}
-                        class="bar fill-error"
-                        style={{ transform: `scaleY(${n() / errorTop()})` }}
+                        height={lane()}
+                        share={n() / errorTop()}
+                        tone="fill-error"
                       />
                     )}
                   </Index>
@@ -374,8 +379,8 @@ export default function Histogram() {
                       <line
                         x1={x(tick.at) + 0.5}
                         x2={x(tick.at) + 0.5}
-                        y1={plot() + GAP + LANE + 1}
-                        y2={plot() + GAP + LANE + 5}
+                        y1={plot() + GAP + lane() + 1}
+                        y2={plot() + GAP + lane() + 5}
                         class="stroke-[var(--axis)]"
                       />
                       <text
@@ -394,7 +399,7 @@ export default function Histogram() {
                     x={GUTTER + cursor()! * barWidth()}
                     y={0}
                     width={barWidth()}
-                    height={plot() + GAP + LANE}
+                    height={plot() + GAP + lane()}
                     class="pointer-events-none fill-[var(--hover-tint)]"
                   />
                 </Show>
@@ -404,7 +409,7 @@ export default function Histogram() {
                       x={GUTTER + Math.min(d().from, d().to) * barWidth()}
                       y={0}
                       width={(Math.abs(d().to - d().from) + 1) * barWidth()}
-                      height={plot() + GAP + LANE}
+                      height={plot() + GAP + lane()}
                       rx={4}
                       class="pointer-events-none fill-accent-wash stroke-accent"
                       stroke-width="1"
@@ -418,21 +423,137 @@ export default function Histogram() {
       </div>
       <Show when={shown()}>
         {(v) => (
-          <p class="mt-1 flex justify-between text-[11.5px] text-ink-3">
+          <div class="mt-2 flex min-h-8 items-center gap-4 text-[12px] text-ink-3">
             <span>
               {dateWords(v().start, v().start + v().width * v().counts.length)}, in UTC.{" "}
               {spanWords(v().width)} a bar.
+              <Show when={v().untimed > 0}>
+                {" "}
+                {count(v().untimed)} {v().untimed === 1 ? "line has" : "lines have"} no time.
+              </Show>
             </span>
-            <Show when={v().untimed > 0}>
-              <span>
-                {count(v().untimed)} {v().untimed === 1 ? "line has" : "lines have"} no time
-              </span>
+            <Show when={searching()}>
+              <button
+                class="press ml-auto h-8 shrink-0 rounded-full bg-accent px-4 text-[12.5px]
+                  font-medium text-on-accent hover:bg-accent-hover"
+                onClick={() => showPage("lines")}
+              >
+                Show the matching lines
+              </button>
             </Show>
-          </p>
+          </div>
         )}
       </Show>
     </section>
   );
+}
+
+/**
+ * One bar: a light body with a bright edge along its top, so the height reads
+ * precisely without a wall of solid colour. Both move with a spring when the
+ * count changes; that movement is the sift.
+ */
+function Bar(props: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** The bar's height as a share of the scale, 0 to 1. */
+  share: number;
+  /** The fill class for both parts. */
+  tone: string;
+}) {
+  return (
+    <>
+      <rect
+        x={props.x}
+        y={props.y}
+        width={props.width}
+        height={props.height}
+        rx={1.5}
+        class={`bar opacity-30 ${props.tone}`}
+        style={{ transform: `scaleY(${props.share})` }}
+      />
+      <rect
+        x={props.x}
+        y={props.y}
+        width={props.width}
+        height={2}
+        rx={1}
+        class={`bar-edge ${props.tone}`}
+        classList={{ "opacity-0": props.share === 0 }}
+        style={{ transform: `translateY(${(1 - props.share) * props.height - 1}px)` }}
+      />
+    </>
+  );
+}
+
+/**
+ * The timeline's answers in three numbers: how many, when most, and how many
+ * were errors, for the search shown or the whole file.
+ */
+function Headlines(props: { view: HistogramView; searching: boolean }) {
+  const v = () => props.view;
+  const timed = () => v().counts.reduce((a, b) => a + b, 0);
+  const total = () => timed() + v().untimed;
+  const errors = () => v().errors.reduce((a, b) => a + b, 0);
+  const peak = () => Math.max(0, ...v().counts);
+  const peakAt = () => v().start + v().counts.indexOf(peak()) * v().width;
+  const end = () => v().start + v().width * v().counts.length;
+  const fileRows = () => engine.info()?.rows ?? total();
+  const noun = (n: number) =>
+    props.searching ? (n === 1 ? "match" : "matches") : n === 1 ? "line" : "lines";
+  return (
+    <div class="mt-4 grid grid-cols-3 gap-3">
+      <Headline
+        label={props.searching ? "Matches" : "Lines"}
+        value={count(total())}
+        note={
+          props.searching
+            ? `${percent(total() / fileRows())} of ${count(fileRows())} lines`
+            : `From ${clock(v().start, v().width)} to ${clock(end(), v().width)}`
+        }
+      />
+      <Headline
+        label={`Busiest ${spanWords(v().width)}`}
+        value={peak() > 0 ? clock(peakAt(), v().width) : "None"}
+        note={
+          peak() > 0
+            ? `${count(peak())} ${noun(peak())}, ${percent(peak() / timed())} of all`
+            : `No ${noun(2)} with a time`
+        }
+      />
+      <Headline
+        label={props.searching ? "Errors among them" : "Errors"}
+        value={timed() > 0 ? percent(errors() / timed()) : "None"}
+        note={`${count(errors())} of ${count(timed())} with a time`}
+        alarm={errors() > 0}
+      />
+    </div>
+  );
+}
+
+/** One headline number, with what it is above and what it means below. */
+function Headline(props: { label: string; value: string; note: string; alarm?: boolean }) {
+  return (
+    <div class="min-w-0 rounded-inner bg-raised px-4 py-3">
+      <p class="truncate text-[12px] text-ink-2">{props.label}</p>
+      <p
+        class="mt-0.5 truncate text-[22px] leading-tight font-semibold tracking-tight"
+        classList={{ "text-error": props.alarm, "text-ink": !props.alarm }}
+      >
+        {props.value}
+      </p>
+      <p class="mt-0.5 truncate text-[12px] text-ink-3">{props.note}</p>
+    </div>
+  );
+}
+
+/** A share as a percentage: `0.7%`, `29%`, `<0.1%`. */
+function percent(share: number): string {
+  const p = share * 100;
+  if (p > 0 && p < 0.1) return "<0.1%";
+  return p < 10 ? `${Number(p.toFixed(1))}%` : `${Math.round(p)}%`;
 }
 
 /** A legend entry: a small swatch and its name. */
@@ -445,17 +566,10 @@ function Legend(props: { swatch: string; children: string }) {
   );
 }
 
-/**
- * Holds the timeline's place, so nothing moves when it arrives. The heights
- * are the chart's, tall and short: a constant style would be blocked by the
- * security policy.
- */
-function Placeholder(props: { message: string; short: boolean }) {
+/** Holds the timeline's place, so nothing moves when it arrives. */
+function Placeholder(props: { message: string }) {
   return (
-    <div
-      class="flex items-center justify-center rounded-inner bg-raised"
-      classList={{ "h-[198px]": !props.short, "h-[150px]": props.short }}
-    >
+    <div class="flex h-full items-center justify-center rounded-inner bg-raised">
       <p class="max-w-md px-6 text-center text-[12.5px] text-ink-3">{props.message}</p>
     </div>
   );
