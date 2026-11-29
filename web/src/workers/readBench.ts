@@ -1,22 +1,16 @@
 /// <reference lib="webworker" />
 /**
- * A read worker for the speed test. Reads a byte range of a file with one of
- * three browser methods and reports how many bytes it got. It can also copy a
- * file into the browser's private storage, so reading from there can be timed
- * too. Timing is done by the page, around the whole request.
+ * A speed-test read worker: reads a byte range with one of three browser
+ * methods, or copies the file into private storage so that can be timed too.
+ * The page does the timing, around the whole request.
  */
 import type { BenchReply, BenchRequest, ReadMethod } from "../protocol/bench";
 
-/** Longest wait for the lock on the speed test's stored copy. */
 const COPY_LOCK_TIMEOUT_MS = 60_000;
 
-/** Sends `reply` to the speed-test page. */
 const send = (reply: BenchReply) => postMessage(reply);
 
-/**
- * Handles one request and always replies once: with a result, "unsupported"
- * if this browser lacks the method, or an error.
- */
+/** Replies exactly once: a result, "unsupported" or an error. */
 onmessage = async (event: MessageEvent<BenchRequest>) => {
   const request = event.data;
   try {
@@ -42,10 +36,7 @@ onmessage = async (event: MessageEvent<BenchRequest>) => {
   }
 };
 
-/**
- * Reads bytes `start` to `end` of `file`, `chunkBytes` at a time, with
- * `method`. Returns the byte count and a checksum of one byte per chunk.
- */
+/** Returns the bytes read and a checksum of one byte per chunk. */
 async function readRange(request: {
   file: File;
   method: ReadMethod;
@@ -56,14 +47,13 @@ async function readRange(request: {
   const { file, method, start, end, chunkBytes } = request;
   let bytes = 0;
   let checksum = 0;
-  /** Counts one piece of read data. */
   const take = (piece: Uint8Array) => {
     bytes += piece.length;
     if (piece.length > 0) checksum = (checksum * 31 + piece[0]!) >>> 0;
   };
 
   if (method === "stream") {
-    // One stream for the whole range; the browser chooses the piece sizes.
+    // The browser chooses the piece sizes.
     const reader = file.slice(start, end).stream().getReader();
     for (;;) {
       const { done, value } = await reader.read();
@@ -83,9 +73,8 @@ async function readRange(request: {
 }
 
 /**
- * Copies `file` into the browser's private storage as `storageName` and
- * returns the copy. Writers take a named lock and the data is flushed before
- * the copy is used. A failed copy is removed.
+ * Copies `file` into private storage under a named lock, flushing before the
+ * copy is used. A failed copy is removed.
  */
 async function copyToStorage(request: { file: File; storageName: string }): Promise<File> {
   const { file, storageName } = request;
@@ -116,11 +105,10 @@ async function copyToStorage(request: { file: File; storageName: string }): Prom
   });
 }
 
-/** Deletes the speed test's stored copy named `storageName`, if it exists. */
+/** A copy that doesn't exist is not an error. */
 async function removeCopy(storageName: string): Promise<void> {
   const root = await navigator.storage.getDirectory();
   await root.removeEntry(storageName).catch((err: unknown) => {
-    // A copy that was never made is fine; anything else is a real failure.
     if (!(err instanceof DOMException && err.name === "NotFoundError")) throw err;
   });
 }

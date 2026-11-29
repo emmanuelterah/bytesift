@@ -4,19 +4,14 @@ import LogGrid from "./ui/LogGrid";
 import TelemetryHud from "./ui/TelemetryHud";
 import { bytes } from "./ui/format";
 
-/** File types offered in the file picker. Others can still be dropped. */
+/** Offered in the picker; other files can still be dropped. */
 const ACCEPTED_TYPES = ".jsonl,.ndjson,.json,.log,.txt,.csv,.gz,.logfmt";
 
-/**
- * The whole app: header with an open button, the stats bar, and below them
- * either the drop zone, opening progress, an error, or the log view. A file can
- * be dropped anywhere on the page.
- */
+/** The whole app. A file can be dropped anywhere on the page. */
 export default function App() {
   const [dragging, setDragging] = createSignal(false);
   let picker!: HTMLInputElement;
 
-  /** Opens the first dropped file, if any. */
   const onDrop = (event: DragEvent) => {
     event.preventDefault();
     setDragging(false);
@@ -24,13 +19,12 @@ export default function App() {
     if (file) void openFile(file);
   };
 
-  /** Progress through the current phase, from 0 to 100, or 0 if the total is unknown. */
+  /** 0 to 100, or 0 while the total is unknown. */
   const percent = () => {
     const p = engine.progress();
     return p.bytesTotal ? Math.min(100, (100 * p.bytesDone) / p.bytesTotal) : 0;
   };
 
-  /** One line describing what is happening while a file opens. */
   const progressText = () => {
     const p = engine.progress();
     const action = engine.phase() === "decompress" ? "Unpacking to local storage" : "Indexing";

@@ -22,6 +22,7 @@ const CSP = [
   "form-action 'none'",
 ].join("; ");
 
+/** Adds the policy as a meta tag to built pages. */
 function cspMeta(): Plugin {
   return {
     name: "bytesift-csp",
@@ -35,19 +36,18 @@ function cspMeta(): Plugin {
 }
 
 /**
- * Returns the short git commit the build comes from, or "unknown" outside a git
- * checkout. Saved in speed-test results so each one names its code version.
+ * Short commit of the build, or "unknown" outside a git checkout. Speed-test
+ * results record it, so each names its code version.
  */
 function gitCommit(): string {
   try {
-    // A fixed command with no shell, so nothing from outside can change it.
-    // git's own error output is discarded: a missing commit is handled below.
+    // Fixed command, no shell: nothing from outside can change it.
     return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
   } catch {
-    // No git, or not a checkout (for example, a downloaded source archive).
+    // No git, or not a checkout (such as a downloaded source archive).
     return "unknown";
   }
 }

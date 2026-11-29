@@ -1,10 +1,4 @@
-/** Small statistics helpers for the speed test. All are pure functions. */
-
-/**
- * Returns the value below which `p` percent of `values` fall, using linear
- * interpolation between the two nearest values. Returns NaN for an empty list.
- * `p` is clamped to 0–100. Does not change `values`.
- */
+/** Linearly interpolated; `p` is clamped to 0–100. NaN for an empty list. */
 export function percentile(values: readonly number[], p: number): number {
   if (values.length === 0) return Number.NaN;
   const sorted = [...values].sort((a, b) => a - b);
@@ -15,10 +9,10 @@ export function percentile(values: readonly number[], p: number): number {
   return lowValue + (sorted[high]! - lowValue) * (rank - low);
 }
 
-/** Returns the middle value of `values`, or NaN for an empty list. */
+/** NaN for an empty list. */
 export const median = (values: readonly number[]): number => percentile(values, 50);
 
-/** Converts `bytes` read in `ms` milliseconds to MB/s (1 MB = 1,048,576 bytes). */
+/** 1 MB = 1,048,576 bytes. */
 export function megabytesPerSecond(bytes: number, ms: number): number {
   return ms > 0 ? bytes / 1048576 / (ms / 1000) : Number.NaN;
 }

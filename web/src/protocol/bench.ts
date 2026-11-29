@@ -1,36 +1,33 @@
 /**
- * Messages between the speed-test page and its read workers. The speed test
- * measures how fast the browser can read a local file, which caps how fast
- * bytesift can ever index or search one.
+ * Messages between the speed-test page and its read workers. How fast the
+ * browser reads a local file caps how fast bytesift can index or search it.
  */
 
-/** Ways a worker can read part of a file. */
+/** How a worker reads part of a file. */
 export type ReadMethod = "slice-arrayBuffer" | "stream" | "filereadersync";
 
-/** Every read method, in the order they are tested. */
+/** In test order. */
 export const READ_METHODS: readonly ReadMethod[] = [
   "slice-arrayBuffer",
   "stream",
   "filereadersync",
 ];
 
-/** A request from the speed-test page to one read worker. */
+/** From the speed-test page to one read worker. */
 export type BenchRequest =
   | {
       type: "read";
       id: number;
       file: File;
       method: ReadMethod;
-      /** First byte to read. */
       start: number;
-      /** Byte just past the last one to read. */
       end: number;
       chunkBytes: number;
     }
   | { type: "copy"; id: number; file: File; storageName: string }
   | { type: "removeCopy"; id: number; storageName: string };
 
-/** A read worker's reply. Every request gets exactly one, with its `id`. */
+/** Exactly one per request, with its `id`. */
 export type BenchReply =
   | {
       type: "read";

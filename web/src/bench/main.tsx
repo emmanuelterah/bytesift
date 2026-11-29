@@ -1,4 +1,3 @@
-/** Starts the speed-test page: loads the styles and draws it into #root. */
 import { render } from "solid-js/web";
 import "../index.css";
 import BenchApp from "./BenchApp";

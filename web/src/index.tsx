@@ -1,4 +1,3 @@
-/** Starts the app: loads the styles and draws the app into the page's #root element. */
 import { render } from "solid-js/web";
 import "./index.css";
 import App from "./App";

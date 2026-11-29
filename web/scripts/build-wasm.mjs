@@ -1,7 +1,6 @@
 /**
- * Builds the engine for the browser with wasm-pack and puts the result in
- * web/src/wasm/pkg. Pass --dev for a faster, unoptimised build.
- * Works the same on Windows, macOS and Linux. Exits with wasm-pack's exit code.
+ * Builds the engine into web/src/wasm/pkg with wasm-pack, on any OS. `--dev`
+ * builds faster, unoptimised. Exits with wasm-pack's exit code.
  */
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -11,8 +10,7 @@ const outDir = fileURLToPath(new URL("../src/wasm/pkg", import.meta.url));
 const profile = process.argv.includes("--dev") ? "--dev" : "--release";
 const args = ["build", crate, profile, "--target", "web", "--out-dir", outDir, "--no-pack"];
 
-// No shell: arguments go straight to wasm-pack, so paths are never re-parsed.
-// On Windows, Node finds wasm-pack.exe without one.
+// No shell, so paths are never re-parsed; Node finds wasm-pack.exe on Windows.
 const result = spawnSync("wasm-pack", args, { stdio: "inherit" });
 if (result.error) {
   console.error(`Could not run wasm-pack: ${result.error.message}`);

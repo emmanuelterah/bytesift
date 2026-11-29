@@ -3,7 +3,7 @@ import { engine } from "../engine";
 import { bytes, count } from "./format";
 import { requestsSinceLoad } from "./networkAudit";
 
-/** One labelled figure in the stats bar. `tone` colours the value. */
+/** One labelled figure. `tone` colours the value. */
 function Badge(props: { label: string; value: string; tone?: "good" | "warn" }) {
   return (
     <div class="flex flex-col rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5">
@@ -21,12 +21,8 @@ function Badge(props: { label: string; value: string; tone?: "good" | "warn" }) 
   );
 }
 
-/**
- * The stats bar: figures about the open file, plus the count of requests that
- * could carry data off the page, which shows green at 0 and amber otherwise.
- */
+/** Figures about the open file, and the request count: green at 0, else amber. */
 export default function TelemetryHud() {
-  /** The figures for the open file, or none if no file is open. */
   const figures = () => {
     const file = engine.info();
     if (!file) return [];

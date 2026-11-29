@@ -91,25 +91,29 @@ happens completely or not at all, and is never left half-applied after an error.
   comes with a short comment saying what it does and why it is worth it, plus
   a measurement that proves it.
 
-## 6. Every function and type gets a short, accurate description
+## 6. Short, accurate docs, and nothing obvious
 
 Every function, method, type, class and module has a doc comment (`///` in
-Rust, `/** */` in TypeScript). Each one says two things:
-
-1. **What it does.**
-2. **Its effect:** what it returns, what it changes, what it sends or writes,
-   and when it fails.
+Rust, `/** */` in TypeScript). It says what the name and signature don't:
+what the code does, its effect (what it returns, changes, sends or writes),
+and when it fails. A word the name already says is a word too many.
 
 Accuracy comes before everything else. A description says only what the code
 really does today, checked against the code itself, not what it was meant to
-do or will do later. Descriptions are short and precise: one to three lines is
-usually enough. For example:
+do or will do later. One line is often enough; three is a lot. For example:
 
 ```rust
-/// Finds the start of row `row` in this shard.
-/// Returns the nearest saved position and how many records to skip from it,
-/// or `None` if the row is past the end.
+/// Returns the nearest saved offset at or before shard-local `row` and how
+/// many records to skip from there, or `None` past the last record.
+pub fn locate(&self, row: u64) -> Option<(u64, u32)>
 ```
+
+Fields, enum variants and constants get a comment only when their name and
+type can't carry the meaning: units, an unusual range, why a value was chosen.
+`records: u64` needs none; `quotes: u64`, counted only for CSV, does.
+
+Inline comments explain why, never what. If a comment restates the line below
+it, delete it.
 
 ## 7. Handle every error, and say what went wrong
 
@@ -184,7 +188,7 @@ Every push runs these checks, and a change can't be merged until they pass:
 | Rule | How it's checked |
 | --- | --- |
 | Lines of at most 100 characters | `rustfmt` for Rust, plus `scripts/check-line-length.sh` for every source file |
-| Every Rust item has a doc comment | Compiler warnings for missing docs, treated as errors |
+| Every public Rust item has a doc comment | Compiler warnings for missing docs, treated as errors |
 | No `unwrap`, `expect`, `panic!` or `todo!` outside tests | Clippy lints, treated as errors |
 | No `unsafe` Rust | Forbidden for the whole workspace |
 | Consistent formatting | `cargo fmt --check` |

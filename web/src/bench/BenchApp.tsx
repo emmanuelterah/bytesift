@@ -8,15 +8,11 @@ import {
   type BenchSettings,
 } from "./runner";
 
-/** Read sizes offered, in MB. bytesift's shards read 4 MB at a time. */
+/** In MB. bytesift's shards read 4 MB at a time. */
 const CHUNK_CHOICES_MB = [1, 4, 16];
-/** Allowed ranges for the run counts. */
 const RUN_LIMITS = { warmups: [0, 10], runs: [1, 50] } as const;
 
-/**
- * The speed-test page: pick a file and settings, run the test, see the
- * results, and save them as a JSON file. Nothing is uploaded.
- */
+/** The speed-test page. Results are saved as JSON; nothing is uploaded. */
 export default function BenchApp() {
   const cores = navigator.hardwareConcurrency || 1;
   const [file, setFile] = createSignal<File | null>(null);
@@ -30,10 +26,7 @@ export default function BenchApp() {
   const [runError, setRunError] = createSignal<string | null>(null);
   let stopper: AbortController | null = null;
 
-  /**
-   * Checks the settings. Returns them, or null after showing what is wrong
-   * next to the form.
-   */
+  /** Returns the settings, or null after showing what is wrong. */
   const validSettings = (): BenchSettings | null => {
     const w = Number(warmups());
     const r = Number(runs());
@@ -54,13 +47,11 @@ export default function BenchApp() {
       includeStoredCopy: storedCopy(),
     };
   };
-  /** Shows `message` as the form's error and returns null. */
   const fail = (message: string): null => {
     setInputError(message);
     return null;
   };
 
-  /** Runs the test with the current settings and shows the outcome. */
   const start = async () => {
     const settings = validSettings();
     const chosen = file();
@@ -81,7 +72,7 @@ export default function BenchApp() {
     }
   };
 
-  /** Saves the report as a JSON file through the browser's download, never the network. */
+  /** Through the browser's download, never the network. */
   const save = () => {
     const current = report();
     if (!current) return;
@@ -92,7 +83,7 @@ export default function BenchApp() {
     link.href = url;
     link.download = `read-${browser}-${current.recordedAt.slice(0, 10)}.json`;
     link.click();
-    // Give the download time to start before the address is released.
+    // Let the download start before the address is released.
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 
@@ -220,7 +211,7 @@ export default function BenchApp() {
   );
 }
 
-/** Returns a short browser name for file names: firefox, edge, chrome, safari or other. */
+/** For file names. Edge and Chrome also say Safari, so order matters. */
 function browserName(userAgent: string): string {
   if (/Firefox\//.test(userAgent)) return "firefox";
   if (/Edg\//.test(userAgent)) return "edge";

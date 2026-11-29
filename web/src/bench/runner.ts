@@ -1,8 +1,7 @@
 /**
- * Runs the file-reading speed test: every combination of source (the file
- * itself, or a copy in the browser's private storage), read method and worker
- * count, with warm-up runs first. Timing covers a whole run, from asking the
- * workers to read until the last one replies.
+ * The file-reading speed test: every combination of source (the file, or a
+ * copy in private storage), read method and worker count, warm-ups first. A
+ * run is timed from asking the workers to read until the last one replies.
  */
 import {
   READ_METHODS,
@@ -12,27 +11,24 @@ import {
 } from "../protocol/bench";
 import { median, megabytesPerSecond, percentile } from "./stats";
 
-/** Name of the speed test's temporary copy in the browser's private storage. */
 const STORED_COPY_NAME = "speed-test-copy";
 
 /** Choices for one speed test. */
 export interface BenchSettings {
-  /** Untimed runs before the measured ones, to settle caches. */
+  /** Untimed, to settle caches. */
   warmups: number;
-  /** Measured runs per combination. */
+  /** Per combination. */
   runs: number;
-  /** Bytes per read call (ignored by the stream method). */
+  /** Ignored by the stream method. */
   chunkBytes: number;
-  /** Worker counts to try, such as [1, 8]. */
   workerCounts: number[];
-  /** Also time reading from a copy in the browser's private storage. */
   includeStoredCopy: boolean;
 }
 
 /** Where the bytes were read from. */
 export type Source = "file" | "stored-copy";
 
-/** The outcome for one combination of source, method and worker count. */
+/** One combination of source, method and worker count. */
 export interface BenchResult {
   source: Source;
   method: ReadMethod;
@@ -42,9 +38,8 @@ export interface BenchResult {
   note?: string;
   warmupMs: number[];
   runMs: number[];
-  /** MB/s of the typical (median) run. */
   medianMBps: number;
-  /** MB/s of the slow end: the run time that 95% of runs beat. */
+  /** From the run time that 95% of runs beat. */
   p95MBps: number;
 }
 
@@ -52,28 +47,27 @@ export interface BenchResult {
 export interface BenchReport {
   schema: "bytesift.read-benchmark/1";
   recordedAt: string;
-  /** The bytesift version (git commit) that ran the test. */
   commit: string;
   environment: {
     userAgent: string;
     logicalCores: number;
-    /** Approximate device memory in GB, where the browser reveals it. */
+    /** Where the browser reveals it. */
     deviceMemoryGB?: number;
   };
-  /** Only the size is kept: file names can reveal private information. */
+  /** Size only: file names can reveal private information. */
   file: { bytes: number };
   settings: BenchSettings;
   results: BenchResult[];
 }
 
-/** Progress shown while the test runs. */
+/** Shown while the test runs. */
 export interface BenchProgress {
   done: number;
   total: number;
   current: string;
 }
 
-/** Raised when the user stops the test. */
+/** The user stopped the test. */
 export class StoppedError extends Error {
   constructor() {
     super("The speed test was stopped.");
@@ -87,7 +81,6 @@ class WorkerPool {
   private nextId = 1;
   private failure: Error | null = null;
 
-  /** Starts `size` read workers. */
   constructor(size: number) {
     this.workers = Array.from({ length: size }, () => {
       const worker = new Worker(new URL("../workers/readBench.ts", import.meta.url), {
@@ -105,7 +98,7 @@ class WorkerPool {
     });
   }
 
-  /** Sends `request` (minus its id) to worker `index` and resolves with its reply. */
+  /** The id is added here. */
   ask(index: number, request: DistributiveOmit<BenchRequest, "id">): Promise<BenchReply> {
     if (this.failure) return Promise.reject(this.failure);
     const id = this.nextId++;
@@ -118,7 +111,7 @@ class WorkerPool {
     });
   }
 
-  /** Stops every worker; waiting and future requests fail with `reason`. */
+  /** Waiting and future requests fail with `reason`. */
   stop(reason: Error): void {
     this.failure = reason;
     for (const worker of this.workers) worker.terminate();
@@ -129,13 +122,12 @@ class WorkerPool {
   }
 }
 
-/** Removes `K` from each member of a union type. */
+/** `Omit` applied to each member of a union. */
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 /**
- * Runs the speed test on `file` with `settings`. Calls `onProgress` after each
- * run. Stops early, rejecting with {@link StoppedError}, when `signal` aborts.
- * Always removes the temporary stored copy before finishing.
+ * Rejects with {@link StoppedError} when `signal` aborts. Always removes the
+ * temporary stored copy.
  */
 export async function runBenchmark(
   file: File,
@@ -172,8 +164,7 @@ export async function runBenchmark(
   } finally {
     if (settings.includeStoredCopy && !signal.aborted) {
       await pool.ask(0, { type: "removeCopy", storageName: STORED_COPY_NAME }).catch(() => {
-        // The copy is temporary and replaced on the next run, so a failed delete
-        // costs only disk space. The browser can also clear it from site data.
+        // A failed delete costs only disk space; the next run replaces the copy.
       });
     }
     pool.stop(new Error("The speed test has finished."));
@@ -182,10 +173,7 @@ export async function runBenchmark(
   return makeReport(file.size, settings, results);
 }
 
-/**
- * Makes the stored copy for the second half of the test. Returns the copy, or
- * a reason string if it can't be made (not enough storage, or a failure).
- */
+/** The stored copy, or why it couldn't be made. */
 async function storedCopy(pool: WorkerPool, file: File): Promise<File | string> {
   const { usage = 0, quota = Number.POSITIVE_INFINITY } = await navigator.storage.estimate();
   if (quota - usage < file.size * 1.1) return "not enough browser storage for a copy";
@@ -198,12 +186,12 @@ async function storedCopy(pool: WorkerPool, file: File): Promise<File | string> 
   }
 }
 
-/** Returns a result marking a combination as not run, with `reason`. */
+/** A combination that was not run. */
 function skipped(source: Source, method: ReadMethod, workers: number, reason: string) {
   return empty(source, method, workers, "skipped", reason);
 }
 
-/** Returns a result with no timings, `status` and `note`. */
+/** A result with no timings. */
 function empty(
   source: Source,
   method: ReadMethod,
@@ -217,10 +205,8 @@ function empty(
 }
 
 /**
- * Times reading all of `file` with `method` split evenly across `workers`
- * workers: warm-ups first, then measured runs. Calls `tick` after each run.
- * Returns "unsupported" or "failed" results instead of throwing, except when
- * the test was stopped.
+ * Times one combination. Returns "unsupported" or "failed" results instead of
+ * throwing, unless the test was stopped.
  */
 async function measure(
   pool: WorkerPool,
@@ -258,9 +244,8 @@ async function measure(
 }
 
 /**
- * Reads all of `file` once, split evenly across `workers` workers, and returns
- * the time taken in ms. Returns a reason string if the method is unsupported.
- * Throws if the bytes read don't add up to the file size.
+ * One run, in ms, or why the method is unsupported. Throws if the bytes read
+ * don't add up to the file size.
  */
 async function timeOneRun(
   pool: WorkerPool,
@@ -288,7 +273,7 @@ async function timeOneRun(
   return ms;
 }
 
-/** Assembles the saved report from the finished `results`. */
+/** The report in the shape saved to `benchmarks/results/`. */
 function makeReport(bytes: number, settings: BenchSettings, results: BenchResult[]): BenchReport {
   const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
   return {
