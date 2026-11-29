@@ -159,7 +159,9 @@ bytesift/
 │  ├─ src/workers/       the coordinator and the shards
 │  ├─ src/protocol/      the messages they send each other
 │  ├─ src/bench/         the file-reading speed test page (bench.html)
-│  └─ src/baseline/      a plain TypeScript engine, for fair speed tests (M4)
+│  ├─ src/baseline/      a plain TypeScript version of searching: the check on
+│  │                     bytesift's answers (M3), and for fair speed tests (M4)
+│  └─ scripts/           the engine build, and the gate that compares answers
 ├─ scripts/             checks run by CI, like the line-length check
 ├─ benchmarks/           speed tests and their results
 └─ docs/                 this document
@@ -1058,8 +1060,8 @@ the cause:
 3. Looking at `ledger` just before the spike shows the deployment, then the
    exhausted connection pool. That's the cause.
 
-The sample generator will be able to write the same events as JSON lines,
-logfmt or CSV, gzipped or not, at 100 MB, 500 MB or 2 GB.
+The sample generator writes the same events as JSON lines, CSV or logfmt, at
+any size; a gzipped file is one of them compressed with `gzip`.
 
 ## Milestones
 
@@ -1174,6 +1176,61 @@ In headless test runs, Chromium and Firefox pass too. WebKit misses at about
 26 ms per frame, but bytesift's work there is still under 1 ms per frame;
 the time goes into painting in the headless build. I'll check this on a real
 Mac before reading anything into it.
+
+### Milestone 3 results
+
+M3 is done: on every test file, bytesift gives the same answer as the
+TypeScript baseline to every search, row for row.
+
+The baseline, in `web/src/baseline/`, is a plain TypeScript version of
+searching. I wrote it from the rules in this document, "What a condition
+means" and the grammar in the appendix, rather than by translating the Rust,
+so a mistake in one is unlikely to be repeated in the other. It splits a file
+into records, reads every record's fields, and checks each search the
+straightforward way, with no memory, block summaries or quick checks. The
+gate, `npm run check-baseline` in `web/`, makes the test files, runs each
+search through bytesift's command-line tool and through the baseline, and
+compares the matching rows. bytesift answers from memory and the quick check
+wherever it can, exactly as in the browser, where the same engine runs.
+
+| File | Records | Searches | Rows compared |
+| --- | --- | --- | --- |
+| Generated JSON lines, 20 MB | 116,510 | 184 | 7,751,226 |
+| Generated CSV, 20 MB | 220,661 | 184 | 13,451,063 |
+| Generated logfmt, 20 MB | 140,697 | 184 | 9,156,574 |
+| Awkward JSON lines | 20,266 | 197 | 1,082,424 |
+| Awkward logfmt | 12,069 | 161 | 597,344 |
+| Awkward CSV | 6,953 | 161 | 373,417 |
+
+Every search agreed. Each file has a list of conditions covering every
+operator and kind of value, about 120 random searches made from them with
+AND, OR and NOT, and 17 searches that both must refuse, such as
+`status >> 500`. The awkward files, made by the gate itself, have everything
+the store and the readers find hard: missing fields and nulls, numbers in
+quotes and with spaces around them, floats that 32 bits can't hold, levels in
+several spellings, times in every form and far from their block, escapes,
+surrogate pairs and a lone half of one, nested objects and dotted keys,
+repeated keys, broken records, CSV values with commas, quotes and line
+breaks, rows with too few or too many columns, and Windows line endings. Their
+first sixty records are plain, so the format is recognised; bytesift detects
+it from a file's first lines.
+
+To check the gate can fail, I broke one rule in the engine: `!=` no longer
+matched values that aren't numbers. The gate named both searches that
+showed it.
+
+Three things the gate doesn't cover:
+
+- **Some regular expressions.** The baseline runs patterns with JavaScript's
+  engine, translated to work on bytes the way bytesift's do. That covers
+  literals, classes, `\d \w \s \b`, groups, alternation, repetition, anchors
+  and a leading `(?i)`, which is what the test searches use. The Rust
+  crate's own tests cover the rest.
+- **Gzipped files.** Decompressing only changes how the bytes reach the
+  engine, not what it does with them.
+- **The browser itself.** The gate uses the command-line tool, which runs
+  the same engine. The browser tests in Chromium, Firefox and WebKit check
+  that searches give the command-line tool's counts.
 
 ## Risks
 

@@ -6,23 +6,19 @@ logfmt or CSV, gzipped or not, and you can start scrolling through it in
 seconds. The file stays on your disk the whole time; the browser only reads the
 parts it needs, when it needs them.
 
-> **Where things stand:** the first two milestones are done. Files open, get
+> **Where things stand:** the first three milestones are done. Files open, get
 > indexed using every CPU core, and scroll smoothly however large they are. In
-> Chrome, reading a file reaches about 98% of native speed. CSV files,
-> including values that span several lines, split safely across every core;
-> every format's fields and timestamps can be read; and the most useful fields
-> are kept in memory in 16 bytes per record. Rows are coloured by log level,
-> you can choose which fields are kept, and any record can be read in full. A
-> 2 GB file can be scrolled after about a second, and every frame lands on
-> time in Chrome and Edge. I'm now on the third milestone, searching:
-> searches can be read and checked, with mistakes pointed out word by word,
-> answered from the fields kept in memory in milliseconds, and the rest found
-> in the raw text at gigabytes a second, regular expressions included. The
-> search bar runs them on every core, underlines mistakes, and scrolls
-> through the matches, and a histogram shows them over time; dragging across
-> it searches that time range. What's left of this milestone is checking
-> every answer against a plain TypeScript version.
-> I've written up the full design in `docs/ARCHITECTURE.md`.
+> Chrome, reading a file reaches about 98% of native speed. JSON lines, logfmt
+> and CSV, including values that span several lines, are all read, and the
+> most useful fields are kept in memory in 16 bytes per record. A 2 GB file
+> can be scrolled after about a second. Searches are answered from memory in
+> milliseconds, the rest found in the raw text at gigabytes a second, regular
+> expressions included. The search bar points out mistakes word by word, and
+> a histogram shows matches over time. On every test file, bytesift gives the
+> same answers as an independent, plain TypeScript version, search for search
+> and row for row. Next: a sample outage to investigate, an in-browser speed
+> test, and published results. I've written up the full design in
+> `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
 
@@ -83,6 +79,7 @@ cargo clippy --workspace --all-targets
 cargo run --release -p bytesift-gen -- --size-mb 500 --seed 42 --out sample.jsonl
 # The same events as CSV, with some values spanning several lines:
 cargo run --release -p bytesift-gen -- --size-mb 500 --seed 42 --format csv --out sample.csv
+cargo run --release -p bytesift-gen -- --size-mb 500 --seed 42 --format logfmt --out sample.logfmt
 
 # Index it from the command line, to compare with the browser later
 cargo run --release -p bytesift-cli -- index sample.jsonl
@@ -106,6 +103,10 @@ npm run dev       # starts a local server on port 5173
 `npm run preview` serves it locally. Use the preview to check the security
 policy, because the development server doesn't apply it.
 
+`npm run check-baseline`, also run in `web/`, checks that bytesift gives the
+same answers as the plain TypeScript version on generated and awkward files.
+It takes two or three minutes.
+
 The app also has a speed test page (linked from its header) that measures how
 fast your browser reads a local file. `benchmarks/README.md` explains how to
 run it and where to save the results.
@@ -125,10 +126,10 @@ and Safari 16.4 or later, and only uses features all four support.
    colours, the field picker, reading records in full, and a 2 GB file
    measured scrolling smoothly in Chrome and Edge. Firefox and Safari are
    still to be measured on real machines.
-3. **Searching** (in progress). Reading searches, answering them from memory,
-   quick text search with regular expressions, the search bar with result
-   sets, and the histogram are done. Still to come: checking every answer
-   against a plain TypeScript version.
+3. **Searching** (done). Reading searches, answering them from memory, quick
+   text search with regular expressions, the search bar with result sets, and
+   the histogram. bytesift gives the same answers as a plain TypeScript
+   version on every test file.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
    test, saved indexes, and automated tests in all three browser engines.
 

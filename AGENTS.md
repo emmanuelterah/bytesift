@@ -65,6 +65,7 @@ npm run wasm        # rebuild the engine after any change to a Rust crate
 npm run typecheck
 npm run build       # production build, with the security policy applied
 npm run preview     # serve that build locally
+npm run check-baseline   # bytesift's answers against the TypeScript baseline
 
 # Sample data
 cargo run --release -p bytesift-gen -- --size-mb 100 --seed 42 --out sample.jsonl
@@ -75,6 +76,8 @@ cargo run --release -p bytesift-gen -- --size-mb 100 --seed 42 --out sample.json
 - `cargo fmt --all --check`, both `cargo clippy` commands and `cargo test`
 - `./scripts/check-line-length.sh`
 - `npm run typecheck` and `npm run build`
+- For anything that changes what a search matches: `npm run check-baseline`,
+  with the rules in `docs/ARCHITECTURE.md` and the baseline changed to match
 - For anything that touches the web app: open a generated sample in
   `npm run preview` (not `npm run dev`, which doesn't apply the security
   policy). Lines must load at the top, the middle and the end. The browser
