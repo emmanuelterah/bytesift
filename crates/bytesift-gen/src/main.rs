@@ -1,40 +1,39 @@
-//! `bytesift-gen [--size-mb N] [--seed N] [--out FILE]`
+//! `bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv] [--out FILE]`
 //!
-//! Writes sample JSON-lines logs to FILE, or to standard output.
+//! Writes sample logs (JSON lines unless `--format csv`) to FILE, or to
+//! standard output.
 
+use bytesift_gen::OutputFormat;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
-/// How to call the program, shown when the arguments are wrong.
-const USAGE: &str = "usage: bytesift-gen [--size-mb N] [--seed N] [--out FILE]";
+const USAGE: &str =
+    "usage: bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv] [--out FILE]";
 
-/// Settings read from the command line.
+/// Settings from the command line.
 struct Options {
-    /// Approximate output size, in mebibytes.
+    /// Approximate, in mebibytes.
     size_mb: u64,
-    /// Random seed. The same seed always gives the same output.
     seed: u64,
-    /// File to write, or `None` for standard output.
+    format: OutputFormat,
+    /// `None` for standard output.
     out: Option<String>,
 }
 
 /// Everything that can stop the program.
 enum GenError {
-    /// The command line could not be understood.
     Usage(String),
-    /// Writing the output failed.
     Write {
         /// Where the output was going.
         target: String,
-        /// What went wrong.
         source: io::Error,
     },
 }
 
 impl fmt::Display for GenError {
-    /// Writes a one-line description of the error.
+    /// One line, except usage errors, which add the usage text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GenError::Usage(problem) => write!(f, "{problem}\n{USAGE}"),
@@ -43,12 +42,12 @@ impl fmt::Display for GenError {
     }
 }
 
-/// Runs the program and turns the outcome into an exit code.
-/// Prints the line count on success, or the error on failure, to standard error.
+/// Runs the program, reporting the record count or the error on standard
+/// error. Usage errors exit with 2.
 fn main() -> ExitCode {
     match parse_options(std::env::args().skip(1)).and_then(|o| run(&o).map(|n| (n, o.seed))) {
         Ok((lines, seed)) => {
-            eprintln!("wrote {lines} lines (seed {seed})");
+            eprintln!("wrote {lines} records (seed {seed})");
             ExitCode::SUCCESS
         }
         Err(e @ GenError::Usage(_)) => {
@@ -62,12 +61,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads the options from `args`, starting from the defaults (100 MB, seed 42,
-/// standard output). Fails on an unknown flag, a missing value or a bad number.
+/// Parses `args` over the defaults: 100 MB, seed 42, JSON lines, standard
+/// output.
 fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, GenError> {
     let mut options = Options {
         size_mb: 100,
         seed: 42,
+        format: OutputFormat::Jsonl,
         out: None,
     };
     while let Some(flag) = args.next() {
@@ -83,14 +83,21 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, GenE
             "--size-mb" => options.size_mb = number()?,
             "--seed" => options.seed = number()?,
             "--out" => options.out = Some(value),
+            "--format" => {
+                options.format = match value.as_str() {
+                    "jsonl" => OutputFormat::Jsonl,
+                    "csv" => OutputFormat::Csv,
+                    _ => return Err(GenError::Usage(format!("unknown format {value}"))),
+                }
+            }
             other => return Err(GenError::Usage(format!("unknown option {other}"))),
         }
     }
     Ok(options)
 }
 
-/// Generates the logs described by `options` and writes them out.
-/// Returns the number of lines written. On failure, a partly written file may remain.
+/// Writes the logs and returns the record count. A failed run may leave a
+/// partly written file.
 fn run(options: &Options) -> Result<u64, GenError> {
     let target_bytes = options.size_mb.saturating_mul(1024 * 1024);
     let target = options
@@ -106,22 +113,21 @@ fn run(options: &Options) -> Result<u64, GenError> {
             let file = File::create(path).map_err(fail)?;
             write_all(
                 BufWriter::with_capacity(1 << 20, file),
-                options.seed,
+                options,
                 target_bytes,
             )
             .map_err(fail)
         }
         None => {
             let stdout = BufWriter::with_capacity(1 << 20, io::stdout().lock());
-            write_all(stdout, options.seed, target_bytes).map_err(fail)
+            write_all(stdout, options, target_bytes).map_err(fail)
         }
     }
 }
 
-/// Writes the generated logs to `out` and flushes it.
-/// Returns the number of lines written, or the first write error.
-fn write_all(mut out: impl Write, seed: u64, target_bytes: u64) -> io::Result<u64> {
-    let lines = bytesift_gen::generate_jsonl(seed, target_bytes, &mut out)?;
+/// Writes the logs to `out`, flushes it and returns the record count.
+fn write_all(mut out: impl Write, options: &Options, target_bytes: u64) -> io::Result<u64> {
+    let lines = bytesift_gen::generate(options.format, options.seed, target_bytes, &mut out)?;
     out.flush()?;
     Ok(lines)
 }

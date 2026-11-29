@@ -1,32 +1,30 @@
 //! Realistic sample logs that come out identical for the same seed.
 //!
-//! M1 produces ordinary background traffic so the speed tests have data. The
-//! scripted `payments-502` incident described in `docs/ARCHITECTURE.md` is
-//! added in M4.
+//! Ordinary background traffic, as JSON lines or CSV, for the speed tests. The
+//! scripted `payments-502` incident in `docs/ARCHITECTURE.md` comes in M4.
 //!
-//! To keep output identical on every platform, this crate uses its own small
-//! random number generator, never reads the clock, and never depends on the
-//! iteration order of a hash map.
+//! To stay identical on every platform it uses its own random number
+//! generator, never reads the clock and never iterates a hash map.
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
-/// Start of every generated timeline: 2026-11-28T08:00:00Z, in milliseconds.
+/// 2026-11-28T08:00:00Z, the start of every timeline.
 pub const EPOCH_MS: i64 = 1_795_852_800_000;
-/// Length of every generated timeline: six hours, in milliseconds.
+/// Six hours, the length of every timeline.
 pub const WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
 
-/// The SplitMix64 random number generator: fast, small and fully predictable.
+/// SplitMix64: fast, small and fully predictable.
 #[derive(Debug, Clone, Copy)]
 pub struct SplitMix64(u64);
 
 impl SplitMix64 {
-    /// Creates a generator. The same `seed` always gives the same sequence.
+    /// The same `seed` always gives the same sequence.
     pub fn new(seed: u64) -> Self {
         Self(seed)
     }
 
-    /// Advances the generator and returns its next 64-bit number.
+    /// Next 64-bit number.
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -35,13 +33,12 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    /// Advances the generator and returns a number in `[0, 1)`.
+    /// Next number in `[0, 1)`.
     pub fn next_f64(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    /// Advances the generator and returns one item of a non-empty array.
-    /// An empty array is rejected when the code is compiled.
+    /// One item of `items`. An empty array fails to compile.
     pub fn pick<'a, T, const N: usize>(&mut self, items: &'a [T; N]) -> &'a T {
         const { assert!(N > 0, "pick needs at least one item") };
         let i = (self.next_u64() % N as u64) as usize;
@@ -49,9 +46,7 @@ impl SplitMix64 {
     }
 }
 
-/// Services that appear in the generated logs.
 const SERVICES: [&str; 5] = ["api-gateway", "payments", "ledger", "auth", "healthcheck"];
-/// Request paths that appear in the generated logs.
 const PATHS: [&str; 5] = [
     "/api/v2/payments/authorize",
     "/api/v2/payments/capture",
@@ -59,36 +54,70 @@ const PATHS: [&str; 5] = [
     "/api/v1/auth/token",
     "/healthz",
 ];
-/// Messages for successful requests.
 const OK_MESSAGES: [&str; 4] = ["request completed", "cache hit", "token issued", "ok"];
-/// Messages for warnings.
 const WARN_MESSAGES: [&str; 3] = ["slow upstream response", "retrying request", "cache miss"];
-/// Messages for errors.
 const ERROR_MESSAGES: [&str; 3] = [
     "connection reset by peer",
     "upstream returned 503",
     "validation failed",
 ];
 
-/// Average length of a generated line in bytes. Used to spread timestamps
-/// evenly across the six-hour window.
+/// Measured average, used to spread timestamps evenly over the window.
 const AVERAGE_LINE_BYTES: u64 = 180;
+/// As [`AVERAGE_LINE_BYTES`]; about half, since CSV repeats no keys.
+const AVERAGE_CSV_RECORD_BYTES: u64 = 95;
 
-/// Writes about `target_bytes` of JSON-lines logs to `out`.
-///
-/// Output depends only on `seed` and `target_bytes`. Returns the number of
-/// lines written, or the first write error from `out`.
+/// What the generator writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// JSON lines.
+    Jsonl,
+    /// CSV with a header. About 2% of messages span several lines and some
+    /// hold commas and escaped quotes, as real exports do.
+    Csv,
+}
+
+/// Written before the first CSV record.
+pub const CSV_HEADER: &str = "ts,level,service,status,latency_ms,path,trace_id,message\n";
+
+/// [`generate`] for JSON lines.
 pub fn generate_jsonl<W: Write>(seed: u64, target_bytes: u64, out: &mut W) -> io::Result<u64> {
+    generate(OutputFormat::Jsonl, seed, target_bytes, out)
+}
+
+/// Writes about `target_bytes` of logs to `out` and returns the record count,
+/// excluding a CSV header. Output depends only on the arguments, and both
+/// formats carry the same events for the same seed.
+pub fn generate<W: Write>(
+    format: OutputFormat,
+    seed: u64,
+    target_bytes: u64,
+    out: &mut W,
+) -> io::Result<u64> {
     let mut rng = SplitMix64::new(seed);
-    let expected_lines = (target_bytes / AVERAGE_LINE_BYTES).max(1);
+    // The CSV-only choices use their own generator, so events match JSONL's.
+    let mut csv_rng = SplitMix64::new(seed ^ 0xC5F0_0000_0000_0001);
+    let average = match format {
+        OutputFormat::Jsonl => AVERAGE_LINE_BYTES,
+        OutputFormat::Csv => AVERAGE_CSV_RECORD_BYTES,
+    };
+    let expected_lines = (target_bytes / average).max(1);
     let step_ms = WINDOW_MS as f64 / expected_lines as f64;
     let mut line = String::with_capacity(320);
     let mut written = 0u64;
+    if format == OutputFormat::Csv {
+        out.write_all(CSV_HEADER.as_bytes())?;
+        written += CSV_HEADER.len() as u64;
+    }
     let mut lines = 0u64;
     while written < target_bytes {
         line.clear();
         let ts = EPOCH_MS + (lines as f64 * step_ms) as i64;
-        write_line(&mut rng, ts, &mut line);
+        let event = next_event(&mut rng, ts);
+        match format {
+            OutputFormat::Jsonl => write_jsonl(&event, &mut line),
+            OutputFormat::Csv => write_csv(&event, &mut csv_rng, &mut line),
+        }
         out.write_all(line.as_bytes())?;
         written += line.len() as u64;
         lines += 1;
@@ -96,9 +125,21 @@ pub fn generate_jsonl<W: Write>(seed: u64, target_bytes: u64, out: &mut W) -> io
     Ok(lines)
 }
 
-/// Appends one generated log line, ending in `\n`, to `line`.
-/// Advances `rng`; the same generator state always gives the same line.
-fn write_line(rng: &mut SplitMix64, ts_ms: i64, line: &mut String) {
+/// One log event, before it is written in a format.
+struct Event {
+    /// Milliseconds since 1970.
+    ts_ms: i64,
+    level: &'static str,
+    service: &'static str,
+    status: u16,
+    latency_ms: u64,
+    path: &'static str,
+    trace_id: u64,
+    message: &'static str,
+}
+
+/// The event at `ts_ms`; the same `rng` state always gives the same event.
+fn next_event(rng: &mut SplitMix64, ts_ms: i64) -> Event {
     let service = *rng.pick(&SERVICES);
     let path = if service == "healthcheck" {
         "/healthz"
@@ -123,23 +164,65 @@ fn write_line(rng: &mut SplitMix64, ts_ms: i64, line: &mut String) {
     };
     // Mostly tens of milliseconds, with a long tail of slow requests.
     let latency_ms = (8.0 + 40.0 * (-(1.0 - rng.next_f64()).ln()).powf(1.6)).round() as u64;
-    let trace_id = rng.next_u64();
-    // Writing to a String cannot fail, so the result is safely ignored.
+    Event {
+        ts_ms,
+        level,
+        service,
+        status,
+        latency_ms,
+        path,
+        trace_id: rng.next_u64(),
+        message,
+    }
+}
+
+/// Appends `event` as one JSON line.
+fn write_jsonl(event: &Event, line: &mut String) {
+    // Writing to a String cannot fail.
     let _ = writeln!(
         line,
         concat!(
             r#"{{"ts":"{}","level":"{}","service":"{}","status":{},"latency_ms":{},"#,
             r#""path":"{}","trace_id":"{:016x}","message":"{}"}}"#
         ),
-        rfc3339_ms(ts_ms),
-        level,
-        service,
-        status,
-        latency_ms,
-        path,
-        trace_id,
-        message
+        rfc3339_ms(event.ts_ms),
+        event.level,
+        event.service,
+        event.status,
+        event.latency_ms,
+        event.path,
+        event.trace_id,
+        event.message
     );
+}
+
+/// Appends `event` as one CSV record. `rng` decides the message's shape: about
+/// 2% multi-line, 3% quoted with a comma and quotes, the rest plain.
+fn write_csv(event: &Event, rng: &mut SplitMix64, line: &mut String) {
+    // Writing to a String cannot fail.
+    let _ = write!(
+        line,
+        "{},{},{},{},{},{},{:016x},",
+        rfc3339_ms(event.ts_ms),
+        event.level,
+        event.service,
+        event.status,
+        event.latency_ms,
+        event.path,
+        event.trace_id,
+    );
+    let roll = rng.next_f64();
+    if roll < 0.02 {
+        let _ = writeln!(
+            line,
+            "\"{}\nupstream said: {{\"\"error\"\": \"\"bad gateway\"\"}}\n  at {}\"",
+            event.message, event.path
+        );
+    } else if roll < 0.05 {
+        let _ = writeln!(line, "\"{}, see \"\"{}\"\"\"", event.message, event.service);
+    } else {
+        let _ = writeln!(line, "{}", event.message);
+    }
 }
 
 /// Formats milliseconds since 1970 as UTC text, like `2026-11-28T08:00:00.000Z`.
@@ -156,9 +239,8 @@ pub fn rfc3339_ms(ms: i64) -> String {
     )
 }
 
-/// Converts days since 1970-01-01 to a (year, month, day) date.
-/// Uses Howard Hinnant's `civil_from_days` algorithm, valid for any `i64` day
-/// count that fits a calendar year in `i64`.
+/// Days since 1970-01-01 to (year, month, day), by Howard Hinnant's
+/// `civil_from_days` algorithm.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -217,6 +299,24 @@ mod tests {
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
         });
         assert_eq!((v.len(), fnv), PINNED_FINGERPRINT);
+    }
+
+    #[test]
+    fn csv_carries_the_same_events_with_tricky_messages() {
+        let mut json = Vec::new();
+        let mut csv = Vec::new();
+        let n = generate_jsonl(9, 200_000, &mut json).unwrap();
+        let m = generate(OutputFormat::Csv, 9, 200_000, &mut csv).unwrap();
+        let text = String::from_utf8(csv).unwrap();
+        assert!(text.starts_with(CSV_HEADER));
+        assert!(text.contains("\"\"error\"\""), "no escaped quotes");
+        assert!(text.lines().count() as u64 > m + 1);
+        let first_json = String::from_utf8(json).unwrap();
+        assert!(text.lines().nth(1).unwrap().starts_with(&first_json[7..31]));
+        // Both timelines end close to six hours after the start.
+        let last_csv = text.lines().rev().find(|l| l.starts_with("2026")).unwrap();
+        assert!(last_csv.starts_with("2026-11-28T1"), "{last_csv}");
+        assert!(n > 0 && m > 0);
     }
 
     /// Length and FNV-1a hash of `generate_jsonl(42, 100_000)`.
