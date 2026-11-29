@@ -102,6 +102,10 @@ pub struct ColumnStore {
     columns: Vec<Column>,
     /// For CSV: column position in the record to slot, `usize::MAX` if not kept.
     csv_slots: Vec<usize>,
+    /// The time and level columns that block summaries follow: the first of
+    /// each, if more than one is kept.
+    summary_time: Option<usize>,
+    summary_level: Option<usize>,
     rows: usize,
     blocks: Vec<BlockSummary>,
 }
@@ -146,8 +150,11 @@ impl ColumnStore {
                 }
             }
         }
+        let first = |kind| fields.iter().position(|f| f.kind == kind);
         Self {
             format,
+            summary_time: first(StoredKind::Time),
+            summary_level: first(StoredKind::Level),
             columns,
             csv_slots,
             rows: 0,
@@ -194,7 +201,8 @@ impl ColumnStore {
         for (slot, column) in self.columns.iter_mut().enumerate() {
             let value = found.get(slot).copied().flatten();
             let summary = self.blocks.last_mut();
-            let stored = column.store(value, block, summary, slot);
+            let summarise = Some(slot) == self.summary_time || Some(slot) == self.summary_level;
+            let stored = column.store(value, block, summary, slot, summarise);
             column.missing.push(!stored);
             if !stored {
                 column.stats.missing += 1;
@@ -256,14 +264,16 @@ impl ColumnStore {
 }
 
 impl Column {
-    /// Appends `value` to this column at `row`, updating the block's summary.
-    /// Returns false, storing zero, if there is nothing to store.
+    /// Appends `value` to this column, updating the block's number ranges, and
+    /// its time range or levels if `summarise`. Returns false, storing zero, if
+    /// there is nothing to store.
     fn store(
         &mut self,
         value: Option<Value<'_>>,
         block: usize,
         summary: Option<&mut BlockSummary>,
         slot: usize,
+        summarise: bool,
     ) -> bool {
         let Some(summary) = summary else { return false };
         match &mut self.data {
@@ -290,7 +300,7 @@ impl Column {
                     _ => None,
                 };
                 offsets.push(offset.map_or(0, |(_, o)| o));
-                if let Some((ms, _)) = offset {
+                if let Some((ms, _)) = offset.filter(|_| summarise) {
                     let (lo, hi) = summary.time.get_or_insert((ms, ms));
                     *lo = (*lo).min(ms);
                     *hi = (*hi).max(ms);
@@ -305,7 +315,7 @@ impl Column {
                     (None, None) => None,
                 };
                 levels.push(level.map_or(0, |l| l as u8));
-                if let Some(l) = level {
+                if let Some(l) = level.filter(|_| summarise) {
                     summary.levels |= l.bit();
                 }
                 level.is_some()

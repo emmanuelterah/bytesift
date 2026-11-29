@@ -49,7 +49,7 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
     if (request.type === "init") {
       await indexRange(request);
     } else if (request.type === "storeFields") {
-      await storeFields();
+      await storeFields(request);
     } else {
       const rows = await readRows(request);
       send({ type: "rows", reqId: request.reqId, rows: withFields(rows, request.localFrom) });
@@ -68,14 +68,13 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
 async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Promise<void> {
   const engine = await startEngine(request.module);
   const estimatedRecords = Math.ceil((request.end - request.start) / request.averageRecordBytes);
-  const fields = request.fields;
   const index = new Shard(
     request.start,
     estimatedRecords,
     request.format,
-    fields.map((f) => f.name),
-    Uint8Array.from(fields.map((f) => f.kind)),
-    Int32Array.from(fields.map((f) => f.column)),
+    [],
+    new Uint8Array(),
+    new Int32Array(),
   );
   state = {
     id: request.shard,
@@ -103,31 +102,52 @@ async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Pro
   });
 }
 
+/** The newest `storeFields` run; an older run stops at its next chunk. */
+let fieldsRun = 0;
+
+/** Raised inside a run that a newer one replaced. */
+class StoppedRun extends Error {}
+
 /**
- * The second pass: reads the range again and stores the kept fields. Row
- * requests are answered between chunks, so scrolling keeps working. Failures
- * are reported as `fieldsFailed`, leaving the rows usable.
+ * The second pass: reads the range again and stores `fields`, replacing any
+ * stored. Row requests are answered between chunks, so scrolling keeps
+ * working. Failures are reported as `fieldsFailed`, leaving the rows usable.
  */
-async function storeFields(): Promise<void> {
+async function storeFields(request: Extract<ShardRequest, { type: "storeFields" }>) {
   if (!state) throw new Error("This shard has not been given a file yet.");
   const { id: shard, index, memory } = state;
+  const { run, fields } = request;
+  fieldsRun = run;
   try {
-    await streamRange(
-      (chunk) => index.pushFields(chunk),
-      (bytesDone) => send({ type: "fieldsProgress", shard, bytesDone }),
+    index.setFields(
+      fields.map((f) => f.name),
+      Uint8Array.from(fields.map((f) => f.kind)),
+      Int32Array.from(fields.map((f) => f.column)),
     );
-    index.finishFields();
+    if (fields.length > 0) {
+      await streamRange(
+      (chunk) => {
+        // Checked before every chunk, so an older run never touches the new store.
+        if (fieldsRun !== run) throw new StoppedRun();
+        index.pushFields(chunk);
+      },
+        (bytesDone) => send({ type: "fieldsProgress", shard, run, bytesDone }),
+      );
+      index.finishFields();
+    }
     send({
       type: "fieldsStored",
       shard,
+      run,
       fieldBytes: index.fieldBytes(),
       wasmBytes: memory.buffer.byteLength,
       missing: Array.from(index.missingCounts()),
       storedKinds: Array.from(index.storedKinds()),
     });
   } catch (err) {
+    if (err instanceof StoppedRun) return;
     const message = err instanceof Error ? err.message : String(err);
-    send({ type: "fieldsFailed", shard, message });
+    send({ type: "fieldsFailed", shard, run, message });
   }
 }
 

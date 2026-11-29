@@ -92,6 +92,7 @@ struct Seen {
     numbers: usize,
     small_ints: usize,
     text: usize,
+    nested: usize,
     /// Stops growing past [`MAX_CATEGORY_VALUES`].
     distinct: HashSet<Vec<u8>>,
 }
@@ -116,6 +117,9 @@ impl Seen {
                 self.small_ints += 1;
             }
         }
+        if matches!(value.kind, Kind::Object | Kind::Array) {
+            self.nested += 1;
+        }
         if matches!(
             value.kind,
             Kind::Quoted | Kind::Escaped | Kind::Doubled | Kind::Bare
@@ -133,13 +137,66 @@ impl Seen {
     }
 }
 
-/// Chooses up to [`MAX_STORED_FIELDS`] fields from the first
-/// [`SAMPLE_RECORDS`] of `records`. CSV fields are named from `header`.
-pub fn choose_fields<'a>(
+/// One field found while surveying a sample: how it can be stored, or why it
+/// can't, and whether the automatic choice keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// As [`FieldSpec::name`].
+    pub name: String,
+    /// As [`FieldSpec::column`].
+    pub column: Option<usize>,
+    /// Sampled records that have the field.
+    pub present: usize,
+    /// Records sampled.
+    pub sampled: usize,
+    /// How it would be stored, or why it can't be.
+    pub kind: Result<StoredKind, Refusal>,
+    /// Kept by the automatic choice.
+    pub chosen: bool,
+}
+
+/// Why a field can't be kept in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Text where nearly every value differs, like a trace id.
+    TooManyValues,
+    /// Objects or arrays, which aren't kept yet.
+    Nested,
+    /// Less than 95% of its values read the same way.
+    Mixed,
+}
+
+impl Refusal {
+    /// A short reason, as the web app shows it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refusal::TooManyValues => "too many different values",
+            Refusal::Nested => "nested values",
+            Refusal::Mixed => "values of mixed kinds",
+        }
+    }
+}
+
+impl Candidate {
+    /// The spec to store it with; `None` if it can't be stored.
+    pub fn spec(&self) -> Option<FieldSpec> {
+        let kind = self.kind.ok()?;
+        Some(FieldSpec {
+            name: self.name.clone(),
+            column: self.column,
+            kind,
+        })
+    }
+}
+
+/// Surveys the first [`SAMPLE_RECORDS`] of `records`: every field found (up
+/// to 256), in the order first seen, marking the ones the automatic choice
+/// keeps. CSV fields are named from `header`.
+pub fn survey_fields<'a>(
     records: impl IntoIterator<Item = &'a [u8]>,
     format: Format,
     header: Option<&CsvHeader>,
-) -> Vec<FieldSpec> {
+) -> Vec<Candidate> {
     let mut seen: HashMap<(String, Option<usize>), Seen> = HashMap::new();
     let mut sampled = 0;
     for record in records.into_iter().take(SAMPLE_RECORDS) {
@@ -166,28 +223,43 @@ pub fn choose_fields<'a>(
         }
     }
 
-    let mut fields: Vec<((String, Option<usize>), Seen)> = seen
-        .into_iter()
-        .filter(|(_, s)| s.present * 10 >= sampled * 9 && sampled > 0)
-        .collect();
+    let mut fields: Vec<((String, Option<usize>), Seen)> = seen.into_iter().collect();
     fields.sort_by_key(|(_, s)| s.first_at);
+    let mut candidates: Vec<Candidate> = fields
+        .iter()
+        .map(|((name, column), s)| Candidate {
+            name: name.clone(),
+            column: *column,
+            present: s.present,
+            sampled,
+            kind: kind_of(name, s),
+            chosen: false,
+        })
+        .collect();
 
-    let mut chosen = Vec::new();
-    let mut take = |index: usize, kind: StoredKind, fields: &mut Vec<_>| {
-        let ((name, column), _): ((String, Option<usize>), Seen) = fields.remove(index);
-        chosen.push(FieldSpec { name, column, kind });
+    // The automatic choice: common fields only, one time and one level first.
+    let common = |c: &Candidate| c.present * 10 >= c.sampled * 9 && c.sampled > 0;
+    let pick = |kind: StoredKind, names: &[&str], candidates: &[Candidate]| {
+        let passing: Vec<usize> = (0..candidates.len())
+            .filter(|&i| common(&candidates[i]) && candidates[i].kind == Ok(kind))
+            .collect();
+        names
+            .iter()
+            .find_map(|want| {
+                passing
+                    .iter()
+                    .copied()
+                    .find(|&i| candidates[i].name.eq_ignore_ascii_case(want))
+            })
+            .or_else(|| passing.first().copied())
     };
-
-    let time = best(
-        &fields,
+    let time = pick(
+        StoredKind::Time,
         &["ts", "time", "timestamp", "@timestamp", "datetime", "date"],
-        |s| s.mostly(s.times),
+        &candidates,
     );
-    if let Some(i) = time {
-        take(i, StoredKind::Time, &mut fields);
-    }
-    let level = best(
-        &fields,
+    let level = pick(
+        StoredKind::Level,
         &[
             "level",
             "lvl",
@@ -196,79 +268,114 @@ pub fn choose_fields<'a>(
             "log_level",
             "@level",
         ],
-        |s| s.mostly(s.levels),
+        &candidates,
     );
-    let level = level.filter(|&i| {
-        // Numeric levels (pino's 30) only count under a level-like name.
-        let ((name, _), s) = &fields[i];
-        s.numeric_levels == 0 || is_level_name(name)
-    });
-    if let Some(i) = level {
-        take(i, StoredKind::Level, &mut fields);
+    let mut kept = 0;
+    for i in [time, level].into_iter().flatten() {
+        if let Some(c) = candidates.get_mut(i) {
+            c.chosen = true;
+            kept += 1;
+        }
     }
-    for (index, (_, s)) in fields.iter().enumerate() {
-        if chosen.len() >= MAX_STORED_FIELDS {
+    for c in &mut candidates {
+        if kept >= MAX_STORED_FIELDS {
             break;
         }
-        let kind = if s.mostly(s.numbers) {
-            if s.small_ints == s.numbers {
-                StoredKind::SmallInt
-            } else {
-                StoredKind::Number
-            }
-        } else if s.mostly(s.text)
-            && s.distinct.len() <= MAX_CATEGORY_VALUES
-            && s.distinct.len() * 10 <= s.present
-        {
-            StoredKind::Category
-        } else {
-            continue;
-        };
-        let ((name, column), _) = &fields[index];
-        chosen.push(FieldSpec {
-            name: name.clone(),
-            column: *column,
-            kind,
-        });
+        let other = matches!(
+            c.kind,
+            Ok(StoredKind::SmallInt | StoredKind::Number | StoredKind::Category)
+        );
+        if !c.chosen && other && common(c) {
+            c.chosen = true;
+            kept += 1;
+        }
     }
-    chosen
+    candidates
 }
 
-/// [`choose_fields`] over the records in `sample`, the start of a file's
-/// records. `whole` says `sample` runs to the end of the file, so its last
-/// record is complete.
+/// How a field seen as `s` would be stored, checking time, then level, then
+/// number, then text.
+fn kind_of(name: &str, s: &Seen) -> Result<StoredKind, Refusal> {
+    if s.mostly(s.times) {
+        return Ok(StoredKind::Time);
+    }
+    // Numeric levels (pino's 30) only count under a level-like name.
+    if s.mostly(s.levels) && (s.numeric_levels == 0 || is_level_name(name)) {
+        return Ok(StoredKind::Level);
+    }
+    if s.mostly(s.numbers) {
+        return Ok(if s.small_ints == s.numbers {
+            StoredKind::SmallInt
+        } else {
+            StoredKind::Number
+        });
+    }
+    if s.mostly(s.nested) {
+        return Err(Refusal::Nested);
+    }
+    if s.mostly(s.text) {
+        let few = s.distinct.len() <= MAX_CATEGORY_VALUES && s.distinct.len() * 10 <= s.present;
+        return if few {
+            Ok(StoredKind::Category)
+        } else {
+            Err(Refusal::TooManyValues)
+        };
+    }
+    Err(Refusal::Mixed)
+}
+
+/// The fields the automatic choice keeps; see [`survey_fields`].
+pub fn choose_fields<'a>(
+    records: impl IntoIterator<Item = &'a [u8]>,
+    format: Format,
+    header: Option<&CsvHeader>,
+) -> Vec<FieldSpec> {
+    chosen_specs(&survey_fields(records, format, header))
+}
+
+/// The chosen candidates as specs: time first, then level, then the rest in
+/// the order they were first seen.
+pub fn chosen_specs(candidates: &[Candidate]) -> Vec<FieldSpec> {
+    let rank = |s: &FieldSpec| match s.kind {
+        StoredKind::Time => 0,
+        StoredKind::Level => 1,
+        _ => 2,
+    };
+    let mut specs: Vec<FieldSpec> = candidates
+        .iter()
+        .filter(|c| c.chosen)
+        .filter_map(Candidate::spec)
+        .collect();
+    specs.sort_by_key(rank);
+    specs
+}
+
+/// The fields the automatic choice keeps from `sample`; see [`survey_sample`].
 pub fn choose_fields_in_sample(
     sample: &[u8],
     whole: bool,
     format: Format,
     header: Option<&CsvHeader>,
 ) -> Vec<FieldSpec> {
+    chosen_specs(&survey_sample(sample, whole, format, header))
+}
+
+/// [`survey_fields`] over the records in `sample`, the start of a file's
+/// records. `whole` says `sample` runs to the end of the file, so its last
+/// record is complete.
+pub fn survey_sample(
+    sample: &[u8],
+    whole: bool,
+    format: Format,
+    header: Option<&CsvHeader>,
+) -> Vec<Candidate> {
     let rule = RecordRule::for_format(format);
     let records = find_records(sample, 0, SAMPLE_RECORDS, whole, rule);
-    choose_fields(
+    survey_fields(
         records.into_iter().filter_map(|r| sample.get(r)),
         format,
         header,
     )
-}
-
-/// The index in `fields` of the first that passes `test`, preferring one whose
-/// name is in `names` (earlier names first, any case).
-fn best(
-    fields: &[((String, Option<usize>), Seen)],
-    names: &[&str],
-    test: impl Fn(&Seen) -> bool,
-) -> Option<usize> {
-    let passing: Vec<usize> = (0..fields.len()).filter(|&i| test(&fields[i].1)).collect();
-    names
-        .iter()
-        .find_map(|want| {
-            passing
-                .iter()
-                .copied()
-                .find(|&i| fields[i].0 .0.eq_ignore_ascii_case(want))
-        })
-        .or_else(|| passing.first().copied())
 }
 
 /// Contains "level", or is `lvl` or `severity`, in any case.
@@ -378,6 +485,24 @@ mod tests {
             .collect::<Vec<_>>();
         let got = choose(&text.join("\n"), Format::Jsonl);
         assert_eq!(got, [("n".to_string(), StoredKind::SmallInt)]);
+    }
+
+    #[test]
+    fn survey_explains_what_cannot_be_kept() {
+        let mut text = jsonl(100);
+        text.push_str(&"\n{\"rare\":7,\"obj\":{\"a\":1}}".repeat(10));
+        let lines: Vec<&[u8]> = text.lines().map(str::as_bytes).collect();
+        let survey = survey_fields(lines, Format::Jsonl, None);
+        let find = |name: &str| survey.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(find("id").kind, Err(Refusal::TooManyValues));
+        assert_eq!(find("obj").kind, Err(Refusal::Nested));
+        let rare = find("rare");
+        assert_eq!(
+            (rare.kind, rare.chosen, rare.present),
+            (Ok(StoredKind::SmallInt), false, 10)
+        );
+        assert!(find("time").chosen && find("svc").chosen);
+        assert_eq!(survey[0].name, "msg", "first seen first");
     }
 
     #[test]

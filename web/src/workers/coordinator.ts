@@ -5,7 +5,7 @@
  * boundaries, runs one shard per slice and routes row requests.
  */
 import {
-  chooseFields,
+  surveyFields,
   csvHeaderEnd,
   findRecords,
   firstRecordStart,
@@ -17,8 +17,10 @@ import {
 import { compileEngine, startEngine } from "./wasm";
 import {
   MAX_ROWS_PER_REQUEST,
+  type Candidate,
   type FieldSpec,
   type Format,
+  MAX_KEPT_FIELDS,
   type OpenedInfo,
   type RowView,
   type ShardRow,
@@ -92,13 +94,17 @@ interface Session {
   /** Every running worker, so closing can stop them all at any point. */
   workers: Set<Worker>;
   ready: boolean;
-  /** Fields the shards will store once indexing is done. */
-  fields: FieldSpec[];
+  /** Every field found when opening, for the field picker. */
+  candidates: Candidate[];
+  /** The run whose messages are passed on; see `storeFields`. */
+  fieldsRun: number;
   /** Bytes the shards index, and so read again for fields. */
   bytes: number;
 }
 
 let session: Session | null = null;
+/** The `open` request that `session` belongs to; field messages name it. */
+let latestOpenId = 0;
 let nextShardRequestId = 1;
 /** Compiled once and shared with every shard. */
 const enginePromise = compileEngine().then(async (module) => {
@@ -118,7 +124,11 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
     if (request.type === "open") {
       const info = await open(request.file);
       send({ type: "opened", id: request.id, info });
-      storeFields(request.id);
+      latestOpenId = request.id;
+      if (info.kept.length > 0) storeFields(request.id, info.kept);
+    } else if (request.type === "setFields") {
+      const started = storeFields(latestOpenId, request.kept);
+      send({ type: "fieldsStarted", id: request.id, ...started });
     } else if (request.type === "rows") {
       const rows = await readRows(request.from, request.count);
       send({ type: "rows", id: request.id, from: request.from, rows });
@@ -141,7 +151,14 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
  */
 async function open(original: File): Promise<OpenedInfo> {
   closeSession();
-  const mine: Session = { shards: [], workers: new Set(), ready: false, fields: [], bytes: 0 };
+  const mine: Session = {
+    shards: [],
+    workers: new Set(),
+    ready: false,
+    candidates: [],
+    fieldsRun: 0,
+    bytes: 0,
+  };
   session = mine;
   const stillCurrent = () => {
     if (session !== mine) throw new SupersededError();
@@ -158,7 +175,12 @@ async function open(original: File): Promise<OpenedInfo> {
   const whole = sample.length >= file.size;
   const { dataStart, header, headerRecord } =
     format === "csv" ? csvHeader(sample, whole) : { dataStart: 0 };
-  const fields = chooseFieldsFor(sample.subarray(dataStart), whole, format, headerRecord);
+  const { candidates, kept, sampled } = surveyFor(
+    sample.subarray(dataStart),
+    whole,
+    format,
+    headerRecord,
+  );
   const wantedShards =
     file.size < SINGLE_SHARD_BELOW_BYTES
       ? 1
@@ -169,7 +191,7 @@ async function open(original: File): Promise<OpenedInfo> {
   const started = performance.now();
   const averageBytes = averageRecordBytes(sample);
   const index = (todo: Slice[]) =>
-    indexSlices(mine, module, file, todo, { averageBytes, format, fields });
+    indexSlices(mine, module, file, todo, { averageBytes, format });
   let done = await index(slices);
   stillCurrent();
   let repairedBoundaries = 0;
@@ -188,7 +210,7 @@ async function open(original: File): Promise<OpenedInfo> {
     firstRow += shard.records;
   }
   mine.ready = true;
-  mine.fields = fields;
+  mine.candidates = candidates;
   mine.bytes = file.size - dataStart;
   return {
     name: original.name,
@@ -200,50 +222,67 @@ async function open(original: File): Promise<OpenedInfo> {
     shards: mine.shards.length,
     repairedBoundaries,
     indexMs,
-    fields,
+    candidates,
+    sampled,
+    kept,
     indexBytes: done.reduce((sum, d) => sum + d.indexBytes, 0),
     wasmBytes: done.reduce((sum, d) => sum + d.wasmBytes, 0),
   };
 }
 
+/** Numbers each request to store fields, across files, so replies can't mix. */
+let lastFieldsRun = 0;
+
 /**
- * Has every shard of the open file read its slice again and store the kept
- * fields, reporting combined progress and the result to the page under
- * `openId`. Does nothing if no fields are kept. Messages stop if another file
- * is opened meanwhile.
+ * Has every shard of the open file read its slice again and store the
+ * candidates at `kept` (indexes into the session's candidates), replacing any
+ * stored. Reports progress and the result to the page under `openId` and the
+ * new run number, which it returns with `kept` in stored order: time first,
+ * then level, then the rest as given. Messages stop if another file is opened
+ * or another run starts. Throws if `kept` names a field that can't be kept,
+ * names one twice, or holds more than eight.
  */
-function storeFields(openId: number): void {
+function storeFields(openId: number, kept: number[]): { run: number; kept: number[] } {
   const current = session;
-  if (!current?.ready || current.fields.length === 0) return;
+  if (!current?.ready) throw new Error("No file is open.");
+  const ordered = orderKept(current.candidates, kept);
+  const run = ++lastFieldsRun;
+  current.fieldsRun = run;
+  const fields: FieldSpec[] = ordered.map((i) => {
+    const c = current.candidates[i]!;
+    return { name: c.name, kind: c.kind, column: c.column };
+  });
   const shards = current.shards;
   const bytesDone = new Array<number>(shards.length).fill(0);
   const stored: Extract<FieldsMessage, { type: "fieldsStored" }>[] = [];
   const started = performance.now();
   let lastReport = 0;
   let failed = false;
-  const stillCurrent = () => session === current && !failed;
+  const stillCurrent = () => session === current && current.fieldsRun === run && !failed;
 
   shards.forEach((shard, i) => {
     shard.onFields = (message) => {
-      if (!stillCurrent()) return;
+      if (message.run !== run || !stillCurrent()) return;
       if (message.type === "fieldsProgress") {
         bytesDone[i] = message.bytesDone;
         const now = performance.now();
         if (now - lastReport < PROGRESS_EVERY_MS) return;
         lastReport = now;
         const done = bytesDone.reduce((sum, b) => sum + b, 0);
-        send({ type: "fieldsProgress", openId, bytesDone: done, bytesTotal: current.bytes });
+        send({ type: "fieldsProgress", openId, run, bytesDone: done, bytesTotal: current.bytes });
       } else if (message.type === "fieldsFailed") {
         failed = true;
-        send({ type: "fieldsFailed", openId, message: `Shard ${i + 1}: ${message.message}` });
+        send({ type: "fieldsFailed", openId, run, message: `Shard ${i + 1}: ${message.message}` });
       } else {
         stored[i] = message;
         if (stored.filter(Boolean).length < shards.length) return;
         send({
           type: "fieldsReady",
           openId,
+          run,
           ready: {
-            fields: current.fields.map((field, f) => ({
+            kept: ordered,
+            fields: fields.map((field, f) => ({
               ...field,
               // Widening only ever raises the code (small number 2 to number 3).
               kind: Math.max(field.kind, ...stored.map((s) => s.storedKinds[f] ?? field.kind)),
@@ -256,27 +295,50 @@ function storeFields(openId: number): void {
         });
       }
     };
-    const request: ShardRequest = { type: "storeFields" };
+    const request: ShardRequest = { type: "storeFields", run, fields };
     shard.worker.postMessage(request);
   });
+  return { run, kept: ordered };
 }
 
-/** The fields worth keeping, chosen from the records in `records`. */
-function chooseFieldsFor(
+/**
+ * Checks `kept` against `candidates` and orders it: time first, then level,
+ * then the rest as given. Throws naming the problem.
+ */
+function orderKept(candidates: Candidate[], kept: number[]): number[] {
+  if (kept.length > MAX_KEPT_FIELDS) {
+    throw new Error(`At most ${MAX_KEPT_FIELDS} fields can be kept.`);
+  }
+  if (new Set(kept).size !== kept.length) throw new Error("A field was chosen twice.");
+  for (const i of kept) {
+    const c = candidates[i];
+    if (!c || c.kind === 255) {
+      throw new Error(`Field ${c ? `"${c.name}"` : i} can't be kept${c ? `: ${c.refusal}` : ""}.`);
+    }
+  }
+  const rank = (i: number) => Math.min(candidates[i]!.kind, 2);
+  return [...kept].sort((a, b) => rank(a) - rank(b));
+}
+
+/** Every field in the records in `records`, and the indexes of those to keep. */
+function surveyFor(
   records: Uint8Array,
   whole: boolean,
   format: Format,
   headerRecord: Uint8Array | undefined,
-): FieldSpec[] {
-  const choice = chooseFields(records, whole, format, headerRecord ?? new Uint8Array());
+): { candidates: Candidate[]; kept: number[]; sampled: number } {
+  const survey = surveyFields(records, whole, format, headerRecord ?? new Uint8Array());
   try {
-    return Array.from({ length: choice.len() }, (_, i) => ({
-      name: choice.name(i),
-      kind: choice.kind(i),
-      column: choice.column(i),
+    const candidates = Array.from({ length: survey.len() }, (_, i) => ({
+      name: survey.name(i),
+      column: survey.column(i),
+      present: survey.present(i),
+      kind: survey.kind(i),
+      refusal: survey.refusal(i),
     }));
+    return { candidates, kept: Array.from(survey.chosen()), sampled: survey.sampled() };
   } finally {
-    choice.free();
+    survey.free();
   }
 }
 
@@ -414,7 +476,7 @@ function indexSlices(
   module: WebAssembly.Module,
   file: File,
   slices: Slice[],
-  how: { averageBytes: number; format: Format; fields: FieldSpec[] },
+  how: { averageBytes: number; format: Format },
 ): Promise<IndexedShard[]> {
   const bytesDone = new Array<number>(slices.length).fill(0);
   const bytesTotal = slices.reduce((sum, [start, end]) => sum + end - start, 0);
@@ -487,7 +549,6 @@ function indexSlices(
             module,
             file,
             format: how.format,
-            fields: how.fields,
             start,
             end,
             averageRecordBytes: how.averageBytes,

@@ -4,7 +4,7 @@
 //! Byte offsets cross into JavaScript as `f64`, exact up to 2^53 (8 PiB).
 //! Formats are passed by name; an unknown name throws.
 
-use bytesift_core::schema::choose_fields_in_sample;
+use bytesift_core::schema::{chosen_specs, survey_sample, Candidate};
 use bytesift_core::{
     self as core, csv, ColumnStore, CsvHeader, FieldSpec, Format, RecordIndexer, RecordRule, Scan,
     SparseIndex, StoredKind,
@@ -17,6 +17,7 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen]
 pub struct Shard {
     start: u64,
+    format: Format,
     rule: RecordRule,
     indexer: Option<RecordIndexer>,
     index: Option<SparseIndex>,
@@ -44,22 +45,12 @@ impl Shard {
     ) -> Result<Shard, JsError> {
         let format_parsed = Format::parse(format)
             .ok_or_else(|| JsError::new(&format!("unknown log format: {format}")))?;
-        if names.len() != kinds.len() || names.len() != columns.len() {
-            return Err(JsError::new(
-                "field names, kinds and columns differ in length",
-            ));
-        }
-        let mut specs = Vec::with_capacity(names.len());
-        for ((name, kind), column) in names.into_iter().zip(kinds).zip(columns) {
-            let kind = StoredKind::from_u8(kind)
-                .ok_or_else(|| JsError::new(&format!("unknown field kind {kind}")))?;
-            let column = usize::try_from(column).ok();
-            specs.push(FieldSpec { name, column, kind });
-        }
+        let specs = specs_from(names, kinds, columns)?;
         let rule = RecordRule::for_format(format_parsed);
         let store = (!specs.is_empty()).then(|| ColumnStore::new(&specs, format_parsed));
         Ok(Shard {
             start: start as u64,
+            format: format_parsed,
             rule,
             indexer: Some(RecordIndexer::with_estimated_records(
                 start as u64,
@@ -89,6 +80,24 @@ impl Shard {
             .take()
             .ok_or_else(|| JsError::new("this shard's index is already finished"))?;
         self.index = Some(indexer.finish());
+        Ok(())
+    }
+
+    /// Starts over with a new set of fields to keep, given as for
+    /// [`new`](Self::new): the stored fields are dropped and the next
+    /// [`pushFields`](Self::push_fields) begins a fresh second pass. Throws if
+    /// the lists differ in length or a kind is unknown.
+    #[wasm_bindgen(js_name = setFields)]
+    pub fn set_fields(
+        &mut self,
+        names: Vec<String>,
+        kinds: Vec<u8>,
+        columns: Vec<i32>,
+    ) -> Result<(), JsError> {
+        let specs = specs_from(names, kinds, columns)?;
+        self.store = (!specs.is_empty()).then(|| ColumnStore::new(&specs, self.format));
+        self.filler = None;
+        self.fields_done = false;
         Ok(())
     }
 
@@ -216,62 +225,133 @@ impl Shard {
     }
 }
 
-/// The fields chosen for a file. See `schema::choose_fields`.
+/// Every field found at the start of a file, with how each would be stored
+/// and which the automatic choice keeps. See `schema::survey_fields`.
 #[wasm_bindgen]
-pub struct FieldChoice {
-    specs: Vec<FieldSpec>,
+pub struct Survey {
+    candidates: Vec<Candidate>,
+    /// Indexes into `candidates` of the chosen fields, time and level first.
+    chosen: Vec<u32>,
+    sampled: usize,
 }
 
 #[wasm_bindgen]
-impl FieldChoice {
-    /// How many fields were chosen.
+impl Survey {
+    /// How many fields were found.
     pub fn len(&self) -> usize {
-        self.specs.len()
+        self.candidates.len()
     }
 
-    /// True if no field qualified.
+    /// True if the records had no fields.
     #[wasm_bindgen(js_name = isEmpty)]
     pub fn is_empty(&self) -> bool {
-        self.specs.is_empty()
+        self.candidates.is_empty()
+    }
+
+    /// Records sampled.
+    pub fn sampled(&self) -> usize {
+        self.sampled
     }
 
     /// Field `i`'s name; empty past the end.
     pub fn name(&self, i: usize) -> String {
-        self.specs
+        self.candidates
             .get(i)
-            .map_or_else(String::new, |s| s.name.clone())
-    }
-
-    /// Field `i`'s storage: 0 time, 1 level, 2 small number, 3 number, 4 text;
-    /// 255 past the end.
-    pub fn kind(&self, i: usize) -> u8 {
-        self.specs.get(i).map_or(255, |s| s.kind as u8)
+            .map_or_else(String::new, |c| c.name.clone())
     }
 
     /// Field `i`'s CSV column, or -1 for a named key or past the end.
     pub fn column(&self, i: usize) -> i32 {
-        self.specs
+        self.candidates
             .get(i)
-            .and_then(|s| s.column)
+            .and_then(|c| c.column)
             .and_then(|c| i32::try_from(c).ok())
             .unwrap_or(-1)
     }
+
+    /// Sampled records with field `i`.
+    pub fn present(&self, i: usize) -> usize {
+        self.candidates.get(i).map_or(0, |c| c.present)
+    }
+
+    /// How field `i` would be stored: 0 time, 1 level, 2 small number,
+    /// 3 number, 4 text; 255 if it can't be, or past the end.
+    pub fn kind(&self, i: usize) -> u8 {
+        self.candidates
+            .get(i)
+            .and_then(|c| c.kind.ok())
+            .map_or(255, |k| k as u8)
+    }
+
+    /// Why field `i` can't be stored; empty if it can.
+    pub fn refusal(&self, i: usize) -> String {
+        self.candidates
+            .get(i)
+            .and_then(|c| c.kind.err())
+            .map_or_else(String::new, |r| r.as_str().to_string())
+    }
+
+    /// The fields the automatic choice keeps, as indexes, time and level first.
+    pub fn chosen(&self) -> Vec<u32> {
+        self.chosen.clone()
+    }
 }
 
-/// `schema::choose_fields_in_sample`. `header` is a CSV file's header record,
-/// or empty.
-#[wasm_bindgen(js_name = chooseFields)]
-pub fn choose_fields(
+/// `schema::survey_sample`. `header` is a CSV file's header record, or empty.
+#[wasm_bindgen(js_name = surveyFields)]
+pub fn survey_fields(
     sample: &[u8],
     whole: bool,
     format: &str,
     header: &[u8],
-) -> Result<FieldChoice, JsError> {
+) -> Result<Survey, JsError> {
     let format = Format::parse(format)
         .ok_or_else(|| JsError::new(&format!("unknown log format: {format}")))?;
     let header = (!header.is_empty()).then(|| CsvHeader::parse(header));
-    let specs = choose_fields_in_sample(sample, whole, format, header.as_ref());
-    Ok(FieldChoice { specs })
+    let candidates = survey_sample(sample, whole, format, header.as_ref());
+    let chosen = chosen_specs(&candidates)
+        .iter()
+        .filter_map(|spec| {
+            let at = candidates
+                .iter()
+                .position(|c| c.name == spec.name && c.column == spec.column)?;
+            u32::try_from(at).ok()
+        })
+        .collect();
+    let sampled = candidates.first().map_or(0, |c| c.sampled);
+    Ok(Survey {
+        candidates,
+        chosen,
+        sampled,
+    })
+}
+
+/// Field specs from the parallel lists the browser sends. Errors if they
+/// differ in length or a kind is unknown.
+fn specs_from(
+    names: Vec<String>,
+    kinds: Vec<u8>,
+    columns: Vec<i32>,
+) -> Result<Vec<FieldSpec>, JsError> {
+    if names.len() != kinds.len() || names.len() != columns.len() {
+        return Err(JsError::new(
+            "field names, kinds and columns differ in length",
+        ));
+    }
+    names
+        .into_iter()
+        .zip(kinds)
+        .zip(columns)
+        .map(|((name, kind), column)| {
+            let kind = StoredKind::from_u8(kind)
+                .ok_or_else(|| JsError::new(&format!("unknown field kind {kind}")))?;
+            Ok(FieldSpec {
+                name,
+                column: usize::try_from(column).ok(),
+                kind,
+            })
+        })
+        .collect()
 }
 
 /// Errors with the name if it isn't a known format.

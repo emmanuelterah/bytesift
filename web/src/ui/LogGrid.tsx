@@ -8,9 +8,12 @@ import {
   onMount,
   Show,
 } from "solid-js";
-import { engine, fetchRows } from "../engine";
+import { engine, fetchRows, keptFields } from "../engine";
 import type { RowView } from "../protocol/messages";
+import FieldPicker from "./FieldPicker";
 import { count, oneLine } from "./format";
+import { levelClass } from "./levels";
+import RecordDetail from "./RecordDetail";
 
 /**
  * Must match `h-[22px]` and `leading-[22px]`. Fixed sizes are CSS classes:
@@ -27,11 +30,11 @@ interface PageCache {
   /** See `engine.generation`. */
   generation: number;
   /**
-   * Whether the pages were fetched after the kept fields were ready. Pages
-   * fetched before hold blanks for them, so they are dropped when the fields
-   * arrive.
+   * Which set of kept fields the pages carry: `ready:<run>`, or `pending`
+   * while fields are being read. Pages fetched under another key hold blanks
+   * or another set's values, so they are dropped when the key changes.
    */
-  withFields: boolean;
+  fieldsKey: string;
   pages: Map<number, RowView[]>;
 }
 
@@ -49,10 +52,18 @@ export default function LogGrid() {
   const [topRow, setTopRow] = createSignal(0);
   const [cache, setCache] = createSignal<PageCache>({
     generation: -1,
-    withFields: false,
+    fieldsKey: "pending",
     pages: new Map(),
   });
-  const fieldsReady = () => engine.fields().status === "ready";
+  const fieldsKey = createMemo(() => {
+    const state = engine.fields();
+    return state.status === "ready" ? `ready:${state.run}` : "pending";
+  });
+  /** Where the level is among a row's kept fields, or -1. */
+  const levelAt = createMemo(() => keptFields().findIndex((f) => f.kind === 1));
+  /** The selected row, shown in full below when `detailOpen`. */
+  const [selected, setSelected] = createSignal<number | null>(null);
+  const [detailOpen, setDetailOpen] = createSignal(false);
   // Replaced on every open, so a fetch for an older file can never clear an
   // entry belonging to a newer one.
   let inFlight = new Set<number>();
@@ -66,18 +77,19 @@ export default function LogGrid() {
 
   createEffect(
     on(engine.generation, (generation) => {
-      setCache({ generation, withFields: fieldsReady(), pages: new Map() });
+      setCache({ generation, fieldsKey: fieldsKey(), pages: new Map() });
       inFlight = new Set();
       setLoadError(null);
       setTopRow(0);
+      setSelected(null);
+      setDetailOpen(false);
     }),
   );
 
-  // Fetch again once the fields are ready, keeping the scroll position.
+  // Fetch again when the kept fields change, keeping the scroll position.
   createEffect(
-    on(fieldsReady, (ready) => {
-      if (!ready) return;
-      setCache((latest) => ({ generation: latest.generation, withFields: true, pages: new Map() }));
+    on(fieldsKey, (key) => {
+      setCache((latest) => ({ generation: latest.generation, fieldsKey: key, pages: new Map() }));
       inFlight = new Set();
     }),
   );
@@ -85,7 +97,7 @@ export default function LogGrid() {
   // Plus one page either side of the view.
   createEffect(() => {
     if (totalRows() === 0) return;
-    const { generation, withFields, pages } = cache();
+    const { generation, fieldsKey: key, pages } = cache();
     const fetching = inFlight;
     const firstPage = Math.floor(firstShown() / PAGE_SIZE);
     const lastPage = Math.floor((firstShown() + visibleRows()) / PAGE_SIZE);
@@ -97,11 +109,11 @@ export default function LogGrid() {
         .then((rows) =>
           // Into the latest cache: other pages may have arrived meanwhile.
           setCache((latest) => {
-            // An older file, or fetched before the fields were ready.
-            if (latest.generation !== generation || latest.withFields !== withFields) return latest;
+            // An older file, or another set of kept fields.
+            if (latest.generation !== generation || latest.fieldsKey !== key) return latest;
             const merged = new Map(latest.pages).set(page, rows);
             dropFarPages(merged, Math.floor(firstShown() / PAGE_SIZE));
-            return { generation, withFields, pages: merged };
+            return { generation, fieldsKey: key, pages: merged };
           }),
         )
         .catch((err: unknown) => {
@@ -139,8 +151,43 @@ export default function LogGrid() {
     setTopRow((row) => clamp(row + pixels / ROW_HEIGHT));
   };
 
-  /** Arrows, j/k, Page Up/Down, Space, Home, End. */
+  /** The cached view of `row`, if its page has arrived. */
+  const viewOf = (row: number) =>
+    cache().pages.get(Math.floor(row / PAGE_SIZE))?.[row % PAGE_SIZE];
+
+  /** Selects `row`, scrolling just enough to keep it in view. */
+  const select = (row: number) => {
+    const next = Math.min(Math.max(0, row), totalRows() - 1);
+    setSelected(next);
+    if (next < firstShown()) setTopRow(clamp(next));
+    else if (next >= firstShown() + visibleRows()) setTopRow(clamp(next - visibleRows() + 1));
+  };
+
+  /**
+   * Arrows, j/k, Page Up/Down, Space, Home, End scroll. With a row selected,
+   * the arrows and j/k move the selection instead. Enter shows the selected
+   * row in full; Escape closes it, then clears the selection.
+   */
   const onKey = (event: KeyboardEvent) => {
+    const chosen = selected();
+    const move: Record<string, number> = { ArrowDown: 1, j: 1, ArrowUp: -1, k: -1 };
+    if (event.key === "Enter") {
+      if (chosen === null) select(firstShown());
+      setDetailOpen((open) => !open || chosen === null);
+      event.preventDefault();
+      return;
+    }
+    if (event.key === "Escape") {
+      if (detailOpen()) setDetailOpen(false);
+      else setSelected(null);
+      event.preventDefault();
+      return;
+    }
+    if (chosen !== null && move[event.key] !== undefined) {
+      select(chosen + move[event.key]!);
+      event.preventDefault();
+      return;
+    }
     const steps: Record<string, number> = {
       ArrowDown: 1,
       j: 1,
@@ -192,6 +239,13 @@ export default function LogGrid() {
 
   return (
     <div class="flex min-h-0 flex-1 flex-col gap-2">
+      <div class="flex items-center gap-3 text-xs text-zinc-500">
+        <span>
+          Click a row, then Enter to see it in full; double-click works too.
+        </span>
+        <span class="ml-auto" />
+        <FieldPicker />
+      </div>
       <Show when={loadError()}>
         <div
           class="rounded-md border border-red-900 bg-red-950/40 px-3 py-2 text-sm
@@ -211,6 +265,7 @@ export default function LogGrid() {
                 text-[12.5px] leading-[22px] text-zinc-500"
               title="CSV header row"
             >
+              <span class="w-1 shrink-0" />
               <span class="w-24 shrink-0 select-none pr-3 text-right">header</span>
               <span class="truncate">{oneLine(header())}</span>
             </div>
@@ -229,10 +284,24 @@ export default function LogGrid() {
             <For each={shownRows()}>
               {(item, i) => (
                 <div
-                  class="absolute right-0 left-0 flex h-[22px] whitespace-pre leading-[22px]
-                  hover:bg-zinc-800/60"
+                  class="absolute right-0 left-0 flex h-[22px] cursor-default whitespace-pre
+                  leading-[22px] hover:bg-zinc-800/60"
+                  classList={{ "bg-sky-900/50 hover:bg-sky-900/60": selected() === item.row }}
                   style={{ top: `${i() * ROW_HEIGHT}px` }}
+                  onClick={() => {
+                    setSelected(item.row);
+                    viewport.focus();
+                  }}
+                  onDblClick={() => {
+                    setSelected(item.row);
+                    setDetailOpen(true);
+                  }}
                 >
+                  <span
+                    class={`w-1 shrink-0 ${levelClass(
+                      levelAt() >= 0 ? item.view?.fields[levelAt()] : undefined,
+                    )}`}
+                  />
                   <span class="w-24 shrink-0 select-none pr-3 text-right text-zinc-600">
                     {item.row + 1}
                   </span>
@@ -256,6 +325,16 @@ export default function LogGrid() {
           </div>
         </div>
       </div>
+      <Show when={detailOpen() && selected() !== null}>
+        <RecordDetail
+          row={selected()!}
+          view={viewOf(selected()!)}
+          onClose={() => {
+            setDetailOpen(false);
+            viewport.focus();
+          }}
+        />
+      </Show>
     </div>
   );
 }

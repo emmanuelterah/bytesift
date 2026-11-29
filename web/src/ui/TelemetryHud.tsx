@@ -1,5 +1,5 @@
 import { For } from "solid-js";
-import { engine } from "../engine";
+import { engine, keptFields } from "../engine";
 import { STORED_KINDS } from "../protocol/messages";
 import { bytes, count } from "./format";
 import { requestsSinceLoad } from "./networkAudit";
@@ -77,7 +77,7 @@ export default function TelemetryHud() {
       { label: "Index time", value: `${file.indexMs.toFixed(0)} ms` },
       { label: "Ingest", value: `${mbPerSec.toFixed(0)} MB/s` },
       { label: "Index heap", value: bytes(file.indexBytes) },
-      storedFields(file.fields.length),
+      storedFields(keptFields().length),
       {
         label: "WASM memory",
         value: bytes(fieldsDone()?.wasmBytes ?? file.wasmBytes),

@@ -26,7 +26,23 @@ export interface RowView extends ShardRow {
 /** How a kept field is stored; the order matches the engine's codes 0 to 4. */
 export const STORED_KINDS = ["time", "level", "small number", "number", "text"] as const;
 
-/** A field kept in memory, as chosen when the file opened. */
+/** A field found at the start of a file, and whether it can be kept. */
+export interface Candidate {
+  name: string;
+  /** CSV column, or -1 for a named key. */
+  column: number;
+  /** Sampled records that have it. */
+  present: number;
+  /** Index into {@link STORED_KINDS}, or 255 if it can't be kept. */
+  kind: number;
+  /** Why it can't be kept; empty if it can. */
+  refusal: string;
+}
+
+/** The most fields kept in memory at once. */
+export const MAX_KEPT_FIELDS = 8;
+
+/** A field kept in memory. */
 export interface FieldSpec {
   name: string;
   /** Index into {@link STORED_KINDS}. */
@@ -44,6 +60,11 @@ export const MAX_ROWS_PER_REQUEST = 200;
 export type UiRequest =
   | { id: number; type: "open"; file: File }
   | { id: number; type: "rows"; from: number; count: number }
+  /**
+   * Keep these fields instead, as indexes into {@link OpenedInfo.candidates}.
+   * The reply is `fieldsStarted`; fields that can't be kept are refused.
+   */
+  | { id: number; type: "setFields"; kept: number[] }
   | { id: number; type: "close" };
 
 // ---------- coordinator -> page ----------
@@ -58,8 +79,12 @@ export interface OpenedInfo {
   format: Format;
   /** Only for CSV; not counted as a record. */
   header?: string;
-  /** Fields chosen to keep in memory; they fill in after opening. */
-  fields: FieldSpec[];
+  /** Every field found in the records sampled, for the field picker. */
+  candidates: Candidate[];
+  /** Records sampled to find them. */
+  sampled: number;
+  /** Indexes into `candidates` of the fields kept; they fill in after opening. */
+  kept: number[];
   rows: number;
   shards: number;
   /**
@@ -76,6 +101,8 @@ export interface OpenedInfo {
 
 /** The kept fields, once every shard has stored them. */
 export interface FieldsReady {
+  /** Indexes into {@link OpenedInfo.candidates}, in stored order. */
+  kept: number[];
   /**
    * With how many records lack each. A small-number field that met a bigger
    * value is reported as a number.
@@ -100,10 +127,21 @@ export type UiEvent =
       mbPerSec: number;
     }
   | { type: "opened"; id: number; info: OpenedInfo }
-  /** Field progress and results carry the `open` request's id as `openId`. */
-  | { type: "fieldsProgress"; openId: number; bytesDone: number; bytesTotal: number }
-  | { type: "fieldsReady"; openId: number; ready: FieldsReady }
-  | { type: "fieldsFailed"; openId: number; message: string }
+  /** The new fields' run number and the order they will be stored in. */
+  | { type: "fieldsStarted"; id: number; run: number; kept: number[] }
+  /**
+   * Field progress and results carry the `open` request's id as `openId`, and
+   * the run they belong to: each set of fields stored is a new run.
+   */
+  | {
+      type: "fieldsProgress";
+      openId: number;
+      run: number;
+      bytesDone: number;
+      bytesTotal: number;
+    }
+  | { type: "fieldsReady"; openId: number; run: number; ready: FieldsReady }
+  | { type: "fieldsFailed"; openId: number; run: number; message: string }
   | { type: "rows"; id: number; from: number; rows: RowView[] }
   | { type: "error"; id: number; message: string; superseded?: boolean };
 
@@ -118,8 +156,6 @@ export type ShardRequest =
       module: WebAssembly.Module;
       file: File;
       format: Format;
-      /** Fields to store when asked, after indexing. */
-      fields: FieldSpec[];
       /** Always a record start. */
       start: number;
       end: number;
@@ -127,8 +163,11 @@ export type ShardRequest =
       averageRecordBytes: number;
     }
   | { type: "rows"; reqId: number; localFrom: number; count: number }
-  /** Read the range again and store the fields. Sent once, after indexing. */
-  | { type: "storeFields" };
+  /**
+   * Read the range again and store these fields, replacing any stored. A
+   * newer request stops an older one; messages carry the request's `run`.
+   */
+  | { type: "storeFields"; run: number; fields: FieldSpec[] };
 
 // ---------- shard -> coordinator ----------
 
@@ -144,10 +183,11 @@ export type ShardEvent =
       /** CSV only, else 0; shows whether the next shard starts inside quotes. */
       quotes: number;
     }
-  | { type: "fieldsProgress"; shard: number; bytesDone: number }
+  | { type: "fieldsProgress"; shard: number; run: number; bytesDone: number }
   | {
       type: "fieldsStored";
       shard: number;
+      run: number;
       fieldBytes: number;
       wasmBytes: number;
       /** Per field, in order. */
@@ -155,6 +195,6 @@ export type ShardEvent =
       /** Per field, in order: the kind each ended up stored as. */
       storedKinds: number[];
     }
-  | { type: "fieldsFailed"; shard: number; message: string }
+  | { type: "fieldsFailed"; shard: number; run: number; message: string }
   | { type: "rows"; reqId: number; rows: ShardRow[] }
   | { type: "error"; shard: number; reqId?: number; message: string };
