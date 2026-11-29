@@ -27,6 +27,10 @@ were all 16 characters wide, so short values left gaps and long ones were cut.
   drop target covering all of it.
 - **A mark.** A dark tile with three lines of a log, each shorter than the last, the last one
   kept in the accent. It sits beside the name in the top bar and above the welcome sentence.
+- **A floating top bar.** The bar is a capsule of frosted glass with the same edges as the
+  search field, its controls capsules 8 px inside it so their corners follow its own. The open
+  file becomes a chip, with its format, name and line count, that opens the File page; the
+  privacy line becomes a small capsule with a soft live dot.
 - **Columns sized to their contents.** A text column is as wide as nine in ten of its values,
   between 6 and 28 characters, measured once from the first rows to arrive so the columns
   never shift while scrolling.

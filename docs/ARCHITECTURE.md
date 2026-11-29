@@ -953,8 +953,7 @@ loads nothing.
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────┐
-│ bytesift │ file name      ( Lines │ Timeline │ File )      privacy  Open │
-├──────────────────────────────────────────────────────────────────────────┤
+│ ( bytesift [JSONL] file ( Lines │ Timeline │ File ) (● private) ◐ Open ) │
 │ ( search field                         4,812 matches in 9 ms   Search )  │
 │   what it cost to find                                                   │
 │ ┌ The page chosen above, filling the rest of the window ───────────────┐ │
@@ -968,7 +967,7 @@ loads nothing.
 | Part | What it does |
 | --- | --- |
 | Welcome screen | With no file open: the mark, one line on what bytesift does, Open log file, and three facts that the app makes true. Holding a file over any part of the page covers it with a drop target |
-| Top bar | The mark and name, the open file's name, the page control, the privacy line ("Nothing has left this tab", or how many requests have), the appearance, and Open log file |
+| Top bar | A capsule of frosted glass with the same edges as the search field. It holds the mark and name; the open file as a chip with its format, name and line count, which opens the File page; the page control; the privacy line as a small capsule ("Nothing has left this tab", shortened to "Private" on narrow windows, or how many requests have left); the appearance; and Open log file |
 | Page control | Lines, Timeline and File, as a segmented control whose highlight slides to the chosen page. The arrow keys move between pages |
 | File page | Everything bytesift knows about the file and what it costs (size, format, rows, workers, indexing time and speed, memory, the request count), the kept fields with Choose fields, and the scroll test and speed test |
 | Search field | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from anywhere. Field names, keywords, operators and values are each set in their own tone as they're typed. While a field name is being typed, a list offers the kept and found fields that fit: the arrows choose, Tab completes, Escape closes. A mistake is underlined under the exact word, with the reason below. The field shows the matches and the time; the line below says what it cost to find them |
