@@ -144,8 +144,11 @@ bytesift/
 │  │   ├─ src/json.rs        JSON field reader (M2)
 │  │   ├─ src/logfmt.rs      logfmt field reader (M2)
 │  │   ├─ src/time.rs        reading and writing timestamps (M2)
+│  │   ├─ src/level.rs       log levels (M2)
+│  │   ├─ src/schema.rs      choosing the fields to keep (M2)
+│  │   ├─ src/columns.rs     kept fields and block summaries (M2)
+│  │   ├─ src/pages.rs       arrays that grow a page at a time (M2)
 │  │   ├─ src/format.rs      recognising the file format (M1)
-│  │   ├─ src/columns/       stored field values (M2)
 │  │   ├─ src/query/         reading and running searches (M3)
 │  │   └─ src/histogram.rs   counts over time (M3)
 │  ├─ bytesift-wasm/     connects the engine to the browser
@@ -188,11 +191,12 @@ order.
    of fields, with commas and line breaks inside quotes not counted). The
    first megabyte must hold the header and at least one whole record for a
    file to be recognised as CSV. You can override the guess.
-4. **The useful fields are chosen** (M2). From the first ten thousand records,
-   bytesift picks up to eight fields worth keeping in memory: a timestamp, a
-   log level, numbers that appear in nearly every record, and text fields that
-   only take a limited number of values, such as service names. You can change
-   the choice.
+4. **The useful fields are chosen.** From the records in the first megabyte
+   (up to ten thousand), bytesift picks up to eight fields worth keeping in
+   memory: a timestamp, a log level, numbers that appear in nearly every
+   record, and text fields that only take a limited number of values, such as
+   service names. "What is kept in memory" below has the exact rules. You'll
+   be able to change the choice (M2, step 4).
 5. **The file is split.** The file is divided into equal slices, one per CPU
    core, up to eight. Each cut is then moved forward to the start of the next
    record, so no record is ever split between two shards (for CSV, see
@@ -201,8 +205,10 @@ order.
    than the work itself.
 6. **Every shard indexes its slice at the same time.** Each shard reads its
    slice as one continuous stream, finds where each record starts, notes the
-   position of every 64th record, and (M2) copies the chosen fields into
-   memory. If the number of bytes it receives doesn't match the slice, the
+   position of every 64th record, and copies the chosen fields into memory in
+   the same pass. A record split between two pieces of the stream is put back
+   together from a small carry-over buffer, capped at 1 MB so a file with no
+   line breaks can't use unbounded memory. If the number of bytes it receives doesn't match the slice, the
    file changed while being read, and opening stops with a clear error.
 7. **The results are combined.** Each shard reports how many records it found.
    The coordinator adds them up, so it can turn "line 5,000,000 of the file"
@@ -345,52 +351,90 @@ together. These need testing in every browser; see the risks below.
 
 ## What is kept in memory
 
-For a 1 GB file of 8 million JSON lines, bytesift needs about 115 MB in total
-across all shards. The line index is about 1 MB of that. Almost all the rest
-is the stored field values (M2), which are optional and make searches fast.
-
-Each shard keeps:
+Each shard keeps three things:
 
 - **The line index:** the position of every 64th record.
-- **Block summaries** (M2): the records are grouped into blocks of 4,096. For
-  each block, bytesift notes the earliest and latest timestamp, the smallest
-  and largest value of each number field, and which log levels appear. A
-  search for errors after 14:00 can then skip whole blocks without looking
-  inside them.
-- **Field values** (M2): one compact array per chosen field. Arrays grow in
-  fixed-size pages rather than by repeatedly doubling, because memory given to
-  WebAssembly is never given back, and doubling would briefly need twice the
-  space.
-- **Missing-value markers** (M2): for each field, a record of which lines
-  don't have it.
-- **Value lists** (M2): for text fields such as service names, each distinct
-  value is stored once and lines refer to it by a small number.
+- **Field values:** one compact array per chosen field, with one bit per
+  record marking where a value is missing or couldn't be read.
+- **Block summaries:** the records are grouped into blocks of 4,096. For each
+  block, bytesift notes the earliest and latest timestamp, the smallest and
+  largest value of each number field, and which log levels appear. A search
+  for errors after 14:00 can then skip whole blocks without looking inside
+  them (M3).
+
+### Which fields are kept
+
+A field qualifies if at least 90% of the sampled records have it and at least
+95% of those values read the same way. Then, up to eight fields:
+
+- **One timestamp,** preferring a field called `ts`, `time`, `timestamp` and so
+  on, but taking any field whose values are times.
+- **One log level,** preferring a field called `level`, `lvl` or `severity`.
+  Levels are read in any case and in the usual spellings (`warning`, `err`,
+  `critical`, syslog's `notice`, pino's numbers 10 to 60) and mapped onto
+  seven: trace, debug, info, warn, error, fatal, and other. A number field
+  only counts as a level if its name says so, so a field of 10s and 20s isn't
+  mistaken for one.
+- **Numbers.**
+- **Text with few distinct values,** at most 1,000 and at most one for every
+  ten records, such as service names or paths. A field where nearly every
+  value is different, like a trace id, is left out: a list of its values
+  would cost more memory than the file it came from.
+
+Fields then keep the order they first appear in, after the time and level.
 
 ### How values are stored
 
-| Kind of field | Stored as | Bytes per line |
+| Kind of field | Stored as | Bytes per record |
 | --- | --- | --- |
-| Timestamp | offset in milliseconds from the start of its block | 4 |
+| Timestamp | offset in milliseconds from the first time in its block | 4 |
 | Log level | one of seven levels | 1 |
-| Small whole number, like a status code | 16-bit number | 2 |
-| Other number, like latency | 32-bit decimal | 4 |
-| Text with few distinct values | reference into the value list | 2 |
+| Whole number from 0 to 65535, like a status code | 16-bit number | 2 |
+| Other number | 32-bit float, about 7 significant digits | 4 |
+| Text with few distinct values | number into the field's list of values | 2 |
 
-### Memory for a 1 GB, 8-million-line file across 8 shards
+A few edge cases:
 
-| What | Size |
-| --- | --- |
-| Line index | 1 MB |
-| Block summaries | 0.2 MB |
-| Stored fields: time, level, status, latency, service | 104 MB |
-| Missing-value markers | about 5 MB |
-| Pieces of the file being read (8 shards, 64–512 KB each) | under 5 MB |
-| Search results, at worst | about 1 MB |
-| **Total** | **about 115 MB** |
+- If a field picked as a 16-bit number later holds 70000 or 3.5, the whole
+  column is converted to 32-bit floats on the spot, so nothing is lost.
+- A time more than about 24 days from its block's first time can't be stored
+  as an offset and is marked missing, as is text after a field's 65,536th
+  distinct value. Both are counted, so they can't hide.
+- Text is looked up by its raw bytes and only checked as UTF-8 when it is new,
+  using a hash table that resists flooding, so a crafted file can't make it
+  slow.
 
-Shards read their slice as a stream, and the browser decides how big each
-piece is. I measured about 64 KB in Chrome and Firefox and 512 KB in Safari's
-engine, so very little of the file is held in memory at any moment.
+Arrays grow one page at a time, a page being one block's worth of values,
+rather than by doubling: memory given to WebAssembly is never given back, and
+doubling would leave up to twice the space reserved for good.
+
+### Measured
+
+For the generated logs, the seven chosen fields (time, level, service,
+status, latency, path and message) take **16.0 bytes per record**: 15 for the
+values and 7 bits of missing markers. A 300 MB JSON lines file of 1.7 million
+records needs 26.7 MB of stored fields, and the whole engine, both shards
+included, reserves 33.6 MB: about 3.4 MB per shard on top of the fields.
+
+That puts the 1 GB, 8-million-record file the targets are built around at
+about 156 MB with eight shards: 128 MB of fields, 27 MB for the shards and
+1 MB of index. That is just over the 150 MB budget, because seven fields
+qualify here where the budget assumed five. With these logs' real line length
+of 180 bytes, 1 GB is 5.8 million records and about 120 MB. See "Yet to
+decide".
+
+Storing fields as well as indexing costs time. Natively, on one core,
+indexing plus storing runs at 390 MB/s for JSON lines and 230 MB/s for CSV,
+whose records are half as long. In Chromium with two shards, opening the
+300 MB JSON lines file went from about 0.4 to 1.0 seconds. With one shard per
+core on an eight-core machine, a 1 GB file should still open in a second or
+two, well inside the goal of "a few seconds", but I'll measure that on real
+machines at the end of M2 before calling it done.
+
+I checked every stored value against a fresh read of its record, for every
+record of generated JSON lines and CSV files, along with every block summary.
+In the browser, the values each engine shows match the command line's on
+every row checked, in Chromium, Firefox and WebKit.
 
 ### Saved indexes (M4)
 
@@ -502,13 +546,14 @@ Between the coordinator and each shard:
 type ShardRequest =
   | { type: "init"; shard: number; module: WebAssembly.Module; file: File;
       start: number; end: number; averageRecordBytes: number; format: Format;
-      hotFields: FieldSpec[] }
+      fields: FieldSpec[] }
   | { type: "query"; queryId: number; ast: Uint8Array }   // the search, already checked by the coordinator
   | { type: "rows"; queryId: number | null; localRows: Uint32Array }
   | { type: "histogram"; queryId: number | null; t0: number; bucketMs: number; buckets: number };
 
 type ShardEvent =
-  | { type: "indexed"; shard: number; records: number; quotes: number; stats: ColumnStats[] }
+  | { type: "indexed"; shard: number; records: number; quotes: number; fieldBytes: number;
+      missing: number[]; storedKinds: number[] }
   | { type: "queryDone"; queryId: number; matches: number; bitmap: ArrayBuffer }
   | { type: "rows"; rows: RowView[] }
   | { type: "histogram"; counts: Uint32Array; errors: Uint32Array };
@@ -827,6 +872,15 @@ the start of M3 and keep whichever gives better error messages.
 structure can only be searched as text for now. A later version could let
 people describe their own line format with a pattern, so fields can be pulled
 out of any log. It's useful, but not needed for the first release.
+
+**Whether the memory budget should limit which fields are kept.** Fields are
+chosen by how useful they look, up to eight, not by what they cost. Seven
+fields at 16 bytes per record put a 1 GB file of short lines just over the
+150 MB budget. I could stop adding fields once a file's estimated cost passes
+the budget, dropping the least useful ones first, or accept going over for
+files of very short lines. The field picker in the next step lets people
+drop fields themselves either way; I'll decide once the end-of-M2
+measurements show real files' costs.
 
 **Which CSV files to accept beyond the standard.** Right now a CSV file must
 use commas, double quotes and a header row. Files separated by tabs or
