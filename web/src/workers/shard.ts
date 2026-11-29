@@ -50,9 +50,23 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
       await indexRange(request);
     } else if (request.type === "storeFields") {
       await storeFields(request);
+    } else if (request.type === "search") {
+      await runSearch(request);
+    } else if (request.type === "stopSearch") {
+      searchRun = 0;
+      state?.index.stopSearch();
+      state?.index.keepSearches(Uint32Array.from(request.keep));
+    } else if (request.search !== undefined) {
+      send({ type: "rows", reqId: request.reqId, ...(await readMatches(request, request.search)) });
     } else {
       const rows = await readRows(request);
-      send({ type: "rows", reqId: request.reqId, rows: withFields(rows, request.localFrom) });
+      const localRows = rows.map((_, i) => request.localFrom + i);
+      send({
+        type: "rows",
+        reqId: request.reqId,
+        rows: withFields(rows, request.localFrom),
+        localRows,
+      });
     }
   } catch (err) {
     send({
@@ -149,6 +163,140 @@ async function storeFields(request: Extract<ShardRequest, { type: "storeFields" 
     const message = err instanceof Error ? err.message : String(err);
     send({ type: "fieldsFailed", shard, run, message });
   }
+}
+
+/** The newest search run; an older run stops at its next read. */
+let searchRun = 0;
+
+/**
+ * Runs a search: the engine answers what it can from memory and names the
+ * stretches of the range still to read, which are read and checked one by
+ * one. Row requests are answered between reads. Stretches over 16 MB are
+ * streamed instead of read whole. Failures are reported as `searchFailed`.
+ */
+async function runSearch(request: Extract<ShardRequest, { type: "search" }>): Promise<void> {
+  if (!state) throw new Error("This shard has not been given a file yet.");
+  const { id: shard, index, file } = state;
+  const { run } = request;
+  searchRun = run;
+  const current = () => searchRun === run;
+  try {
+    const reads = index.startSearch(
+      run,
+      request.standard,
+      request.header ?? undefined,
+      request.timestamp ?? undefined,
+      request.within ?? undefined,
+    );
+    let bytesTotal = 0;
+    for (let i = 0; i + 2 < reads.length; i += 3) bytesTotal += reads[i + 1]! - reads[i]!;
+    let bytesDone = 0;
+    let lastReport = 0;
+    for (let i = 0; i + 2 < reads.length; i += 3) {
+      const [start, end, firstRow] = [reads[i]!, reads[i + 1]!, reads[i + 2]!];
+      if (end - start > MAX_WINDOW_BYTES) {
+        await streamStretch(run, start, end, firstRow, current);
+      } else {
+        const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+        if (!current()) return;
+        if (bytes.length !== end - start) throw new Error(FILE_CHANGED);
+        index.checkRead(run, bytes, firstRow);
+      }
+      if (!current()) return;
+      bytesDone += end - start;
+      const now = performance.now();
+      if (now - lastReport > PROGRESS_EVERY_MS) {
+        lastReport = now;
+        send({ type: "searchProgress", shard, run, bytesDone, bytesTotal });
+      }
+    }
+    const [matches, certain, checked] = index.finishSearch(run, Uint32Array.from(request.keep));
+    send({
+      type: "searchDone",
+      shard,
+      run,
+      matches: matches!,
+      certain: certain!,
+      checked: checked!,
+      bytesRead: bytesDone,
+    });
+  } catch (err) {
+    // A newer search replaced this one; the engine has already moved on.
+    if (!current()) return;
+    const message = err instanceof Error ? err.message : String(err);
+    send({ type: "searchFailed", shard, run, message });
+  }
+}
+
+const FILE_CHANGED = "The file changed while it was being searched; open it again.";
+
+/** Streams `[start, end)` through the engine's check, record by record. */
+async function streamStretch(
+  run: number,
+  start: number,
+  end: number,
+  firstRow: number,
+  current: () => boolean,
+): Promise<void> {
+  const { index, file } = state!;
+  index.streamStart(run, start, firstRow);
+  const reader = file.slice(start, end).stream().getReader();
+  let read = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!current()) {
+      await reader.cancel();
+      return;
+    }
+    index.streamPush(run, value);
+    read += value.length;
+  }
+  if (read !== end - start) throw new Error(FILE_CHANGED);
+  index.streamFinish(run);
+}
+
+/**
+ * Up to `count` matches of finished search `run` from its `localFrom`th, with
+ * each one's shard-local row. Matches close together are read together, so a
+ * page costs a few reads at most. A stretch too long to read whole is read a
+ * record at a time, as rows are.
+ */
+async function readMatches(
+  request: Extract<ShardRequest, { type: "rows" }>,
+  run: number,
+): Promise<{ rows: ShardRow[]; localRows: number[] }> {
+  if (!state) throw new Error("This shard has not been given a file yet.");
+  const { index, file } = state;
+  const wanted = index.matchRows(run, request.localFrom, request.count);
+  if (wanted.length === 0) return { rows: [], localRows: [] };
+  const found = new Map<number, { text: string; truncated: boolean }>();
+  const reads = index.readsForRows(wanted);
+  for (let i = 0; i + 2 < reads.length; i += 3) {
+    const [start, end, firstRow] = [reads[i]!, reads[i + 1]!, reads[i + 2]!];
+    if (end - start > MAX_WINDOW_BYTES) {
+      for (const row of wanted) {
+        if (row < firstRow || found.has(row)) continue;
+        const one = await readRows({ type: "rows", reqId: 0, localFrom: row, count: 1 });
+        if (one[0]) found.set(row, one[0]);
+      }
+      continue;
+    }
+    const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+    const picked = index.pickRecords(bytes, firstRow, wanted);
+    for (let p = 0; p + 2 < picked.length; p += 3) {
+      const spans = Uint32Array.of(picked[p + 1]!, picked[p + 2]!);
+      found.set(picked[p]!, decodeRows(bytes, spans, false)[0]!);
+    }
+  }
+  const localRows = Array.from(wanted).filter((row) => found.has(row));
+  const cells = index.cellsOf(Uint32Array.from(localRows));
+  const width = localRows.length > 0 ? cells.length / localRows.length : 0;
+  const rows = localRows.map((row, i) => ({
+    ...found.get(row)!,
+    fields: cells.slice(i * width, (i + 1) * width) as (string | null)[],
+  }));
+  return { rows, localRows };
 }
 
 /**

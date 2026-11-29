@@ -5,6 +5,8 @@
  * boundaries, runs one shard per slice and routes row requests.
  */
 import {
+  checkSearch,
+  searchNarrows,
   surveyFields,
   csvHeaderEnd,
   findRecords,
@@ -16,7 +18,9 @@ import {
 } from "../wasm/pkg/bytesift_wasm.js";
 import { compileEngine, startEngine } from "./wasm";
 import {
+  KEPT_SEARCHES,
   MAX_ROWS_PER_REQUEST,
+  type SearchResult,
   type Candidate,
   type FieldSpec,
   type Format,
@@ -48,9 +52,15 @@ class SupersededError extends Error {
   }
 }
 
+/** Rows from a shard, with each one's shard-local row. */
+interface ShardRows {
+  rows: ShardRow[];
+  localRows: number[];
+}
+
 /** A row request awaiting a shard's reply. */
 interface PendingRows {
-  resolve: (rows: ShardRow[]) => void;
+  resolve: (rows: ShardRows) => void;
   reject: (error: Error) => void;
 }
 
@@ -65,6 +75,23 @@ interface ShardHandle {
   pending: Map<number, PendingRows>;
   /** Receives this shard's second-pass messages, once they are asked for. */
   onFields?: (message: FieldsMessage) => void;
+  /** Receives this shard's search messages, once a search is asked for. */
+  onSearch?: (message: SearchMessage) => void;
+}
+
+/** A shard's messages about a search. */
+type SearchMessage = Extract<
+  ShardEvent,
+  { type: "searchProgress" | "searchDone" | "searchFailed" }
+>;
+
+/** A finished search, kept for reuse, narrowing and paging. */
+interface KeptSearch {
+  run: number;
+  standard: string;
+  /** Matches per shard, in file order. */
+  matches: number[];
+  result: SearchResult;
 }
 
 /** A shard's messages about storing fields. */
@@ -100,6 +127,15 @@ interface Session {
   fieldsRun: number;
   /** Bytes the shards index, and so read again for fields. */
   bytes: number;
+  format: Format;
+  /** A CSV file's header record. */
+  header: string | null;
+  /** The field `@ts` stands for: the timestamp the automatic choice picks. */
+  timestamp: string | null;
+  /** The search whose messages are passed on; 0 if none. */
+  searchRun: number;
+  /** Finished searches, oldest first, at most {@link KEPT_SEARCHES}. */
+  searches: KeptSearch[];
 }
 
 let session: Session | null = null;
@@ -130,8 +166,13 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
       const started = storeFields(latestOpenId, request.kept);
       send({ type: "fieldsStarted", id: request.id, ...started });
     } else if (request.type === "rows") {
-      const rows = await readRows(request.from, request.count);
+      const rows =
+        request.search === undefined
+          ? await readRows(request.from, request.count)
+          : await readMatches(request.search, request.from, request.count);
       send({ type: "rows", id: request.id, from: request.from, rows });
+    } else if (request.type === "search") {
+      search(request.id, request.text);
     } else {
       closeSession();
     }
@@ -158,6 +199,11 @@ async function open(original: File): Promise<OpenedInfo> {
     candidates: [],
     fieldsRun: 0,
     bytes: 0,
+    format: "text",
+    header: null,
+    timestamp: null,
+    searchRun: 0,
+    searches: [],
   };
   session = mine;
   const stillCurrent = () => {
@@ -212,6 +258,9 @@ async function open(original: File): Promise<OpenedInfo> {
   mine.ready = true;
   mine.candidates = candidates;
   mine.bytes = file.size - dataStart;
+  mine.format = format;
+  mine.header = header ?? null;
+  mine.timestamp = candidates[kept.find((k) => candidates[k]?.kind === 0) ?? -1]?.name ?? null;
   return {
     name: original.name,
     size: file.size,
@@ -528,8 +577,14 @@ function indexSlices(
               message.type === "fieldsFailed"
             ) {
               shard.onFields?.(message);
+            } else if (
+              message.type === "searchProgress" ||
+              message.type === "searchDone" ||
+              message.type === "searchFailed"
+            ) {
+              shard.onSearch?.(message);
             } else if (message.type === "rows") {
-              shard.pending.get(message.reqId)?.resolve(message.rows);
+              shard.pending.get(message.reqId)?.resolve(message);
               shard.pending.delete(message.reqId);
             } else if (message.reqId !== undefined) {
               shard.pending.get(message.reqId)?.reject(new Error(message.message));
@@ -593,7 +648,7 @@ async function readRows(from: number, count: number): Promise<RowView[]> {
     const shard = shardHolding(current, row);
     const local = row - shard.firstRow;
     const batch = Math.min(wanted - rows.length, shard.records - local);
-    const got = await askShard(shard, local, batch);
+    const got = (await askShard(shard, local, batch)).rows;
     got.forEach((r, k) => rows.push({ row: row + k, ...r }));
     if (got.length === 0) break;
     row += got.length;
@@ -613,12 +668,184 @@ function shardHolding(current: Session, row: number): ShardHandle {
   return current.shards[low]!;
 }
 
-/** One message for the whole batch. */
-function askShard(shard: ShardHandle, localFrom: number, count: number) {
-  return new Promise<ShardRow[]>((resolve, reject) => {
+/** One message for the whole batch; with `search`, positions count its matches. */
+function askShard(shard: ShardHandle, localFrom: number, count: number, search?: number) {
+  return new Promise<ShardRows>((resolve, reject) => {
     const reqId = nextShardRequestId++;
     shard.pending.set(reqId, { resolve, reject });
-    const request: ShardRequest = { type: "rows", reqId, localFrom, count };
+    const request: ShardRequest = { type: "rows", reqId, localFrom, count, search };
+    shard.worker.postMessage(request);
+  });
+}
+
+/**
+ * Up to `count` (at most 200) matches of kept search `run`, from position
+ * `from` among them. Each shard holds its own matches, so a position is
+ * mapped to a shard by counting the matches of the shards before it. Throws
+ * if the search is no longer kept.
+ */
+async function readMatches(run: number, from: number, count: number): Promise<RowView[]> {
+  const current = session;
+  if (!current?.ready) return [];
+  const kept = current.searches.find((s) => s.run === run);
+  if (!kept) throw new Error("This search's results are no longer kept; run it again.");
+  const total = kept.result.matches;
+  const wanted = Math.min(count, MAX_ROWS_PER_REQUEST, Math.max(0, total - from));
+  const rows: RowView[] = [];
+  let position = from;
+  while (rows.length < wanted) {
+    let before = 0;
+    let s = 0;
+    while (s < current.shards.length && before + kept.matches[s]! <= position) {
+      before += kept.matches[s]!;
+      s++;
+    }
+    const shard = current.shards[s];
+    if (!shard) break;
+    const local = position - before;
+    const batch = Math.min(wanted - rows.length, kept.matches[s]! - local);
+    const got = await askShard(shard, local, batch, run);
+    got.rows.forEach((r, k) => rows.push({ row: shard.firstRow + got.localRows[k]!, ...r }));
+    if (got.rows.length === 0) break;
+    position += got.rows.length;
+  }
+  return rows;
+}
+
+/** Numbers each search across files, so replies can't mix. */
+let lastSearchRun = 0;
+
+/**
+ * Runs search `text` on the open file, replacing any running search, and
+ * replies to `id` with `searchStarted`, `searchCleared` or `searchMistake`.
+ * Progress and the result follow under the search's run. A search run
+ * moments ago is reused; one that narrows a kept search only checks its
+ * matches. Throws if no file is open.
+ */
+function search(id: number, text: string): void {
+  const current = session;
+  if (!current?.ready) throw new Error("No file is open.");
+  const check = checkSearch(
+    text,
+    current.format,
+    current.header ?? undefined,
+    current.timestamp ?? undefined,
+  );
+  let standard: string;
+  try {
+    if (!check.isOk()) {
+      const { message, start, end } = {
+        message: check.message(),
+        start: check.start(),
+        end: check.end(),
+      };
+      send({ type: "searchMistake", id, message, start, end });
+      return;
+    }
+    standard = check.standard();
+  } finally {
+    check.free();
+  }
+  // Older kept searches; this one will be kept after them.
+  const keep = current.searches.slice(-(KEPT_SEARCHES - 1)).map((s) => s.run);
+  if (!standard) {
+    stopShardSearches(current, keep);
+    send({ type: "searchCleared", id });
+    return;
+  }
+  const same = current.searches.find((s) => s.standard === standard);
+  if (same) {
+    stopShardSearches(current, keep);
+    current.searches = [...current.searches.filter((s) => s !== same), same];
+    current.searchRun = same.run;
+    send({ type: "searchStarted", id, run: same.run, standard });
+    const result = { ...same.result, elapsedMs: 0, reused: true };
+    send({ type: "searchDone", run: same.run, result });
+    return;
+  }
+  const broader = current.searches
+    .filter((s) => searchNarrows(standard, s.standard))
+    .sort((a, b) => a.result.matches - b.result.matches)[0];
+  const run = ++lastSearchRun;
+  current.searchRun = run;
+  send({ type: "searchStarted", id, run, standard });
+  runOnShards(current, run, standard, broader?.run ?? null, keep);
+}
+
+/** Stops the shards' running search, keeping the finished runs in `keep`. */
+function stopShardSearches(current: Session, keep: number[]): void {
+  current.searchRun = 0;
+  for (const shard of current.shards) {
+    shard.onSearch = undefined;
+    const request: ShardRequest = { type: "stopSearch", keep };
+    shard.worker.postMessage(request);
+  }
+}
+
+/** Sends search `run` to every shard and gathers their answers. */
+function runOnShards(
+  current: Session,
+  run: number,
+  standard: string,
+  within: number | null,
+  keep: number[],
+): void {
+  const shards = current.shards;
+  const started = performance.now();
+  const bytesDone = new Array<number>(shards.length).fill(0);
+  const bytesTotal = new Array<number>(shards.length).fill(0);
+  const done: Extract<SearchMessage, { type: "searchDone" }>[] = [];
+  let lastReport = 0;
+  let failed = false;
+  const stillCurrent = () => session === current && current.searchRun === run && !failed;
+
+  shards.forEach((shard, i) => {
+    shard.onSearch = (message) => {
+      if (message.run !== run || !stillCurrent()) return;
+      if (message.type === "searchProgress") {
+        bytesDone[i] = message.bytesDone;
+        bytesTotal[i] = message.bytesTotal;
+        const now = performance.now();
+        if (now - lastReport < PROGRESS_EVERY_MS) return;
+        lastReport = now;
+        send({
+          type: "searchProgress",
+          run,
+          bytesDone: bytesDone.reduce((sum, b) => sum + b, 0),
+          bytesTotal: bytesTotal.reduce((sum, b) => sum + b, 0),
+        });
+      } else if (message.type === "searchFailed") {
+        failed = true;
+        send({ type: "searchFailed", run, message: `Shard ${i + 1}: ${message.message}` });
+      } else {
+        done[i] = message;
+        if (done.filter(Boolean).length < shards.length) return;
+        const sum = (pick: (d: (typeof done)[number]) => number) =>
+          done.reduce((total, d) => total + pick(d), 0);
+        const result: SearchResult = {
+          matches: sum((d) => d.matches),
+          certain: sum((d) => d.certain),
+          checked: sum((d) => d.checked),
+          bytesRead: sum((d) => d.bytesRead),
+          elapsedMs: performance.now() - started,
+          narrowed: within ?? undefined,
+          reused: false,
+        };
+        const kept = current.searches.filter((s) => keep.includes(s.run));
+        const matches = done.map((d) => d.matches);
+        current.searches = [...kept, { run, standard, matches, result }];
+        send({ type: "searchDone", run, result });
+      }
+    };
+    const request: ShardRequest = {
+      type: "search",
+      run,
+      standard,
+      header: current.header,
+      timestamp: current.timestamp,
+      within,
+      keep,
+    };
     shard.worker.postMessage(request);
   });
 }

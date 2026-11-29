@@ -53,13 +53,24 @@ export interface FieldSpec {
 
 export const ROW_TEXT_LIMIT = 16 * 1024;
 export const MAX_ROWS_PER_REQUEST = 200;
+/** Finished searches the coordinator and shards keep, for reuse and narrowing. */
+export const KEPT_SEARCHES = 8;
 
 // ---------- page -> coordinator ----------
 
 /** The reply carries the same `id`. */
 export type UiRequest =
   | { id: number; type: "open"; file: File }
-  | { id: number; type: "rows"; from: number; count: number }
+  /**
+   * Rows from position `from`: of the whole file, or with `search`, a
+   * finished search's run, of its matches.
+   */
+  | { id: number; type: "rows"; from: number; count: number; search?: number }
+  /**
+   * Runs `text` as typed, replacing any running search. The reply is
+   * `searchStarted`, `searchCleared` for a blank search, or `searchMistake`.
+   */
+  | { id: number; type: "search"; text: string }
   /**
    * Keep these fields instead, as indexes into {@link OpenedInfo.candidates}.
    * The reply is `fieldsStarted`; fields that can't be kept are refused.
@@ -116,6 +127,24 @@ export interface FieldsReady {
   fieldsMs: number;
 }
 
+/** How a finished search went. */
+export interface SearchResult {
+  /** Records matched. */
+  matches: number;
+  /** Settled from memory, without reading their records. */
+  certain: number;
+  /** Records read and checked. */
+  checked: number;
+  /** Bytes read to check them. */
+  bytesRead: number;
+  /** From the request until the last shard finished; 0 if reused. */
+  elapsedMs: number;
+  /** The run of an earlier search whose matches were the only candidates. */
+  narrowed?: number;
+  /** The same search had just been run, so its results were reused. */
+  reused: boolean;
+}
+
 /** A reply carrying a request `id`, or progress. */
 export type UiEvent =
   | {
@@ -143,6 +172,14 @@ export type UiEvent =
   | { type: "fieldsReady"; openId: number; run: number; ready: FieldsReady }
   | { type: "fieldsFailed"; openId: number; run: number; message: string }
   | { type: "rows"; id: number; from: number; rows: RowView[] }
+  /** Search messages carry the search's `run`; a newer run replaces older ones. */
+  | { type: "searchStarted"; id: number; run: number; standard: string }
+  | { type: "searchCleared"; id: number }
+  /** A mistake in the search, at `[start, end)` in UTF-16 code units. */
+  | { type: "searchMistake"; id: number; message: string; start: number; end: number }
+  | { type: "searchProgress"; run: number; bytesDone: number; bytesTotal: number }
+  | { type: "searchDone"; run: number; result: SearchResult }
+  | { type: "searchFailed"; run: number; message: string }
   | { type: "error"; id: number; message: string; superseded?: boolean };
 
 // ---------- coordinator -> shard ----------
@@ -162,7 +199,23 @@ export type ShardRequest =
       /** Measured from the start of the file. */
       averageRecordBytes: number;
     }
-  | { type: "rows"; reqId: number; localFrom: number; count: number }
+  /** With `search`, a finished run, positions count its matches. */
+  | { type: "rows"; reqId: number; localFrom: number; count: number; search?: number }
+  /**
+   * Run search `run`, a standard form, replacing any unfinished one. `within`
+   * is a finished run it narrows. `keep` lists the finished runs to keep.
+   */
+  | {
+      type: "search";
+      run: number;
+      standard: string;
+      header: string | null;
+      timestamp: string | null;
+      within: number | null;
+      keep: number[];
+    }
+  /** Stop any unfinished search, keeping the finished runs in `keep`. */
+  | { type: "stopSearch"; keep: number[] }
   /**
    * Read the range again and store these fields, replacing any stored. A
    * newer request stops an older one; messages carry the request's `run`.
@@ -196,5 +249,17 @@ export type ShardEvent =
       storedKinds: number[];
     }
   | { type: "fieldsFailed"; shard: number; run: number; message: string }
-  | { type: "rows"; reqId: number; rows: ShardRow[] }
+  /** `localRows` are each row's shard-local number. */
+  | { type: "rows"; reqId: number; rows: ShardRow[]; localRows: number[] }
+  | { type: "searchProgress"; shard: number; run: number; bytesDone: number; bytesTotal: number }
+  | {
+      type: "searchDone";
+      shard: number;
+      run: number;
+      matches: number;
+      certain: number;
+      checked: number;
+      bytesRead: number;
+    }
+  | { type: "searchFailed"; shard: number; run: number; message: string }
   | { type: "error"; shard: number; reqId?: number; message: string };
