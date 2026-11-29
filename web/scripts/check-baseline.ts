@@ -287,6 +287,7 @@ function main(): void {
   const table: string[] = [];
   for (const file of files) {
     const started = performance.now();
+    process.stdout.write(`Checking ${file.name}… `);
     const searches = [...file.searches, ...INVALID];
     if (searches.some((s) => s.includes("\n"))) throw new Error("A search spans two lines.");
     const { timestamp, answers } = engineAnswers(file, searches);
@@ -333,6 +334,7 @@ function main(): void {
       }
     });
     const secs = ((performance.now() - started) / 1000).toFixed(1);
+    console.log(`${agreed}/${searches.length} agree (${secs} s)`);
     table.push(
       `${file.name.padEnd(18)} ${String(open.records.length).padStart(9)} records  ` +
         `${agreed}/${searches.length} searches agree  ` +
