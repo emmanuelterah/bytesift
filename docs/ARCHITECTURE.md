@@ -102,6 +102,7 @@ below say how each one plays out.
 | [ADR-016](adr/016-answers-checked-against-baseline.md) | Checking every answer against a plain TypeScript version written from these docs, not from the Rust |
 | [ADR-017](adr/017-security-policy-in-the-page.md) | Writing the security policy into the page itself, so the browser enforces privacy on any host |
 | [ADR-018](adr/018-browser-minimums.md) | Supporting Chrome and Edge 108, Firefox 114 and Safari 16.4, the first versions with every feature used |
+| [ADR-019](adr/019-graphite-and-porcelain.md) | One design system in two appearances, with colour kept for meaning and the log in a bundled typeface |
 
 ---
 
@@ -117,7 +118,7 @@ compiled to WebAssembly (the format browsers use to run compiled code).
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │ The page (SolidJS)                                                   │
-│ Search bar, log view, histogram, stats bar, record details           │
+│ Top bar, search field, timeline, log table, record inspector         │
 └──────────────────────────────────┬───────────────────────────────────┘
                                    │  requests and replies
 ┌──────────────────────────────────▼───────────────────────────────────┐
@@ -175,6 +176,7 @@ bytesift/
 │  └─ bytesift-gen/      makes realistic sample logs
 ├─ web/
 │  ├─ src/ui/            what you see on screen
+│  ├─ src/fonts/         the log typeface and its licence
 │  ├─ src/workers/       the coordinator and the shards
 │  ├─ src/protocol/      the messages they send each other
 │  ├─ src/bench/         the file-reading speed test page (bench.html)
@@ -240,15 +242,16 @@ order.
    requests for rows between pieces of the file, so scrolling keeps working.
    A record split between two pieces is put back together from a small
    carry-over buffer, capped at 1 MB so a file with no line breaks can't use
-   unbounded memory. The stats bar shows progress, then the fields and their
-   memory. Rows fetched before the fields were ready are fetched again.
+   unbounded memory. The log table's toolbar shows progress, and File details
+   the fields and their memory. Rows fetched before the fields were ready are
+   fetched again.
 
 Reading fields costs about twenty times as much per byte as finding where
 records end, so doing both in one pass made opening four times slower: a
 500 MB CSV took 1.5 seconds before anything could be scrolled. Reading the
 file twice costs a little more in total, but scrolling starts as soon as the
-fast index is done. Fields only matter for the level colours, the field
-picker and searching, none of which you need in the first second.
+fast index is done. Fields only matter for the columns, the level colours,
+the field picker and searching, none of which you need in the first second.
 
 Blank lines are ignored throughout: they are not counted and never appear in
 the view. The code that builds the index and the code that later finds a line
@@ -470,8 +473,7 @@ far more records than usual pass 150 MB, and then only by a little: about
 156 MB for 1 GB of compact CSV with seven fields. Dropping fields on my own
 would make searches on them slower without saying why, and the field picker
 already lets anyone who cares about memory drop the fields they don't need.
-The Stored fields badge shows what the kept fields cost, so the trade is in
-plain view.
+File details shows what the kept fields cost, so the trade is in plain view.
 
 Storing fields is the slow part. On one core, reading every record's fields
 runs at 390 MB/s natively for JSON lines and 230 MB/s for CSV, whose records
@@ -514,12 +516,12 @@ lines where two files' ranges overlap, keeping the result as runs of
 consecutive lines from one file. Where services log at once, runs get short,
 and in the worst case the order costs 4 bytes a line. A file with no
 timestamp, or one whose lines are badly out of order, can't be placed by
-time, so it's shown after the others, as it is, and the stats bar says why.
+time, so it's shown after the others, as it is, and the file list says why.
 
 A search runs on every file with the same text. Each file reads it against
 its own fields, so a condition on a field one file doesn't have simply
 doesn't match there, the same rule as for a single file. Matches are shown in
-the same merged order, and the histogram adds up every file's counts.
+the same merged order, and the timeline adds up every file's counts.
 
 ---
 
@@ -551,7 +553,7 @@ A few rules decide the edge cases:
   number fields in milliseconds.
 - `==` and `CONTAINS` care about upper and lower case. `ICONTAINS`, and regular
   expressions starting with `(?i)`, do not.
-- Selecting a time range on the histogram adds an `@ts` condition to the search.
+- Selecting a time range on the timeline adds an `@ts` condition to the search.
 - When a search has a mistake in it, the error points at the exact word, and
   the search bar underlines it.
 - Keywords are reserved. To search for a word like "in" or "and", put it in
@@ -766,31 +768,55 @@ records searches in about the same time in Chromium, Firefox and WebKit:
 `"connection reset"` in 0.2 to 0.3 s; and `trace_id =~ "^ab"`, whose field
 isn't kept, in 0.3 to 0.4 s.
 
-### 6.7 The histogram
+### 6.7 The timeline
 
-The histogram counts lines, or a search's matches, over time, from the kept
+The timeline counts lines, or a search's matches, over time, from the kept
 timestamp field: the one `@ts` stands for. Each shard counts its own rows
-from memory, skipping blocks whose time range falls outside the histogram,
+from memory, skipping blocks whose time range falls outside the timeline,
 and the coordinator adds the counts up. Error and fatal lines are counted
-apart and drawn in red on top.
+apart.
 
 The coordinator first finds the file's earliest and latest time from the
 block summaries, then picks the narrowest round bar width (1 second, 5
 seconds, a minute, 15 minutes, an hour, a day and so on) that covers them in
 at most 120 bars. Bar edges then fall on whole seconds, minutes or hours, and
-the axis stays the same when a search is shown, so bars can be compared.
+the time axis stays the same when a search is shown, so bars line up.
 
-Dragging across the bars adds a range to the search, such as
+The chart is drawn to be read, not just seen:
+
+- **Counts have a scale.** Three gridlines mark zero, half and the top, at a
+  round number: 1, 2, 2.5 or 5 times a power of ten, written as `12.5k`.
+- **Time has a scale.** Ticks fall on round times, about one per 90 pixels,
+  with the date and the bar width written once underneath.
+- **Errors get their own lane,** on their own scale, under the bars. Errors
+  are usually well under 1% of lines, so on the lines' scale they vanish.
+- **A search's matches are the bars, on their own scale,** in the accent
+  colour, and the whole file stays behind them as a faint dashed outline of
+  its shape. The outline has no scale of its own, so it can't be misread as
+  counts.
+- **One line says what's under the pointer:** the bar's time, its count, the
+  file's count for comparison, and its errors. With nothing under the
+  pointer, it gives the total and the busiest time. The arrow keys move along
+  the bars, so the same reading works from the keyboard.
+
+When a search finishes, the bars change from the file's counts to the
+matches' in one spring-eased movement of about a third of a second: the
+matches settle out of the file's shape. It's the screen's one defining
+moment; under reduced motion it's an instant change.
+
+Dragging across the bars, or pressing Enter on one, adds a range to the
+search, such as
 `@ts >= "2026-11-28T09:10:00.000Z" AND @ts < "2026-11-28T10:25:00.000Z"`.
 What was in the search box goes in brackets, so an OR in it can't swallow
 the range. A second drag replaces the range rather than adding another, and
 "Clear time range" takes it away. A range on a search is a narrower search,
 so it only checks the earlier matches, usually settling them from memory.
 
-The histogram needs the timestamp field kept in memory. If it isn't, because
-the file has none or it was left out in the field picker, the histogram
-says so instead of reading the file. Lines without a time are counted and
-shown as a number beside it.
+The timeline needs the timestamp field kept in memory. If it isn't, because
+the file has none or it was left out in the field picker, the timeline
+says so instead of reading the file, in a placeholder of the same height so
+nothing below it moves. Lines without a time are counted and shown as a
+number beside the date.
 
 ### 6.8 Counting by field (M4)
 
@@ -899,15 +925,36 @@ to a time or a line number is still to come.
 
 ### 8.2 Parts of the screen
 
+The look follows ADR-019: two appearances, graphite and porcelain, following
+the system's setting unless one is chosen in the top bar; colour kept for
+meaning; the system's own font for the interface, and IBM Plex Mono, bundled
+with the app, for log text.
+
+```text
+┌──────────────────────────────────────────────────────────────────────────┐
+│ bytesift │ file name, rows, size, format   privacy  File details  Open   │
+├──────────────────────────────────────────────────────────────────────────┤
+│ ( search field                         4,812 matches in 9 ms   Search )  │
+│   what it cost to find                                                   │
+│ ┌ Timeline ── legend ─────────────────────── what's under the pointer ─┐ │
+│ │ counts with gridlines, then the error lane, then round times         │ │
+│ └──────────────────────────────────────────────────────────────────────┘ │
+│ ┌ 4,812 matches of 698,921 lines ────────────────────── Choose fields ─┐ │
+│ │ Row  time  level  kept fields…  record            │ inspector        │ │
+│ └──────────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
 | Part | What it does |
 | --- | --- |
-| Search bar | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from the log view. A mistake is underlined under the exact word, with the reason below. A line below says how a search is going, or what it found, how much memory settled and how much was read |
-| Stats bar | File size, line count, indexing speed, memory used, and the network-request counter |
-| Scroll test | Measures scrolling on the open file, once its fields are read (see `benchmarks/README.md`) |
-| Histogram | Lines over time, or a search's matches, with errors in red on top. Hover over a bar for its counts; drag across bars to search that time range |
-| Log view | The scrolling list of lines, with line numbers and a coloured bar per log level. After a search, only the matches, each with its line number in the file |
-| Record details | The selected record in full, with its real line breaks, and its kept fields |
-| Field picker | Every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Pick up to eight |
+| Top bar | The open file in one line, the privacy line ("Nothing has left this tab", or how many requests have), File details, the appearance, the speed test page, and Open log file |
+| File details | A panel with everything bytesift knows about the file and what it costs: size, format, rows, workers, indexing time and speed, memory, the kept fields, the request count, and Run scroll test |
+| Search field | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from anywhere. A mistake is underlined under the exact word, with the reason below. The field shows the matches and the time; the line below says what it cost to find them |
+| Timeline | Lines or matches over time, with errors in their own lane (§6.7). Hover, or use the arrow keys, to read a bar; drag, or press Enter, to search its time |
+| Log table | The scrolling rows: a level bar, the row number, a column for each kept field, then the record as written. After a search, only the matches, each with its row number in the file |
+| Record inspector | Beside the rows: the selected record in full, with its real line breaks, and its kept fields |
+| Field picker | Choose fields: every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Keep up to eight |
+| Scroll test | Started from File details; measures scrolling on the open file (`benchmarks/README.md` §3) |
 | File list (M4) | The files open together, each with its format, line count and colour, and why one couldn't be placed by time |
 | Counts panel (M4) | A field's most common values among the current matches, with counts. Click a value to add it to the search |
 | Speed test panel (M4) | Runs the benchmarks in your own browser |
@@ -919,15 +966,22 @@ Every row is one line tall, whatever the record holds, because rows of fixed
 height are what let the view scroll through millions of records without
 measuring any of them. A line break inside a CSV value shows as ↵.
 
-To read a record in full, click it and press Enter, or double-click it. A
-panel opens under the log view with the record as written, line breaks and
-all, beside its kept fields. The arrow keys (or j and k) then move from record
-to record, and Escape closes the panel.
+Kept fields come first, as columns sized in characters of the log font:
+times as `HH:MM:SS.mmm`, levels as a word, numbers right-aligned, text cut to
+fit. The record follows as written, so nothing is hidden or reformatted.
 
-The bar at the left of each row shows the record's log level: grey for trace
-and debug, green for info, amber for warnings, red for errors and a brighter
-purple for fatal. It comes from the stored level field, so it appears once the
-fields have been read, and not at all for files without a level.
+To read a record in full, click it and press Enter, or double-click it. The
+inspector opens beside the rows, with the record as written, line breaks and
+all, then its kept fields. The rows keep their full height. The arrow keys
+(or j and k) then move from record to record, and Escape closes the
+inspector.
+
+The bar at the left of each row, and the level column, show the record's
+level. Only trouble gets a colour: amber for warnings, red for errors and
+rose for fatal; trace, debug and info stay neutral greys. Each level is also
+written as a word, so colour is never the only difference. Both come from
+the stored level field, so they appear once the fields have been read, and
+not at all for files without a level.
 
 ### 8.4 Changing which fields are kept
 
@@ -952,8 +1006,22 @@ first of each.
 ### 8.5 Staying smooth
 
 At 60 frames per second, each frame has about 16 milliseconds. Scrolling
-updates only the sixty or so visible rows, the histogram redraws only when its
-data changes, and the stats bar updates at most four times a second.
+updates only the few dozen rows on screen, and the timeline redraws only when
+its data changes.
+
+Columns made each row several times busier, so each row's cells are written
+by one update that changes only what differs, rather than one per cell, and
+each row is laid out on its own (CSS containment), so changing one can't make
+the browser lay out the rest. On the two-core test machine, scrolling the 2 GB
+file costs bytesift 0.9 ms a frame at the 95th percentile in Chromium, where
+the old screen, without columns, cost 2.6 ms. Headless WebKit, which paints
+text in software, missed 9 frames scrolling steadily, against 105 before.
+
+Motion is limited to what someone caused: a press, a panel arriving, and the
+timeline's change when a search finishes. It uses only movement and fading,
+never layout, and stops entirely under reduced motion. Floating panels are
+translucent, blurring what's behind them, and turn solid when the system asks
+for less transparency or more contrast.
 
 ---
 
@@ -978,9 +1046,10 @@ manifest-src 'self'; base-uri 'none'; form-action 'none'
 The page can still contact its own address only so it can load the engine.
 Nothing in the code ever sends log data anywhere.
 
-**The page counts its own network activity.** The stats bar shows how many
-data requests the page has made since it loaded, or requests of any kind to
-another site. It should read 0 no matter what file you open, and you can
+**The page counts its own network activity.** The top bar says "Nothing has
+left this tab" while the page has made no data requests since it loaded, and
+no requests of any kind to another site; otherwise it says how many it has.
+It should never change, whatever file you open, and you can
 confirm that in your browser's developer tools. This counter cannot see
 requests made from inside the workers; those are covered by the policy above.
 
@@ -1107,7 +1176,7 @@ the release is rolled back, and things recover over about five minutes.
 After loading the sample, the app will suggest three searches that walk you to
 the cause:
 
-1. `status == 502` shows the spike on the histogram.
+1. `status == 502` shows the spike on the timeline.
 2. `service == "payments" level == "ERROR"` shows the payment errors all
    blaming ledger.
 3. Looking at `ledger` just before the spike shows the deployment, then the
@@ -1129,7 +1198,7 @@ else depends on the answer.
 | --- | --- | --- | --- | --- |
 | M1 | Foundations | Project set-up, the coordinator and shards, the line index, gzip support, custom scrolling | File reading speed is measured in Chrome, Firefox and Safari | Done in Chrome and Edge (§13.1) |
 | M2 | Indexing and viewing | Stored field values, block summaries, logfmt and CSV, safe CSV splitting, the field picker | A 2 GB file scrolls smoothly in all three browsers | Done in Chrome and Edge (§13.2) |
-| M3 | Searching | Reading searches, answering from memory, the quick text check, result sets, the histogram | Searches give the same answers as the TypeScript baseline on every test file | Done (§13.3) |
+| M3 | Searching | Reading searches, answering from memory, the quick text check, result sets, the timeline | Searches give the same answers as the TypeScript baseline on every test file | Done (§13.3) |
 | M4 | Polish and proof | Several files at once, counting by field, the sample outage, a speed test panel, saved indexes, a storage panel, tests in three browsers, gzip in all three | Measured results are published in the README, and merged files and counts agree with the baseline | Next |
 
 Firefox and Safari still have to be measured on real machines for M1 and M2;

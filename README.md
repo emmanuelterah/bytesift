@@ -39,7 +39,7 @@ has the full write-up of each milestone.
 ```mermaid
 flowchart TB
     F[("Your log file<br/>read in place, never loaded whole")]
-    P["The page (SolidJS)<br/>search bar · histogram · log view"]
+    P["The page (SolidJS)<br/>search field, timeline, log table"]
     C["Coordinator worker<br/>detects the format, splits the file, combines answers"]
     S1["Shard 1<br/>Rust engine in WebAssembly"]
     S2["Shard 2"]
@@ -80,8 +80,9 @@ npm run wasm                                             # build the engine for 
 npm run dev                                              # open http://localhost:5173
 ```
 
-Open `sample.jsonl` in the page, then try `level == "ERROR"`, drag across the red bars of the
-histogram, or type `"connection reset"`. The same seed always makes the same file.
+Open `sample.jsonl` in the page, then try `level == "ERROR"`, drag across the timeline to
+search a stretch of time, or type `"connection reset"`. The same seed always makes the same
+file.
 
 <details>
 <summary><b>Make other sample files</b></summary>
@@ -164,11 +165,11 @@ file. [`benchmarks/README.md`](benchmarks/README.md) explains how to run it and 
    expressions use an engine that runs in linear time, so no pattern can hang a tab
    ([details](docs/ARCHITECTURE.md#66-searching-the-raw-text)).
 6. **Narrow, don't restart.** A search that narrows the previous one, such as adding a time range
-   by dragging across the histogram, only rechecks the earlier matches.
+   by dragging across the timeline, only rechecks the earlier matches.
 7. **Draw only what's visible.** Browsers can't draw an element tall enough for tens of millions
    of lines, so the log view does its own scrolling and asks for one screen of rows at a time.
 8. **Lock the page.** The security policy lets the page load only its own files and send data
-   nowhere, and the stats bar counts requests so anyone can check
+   nowhere, and the top bar counts requests so anyone can check
    ([details](docs/ARCHITECTURE.md#9-keeping-your-data-private)).
 
 ## Searching
@@ -229,18 +230,18 @@ replacement for a hosted log platform. Here's where it stands, plainly:
 ```text
 crates/
   bytesift-core/   the engine: formats, records, fields, the search language, planning,
-                   answers from memory, raw-text checks, the histogram (no I/O at all)
+                   answers from memory, raw-text checks, counts over time (no I/O at all)
   bytesift-wasm/   the thin layer that exposes the engine to the browser's workers
   bytesift-cli/    the same engine on the command line: index, fields, columns, search, rows
   bytesift-gen/    a seeded generator of realistic JSON lines, CSV and logfmt logs
 web/
   src/workers/     the coordinator and the shards
-  src/ui/          the search bar, histogram, log view, record details, field picker
+  src/ui/          the top bar, search field, timeline, log table, inspector, field picker
   src/baseline/    the plain TypeScript version that checks the engine's answers
   scripts/         the engine build and the answer check
 benchmarks/        the speed tests and their saved results
 docs/              the full design, with every measurement
-docs/adr/          eighteen decision records, one per significant choice
+docs/adr/          nineteen decision records, one per significant choice
 scripts/           checks that run on every push, like the line-length check
 ```
 
@@ -266,7 +267,7 @@ it's handed, and everything that touches the outside world sits in the thin laye
 | Document | What's in it |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | The whole design: every decision, its reasons, the measurements and the risks |
-| [`docs/adr/`](docs/adr/README.md) | Eighteen short decision records: each choice, its context and what it costs |
+| [`docs/adr/`](docs/adr/README.md) | Nineteen short decision records: each choice, its context and what it costs |
 | [`benchmarks/README.md`](benchmarks/README.md) | How the speed tests work, and how to run them in your own browser |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | The rules every change follows, and which of them are checked automatically |
 | [`AGENTS.md`](AGENTS.md) | A short guide for coding assistants working on the repository |
@@ -281,3 +282,6 @@ any static web host.
 
 MIT. You're free to use, change and share bytesift, including in commercial work, as long as the
 copyright notice stays with it. The full text is in [`LICENSE`](LICENSE).
+
+Log text is set in IBM Plex Mono, bundled with the app under the SIL Open Font License; its
+licence is in [`web/src/fonts/OFL-IBM-Plex-Mono.txt`](web/src/fonts/OFL-IBM-Plex-Mono.txt).

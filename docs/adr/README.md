@@ -29,3 +29,4 @@ replaces it, and the old one's status says which. New records start from
 | [ADR-016](016-answers-checked-against-baseline.md) | Answers are checked against an independent TypeScript version | Accepted |
 | [ADR-017](017-security-policy-in-the-page.md) | The security policy is written into the page | Accepted |
 | [ADR-018](018-browser-minimums.md) | Browser minimums: Chrome and Edge 108, Firefox 114, Safari 16.4 | Accepted |
+| [ADR-019](019-graphite-and-porcelain.md) | One design system in two appearances, graphite and porcelain | Accepted |
