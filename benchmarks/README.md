@@ -102,8 +102,9 @@ I set these before measuring anything:
   your display's frame interval, which is 20.8 ms at 60 Hz.
 - **Jumps:** for 95% of jumps, the rows appear within 100 ms.
 
-Opening time and memory are reported but not graded here; the memory budget
-is still under "Yet to decide" in `docs/ARCHITECTURE.md`.
+Opening time and memory are reported but not graded here; how memory is
+budgeted is explained under "What is kept in memory" in
+`docs/ARCHITECTURE.md`.
 
 ### Running it
 

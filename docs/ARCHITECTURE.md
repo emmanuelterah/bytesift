@@ -28,7 +28,7 @@ For the first release, I want bytesift to:
 - answer simple searches like "status at least 500 and slower than 1.2
   seconds" in well under a tenth of a second once the file is open;
 - run free-text searches as fast as the disk can be read, using every CPU core;
-- stay under about 150 MB of memory for a 1 GB file;
+- stay under about 150 MB of memory for a 1 GB file of typical logs;
 - work in current Chrome, Edge, Firefox and Safari with no special server set-up;
 - make no network requests after the page has loaded, in a way anyone can check.
 
@@ -433,8 +433,16 @@ That puts the 1 GB, 8-million-record file the targets are built around at
 about 156 MB with eight shards: 128 MB of fields, 27 MB for the shards and
 1 MB of index. That is just over the 150 MB budget, because seven fields
 qualify here where the budget assumed five. With these logs' real line length
-of 180 bytes, 1 GB is 5.8 million records and about 120 MB. See "Yet to
-decide".
+of 180 bytes, 1 GB is 5.8 million records and about 120 MB.
+
+I've decided to let files of very short lines go over the budget rather than
+keep fewer fields automatically. The cost is per record, so only files with
+far more records than usual pass 150 MB, and then only by a little: about
+156 MB for 1 GB of compact CSV with seven fields. Dropping fields on my own
+would make searches on them slower without saying why, and the field picker
+already lets anyone who cares about memory drop the fields they don't need.
+The Stored fields badge shows what the kept fields cost, so the trade is in
+plain view.
 
 Storing fields is the slow part. On one core, reading every record's fields
 runs at 390 MB/s natively for JSON lines and 230 MB/s for CSV, whose records
@@ -930,7 +938,8 @@ easily. Three things came out of it:
   sparse index and a small slice of the file.
 - **Memory stays within the budget for typical logs.** With seven fields, the
   file costs 16 bytes per record in fields, about 110 MB for each 1 GB of
-  these logs. "Yet to decide" covers files of very short lines.
+  these logs. Files of very short lines can go a little over; "What is kept
+  in memory" explains why I allow it.
 
 In headless test runs, Chromium and Firefox pass too. WebKit misses at about
 26 ms per frame, but bytesift's work there is still under 1 ms per frame;
@@ -972,18 +981,6 @@ the start of M3 and keep whichever gives better error messages.
 structure can only be searched as text for now. A later version could let
 people describe their own line format with a pattern, so fields can be pulled
 out of any log. It's useful, but not needed for the first release.
-
-**Whether the memory budget should limit which fields are kept.** Fields are
-chosen by how useful they look, up to eight, not by what they cost. Seven
-fields at 16 bytes per record put a 1 GB file of short lines just over the
-150 MB budget. I could stop adding fields once a file's estimated cost passes
-the budget, dropping the least useful ones first, or accept going over for
-files of very short lines. The field picker in the next step lets people
-drop fields themselves either way. The end-of-M2 measurements put a 2 GB
-file of JSON lines with seven fields at 221 MB in total, so about 110 MB for
-1 GB of these logs, comfortably inside the budget. Only files of very short
-lines, such as compact CSV, go over: about 156 MB for 1 GB. I haven't yet
-decided whether that small overrun is worth an automatic limit.
 
 **Which CSV files to accept beyond the standard.** Right now a CSV file must
 use commas, double quotes and a header row. Files separated by tabs or
