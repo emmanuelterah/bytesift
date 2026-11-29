@@ -163,6 +163,8 @@ to get them wrong.
 - Docs are written in first person, in plain language, with technical terms
   explained the first time they appear. They never link to outside websites;
   if something is worth knowing, it is written down here.
+- A significant design choice gets a record in `docs/adr/`, started from
+  `000-template.md`. Records aren't rewritten; a changed choice gets a new one.
 - Commit messages: a short summary in sentence case, then a body saying what
   changed and why. Split unrelated changes into separate commits.
 - Don't add AI attribution or co-author lines to commits or pull requests.

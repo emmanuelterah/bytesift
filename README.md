@@ -239,7 +239,8 @@ web/
   src/baseline/    the plain TypeScript version that checks the engine's answers
   scripts/         the engine build and the answer check
 benchmarks/        the speed tests and their saved results
-docs/              the full design, with every measurement and decision
+docs/              the full design, with every measurement
+docs/adr/          eighteen decision records, one per significant choice
 scripts/           checks that run on every push, like the line-length check
 ```
 
@@ -265,6 +266,7 @@ it's handed, and everything that touches the outside world sits in the thin laye
 | Document | What's in it |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | The whole design: every decision, its reasons, the measurements and the risks |
+| [`docs/adr/`](docs/adr/README.md) | Eighteen short decision records: each choice, its context and what it costs |
 | [`benchmarks/README.md`](benchmarks/README.md) | How the speed tests work, and how to run them in your own browser |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | The rules every change follows, and which of them are checked automatically |
 | [`AGENTS.md`](AGENTS.md) | A short guide for coding assistants working on the repository |

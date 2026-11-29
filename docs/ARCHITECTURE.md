@@ -4,6 +4,7 @@
 - **Companion docs:** [`README.md`](../README.md) (the results and how to try it),
   [`CONTRIBUTING.md`](../CONTRIBUTING.md) (the rules every change follows) and
   [`benchmarks/README.md`](../benchmarks/README.md) (how the speed tests are run).
+- **Decision records:** [`docs/adr/`](adr/README.md), one short file per significant choice.
 - **Scope:** how bytesift is put together, why I built it this way, what I measured, and
   what's still open. Where something is planned but not built yet, I've marked the
   milestone it belongs to, like (M4). Section numbers, like §6.5, point within this
@@ -77,74 +78,30 @@ well:
 
 ## 2. The big decisions
 
-Nine choices shape everything else in the design. The table sums them up; the paragraphs
-after it give the reasons.
+These choices shape everything else in the design. Each has a short record in
+[`docs/adr/`](adr/README.md) with its context, what I chose, and what it costs; the sections
+below say how each one plays out.
 
-| # | I chose | Over |
-| --- | --- | --- |
-| 1 | Independent workers, one per core, each owning a slice of the file | A shared thread pool, which needs special server headers and a less stable Rust toolchain |
-| 2 | A sparse index, saving where every 64th record starts | Saving every record's position: 128 MB for 8 million lines |
-| 3 | Copying the most useful fields into memory once, up front | Reading the file again for every search |
-| 4 | Matches kept as one bit per row, by each shard | Merging millions of row numbers in one place |
-| 5 | Letting each file format decide where a record ends | Treating every line as a record, which cuts CSV values in half |
-| 6 | Unpacking gzipped files once, into the browser's private storage | Decompressing from the start for every read |
-| 7 | An engine with nothing browser-specific in it | An engine written for the browser alone |
-| 8 | My own scrolling | The browser's, which can't draw an element that tall |
-| 9 | A hand-written search reader | A parser library, whose error messages were vaguer (§6.2) |
-
-**Several independent workers, each owning part of the file.** The browser
-lets a page run code on background threads, called workers. bytesift splits
-the file into one slice per CPU core and gives each slice to its own worker.
-I call these workers *shards*. Each one runs its own copy of the Rust engine,
-compiled to WebAssembly (the format browsers use to run compiled code), and
-they share nothing with each other. I considered a shared thread pool instead,
-but it needs special security headers from the web server and a less stable
-Rust toolchain. Independent workers avoid both, and they read from disk in
-parallel as well as compute in parallel.
-
-**A sparse index instead of a full one.** To jump to line 5,000,000 you need
-to know where it starts. Recording the position of every line costs 16 bytes
-per line, which is 128 MB for an 8-million-line file. bytesift records the
-position of only every 64th line. To reach any other line it jumps to the
-nearest recorded one and counts forward, which means reading a few kilobytes
-at most. The whole index for 8 million lines fits in about 1 MB.
-
-**Pull out the useful fields once, up front.** Most searches filter on a
-few fields: time, level, status code, latency, service name. Once the file is
-indexed, bytesift copies those values into compact arrays in memory. Searches on them
-then never touch the disk. Only free-text searches go back to the raw file.
-
-**Keep each shard's matches as one bit per row.** A search can match millions
-of lines. Each shard keeps its own matches as one bit per row, 64 rows to a
-word, so a word says at once whether a stretch of 64 records needs reading.
-To show the results in order, the coordinator only counts each shard's
-matches; it never merges millions of row numbers (§6.4).
-
-**Each file format decides where a record ends.** In JSON-lines and logfmt
-files, every line is one record. CSV is different: a quoted value may contain
-line breaks, so a record can span several lines. Each format gets its own
-rules, so a CSV file is never cut in the middle of a record.
-
-**Unzip gzipped files once, into the browser's own storage.** A gzipped file
-can only be read from the beginning, never jumped into. bytesift unpacks it
-once into the browser's private storage area (the Origin Private File System,
-or OPFS), and from then on treats the unpacked copy like any other file.
-
-**Keep the engine free of anything browser-specific.** The core Rust code
-knows nothing about browsers. A thin layer connects it to the web app, and the
-same core powers a command-line tool. That lets me test everything quickly on
-a normal machine, and compare browser speed against native speed honestly.
-
-**My own scrolling.** Browsers limit how tall a page element can be, to
-roughly 17 to 33 million pixels depending on the browser. Twenty million lines
-at 22 pixels each would need 440 million. So the log view keeps a small set of
-row elements on screen and tracks its position as a line number rather than a
-pixel offset. The scrollbar is drawn by bytesift too.
-
-**A hand-written search reader.** I built the same part of the search
-grammar with two parser libraries and by hand, and only the hand-written one
-pointed at the exact word of every mistake in plain words. §6.2 has the
-trial.
+| Record | Decision |
+| --- | --- |
+| [ADR-001](adr/001-independent-shards.md) | Splitting the file into one slice per core, each owned by a worker that shares nothing, so no special server headers are needed |
+| [ADR-002](adr/002-core-without-browser-code.md) | Keeping the engine free of files, clocks and browsers, so it's tested and timed natively and runs the same on the command line |
+| [ADR-003](adr/003-sparse-index.md) | Saving where every 64th record starts, about 1 MB for 8 million lines instead of 128 MB |
+| [ADR-004](adr/004-format-decides-record-ends.md) | Letting each format say where a record ends, so CSV values with line breaks stay whole |
+| [ADR-005](adr/005-csv-cuts-guessed-then-checked.md) | Guessing CSV cuts so every shard starts at once, then checking them from quote counts, so the result is exact either way |
+| [ADR-006](adr/006-gzip-unpacked-once.md) | Unpacking gzipped files once into the browser's private storage, since gzip can't be read from the middle |
+| [ADR-007](adr/007-stream-to-index-slice-for-screen.md) | Indexing by streaming, which reached 98% of native speed in Chrome, and fetching screen rows with small slices |
+| [ADR-008](adr/008-own-scrolling.md) | Drawing the scrolling and the scrollbar myself, since browsers can't draw an element tall enough for millions of lines |
+| [ADR-009](adr/009-keep-useful-fields-in-memory.md) | Copying up to eight useful fields into compact columns with block summaries, so most searches never touch the disk |
+| [ADR-010](adr/010-fields-in-a-second-pass.md) | Filling those fields in a second pass, so a file can be scrolled after the fast index alone |
+| [ADR-011](adr/011-short-lines-may-exceed-memory-budget.md) | Letting files of very short lines go slightly over the memory budget, rather than dropping fields without saying so |
+| [ADR-012](adr/012-hand-written-search-reader.md) | Writing the search reader by hand, the only option that pointed at the exact word of every mistake |
+| [ADR-013](adr/013-standard-form-sent-to-shards.md) | Sending searches to shards as their standard text, so there's only one reader to keep correct |
+| [ADR-014](adr/014-matches-as-bits-per-shard.md) | Keeping each shard's matches as one bit per row, so nothing ever merges millions of row numbers |
+| [ADR-015](adr/015-regex-crate-cut-down.md) | Using the `regex` crate cut down to what logs need, over the smaller but far slower `regex-lite` |
+| [ADR-016](adr/016-answers-checked-against-baseline.md) | Checking every answer against a plain TypeScript version written from these docs, not from the Rust |
+| [ADR-017](adr/017-security-policy-in-the-page.md) | Writing the security policy into the page itself, so the browser enforces privacy on any host |
+| [ADR-018](adr/018-browser-minimums.md) | Supporting Chrome and Edge 108, Firefox 114 and Safari 16.4, the first versions with every feature used |
 
 ---
 
@@ -152,7 +109,10 @@ trial.
 
 bytesift runs on three levels. The page itself (the main thread) only draws
 the screen and reacts to input. Behind it, one *coordinator* worker is in
-charge of the open file. Behind that sit the shards, which do the heavy work.
+charge of the open file. Behind that sit the *shards*, which do the heavy
+work. A worker is a background thread the browser lets a page run; each shard
+is one, owns one slice of the file, and runs its own copy of the Rust engine,
+compiled to WebAssembly (the format browsers use to run compiled code).
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
@@ -925,7 +885,7 @@ react to: progress, the open file's details, and the lines to show.
 
 ### 8.1 Scrolling
 
-As decision 8 in §2 explains, the log view does its own scrolling. It
+As ADR-008 explains, the log view does its own scrolling. It
 keeps a small set of row elements and reuses them as you move. Its position is
 a line number. The mouse wheel, trackpad and keyboard (Page Up/Down, Home, End,
 and `j`/`k`) all move it in lines, and the scrollbar maps its position straight
