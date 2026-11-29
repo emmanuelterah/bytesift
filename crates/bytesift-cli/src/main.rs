@@ -177,8 +177,6 @@ struct Indexed {
     store: Option<ColumnStore>,
     /// The timestamp field `@ts` stands for, when fields are kept.
     timestamp: Option<String>,
-    /// Where the first record starts.
-    start: u64,
     /// Spent reading and indexing.
     secs: f64,
 }
@@ -243,7 +241,6 @@ fn build_index(path: &str, keep_fields: bool) -> Result<Indexed, CliError> {
         index,
         store,
         timestamp,
-        start,
         rule,
         format,
         header,
@@ -421,35 +418,14 @@ fn read_record(path: &str, indexed: &Indexed, row: u64) -> Result<Vec<u8>, CliEr
 }
 
 /// Prints the detected format.
-/// Calls `visit` with every record of the file after `start`, in order.
-fn each_record(
-    path: &str,
-    start: u64,
-    rule: RecordRule,
-    visit: &mut impl FnMut(&[u8]),
-) -> Result<(), CliError> {
-    let mut file = open(path)?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(io_context(format!("could not read {path}")))?;
-    let mut buf = vec![0u8; CHUNK_BYTES];
-    let mut indexer = RecordIndexer::new(start, rule);
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(io_context(format!("could not read {path}")))?;
-        let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
-            break;
-        };
-        indexer.push_visiting(chunk, visit);
-    }
-    indexer.finish_visiting(visit);
-    Ok(())
-}
-
 /// Matching records shown by `search`.
 const SHOWN_MATCHES: usize = 5;
 /// Characters of each shown record.
 const SHOWN_RECORD_CHARS: usize = 160;
+/// Stretches of records to check this close together are read as one.
+const JOIN_GAP_BYTES: u64 = 64 * 1024;
+/// The longest single read, as in the browser.
+const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One line for a matching record: its row and its start.
 fn show_match(row: usize, record: &[u8]) -> String {
@@ -461,9 +437,107 @@ fn show_match(row: usize, record: &[u8]) -> String {
     format!("  row {row:<10} {text}")
 }
 
-/// Answers `search` from memory, checks the records memory couldn't settle in
-/// one more pass, and prints counts, times and the first matches. With
-/// `check_all`, also checks every record, failing if any answer differs.
+/// What one thread found in its share of the reads.
+#[derive(Default)]
+struct Checked {
+    matched: Vec<usize>,
+    records: usize,
+    bytes: u64,
+    /// With `--check-all`, the first row where answers differed.
+    disagree: Option<usize>,
+}
+
+/// Checks the records of `reads` against `plan`, using one thread per core,
+/// each reading its own share of the file. Rows not in `wanted` are skipped.
+/// With `check_all`, every record is also read in full, and both answers are
+/// compared with memory's `answer`.
+fn check_records(
+    path: &str,
+    indexed: &Indexed,
+    plan: &search::Plan,
+    answer: &search::Answer,
+    wanted: &search::RowSet,
+    check_all: bool,
+) -> Result<(Checked, usize), CliError> {
+    let reads = search::reads(&indexed.index, wanted, JOIN_GAP_BYTES, MAX_READ_BYTES);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let total: u64 = reads.iter().map(|r| r.end - r.start).sum();
+    // Contiguous shares of about equal size, so each thread reads forward.
+    let mut shares: Vec<Vec<search::Read>> = vec![Vec::new(); threads];
+    let mut done = 0;
+    for read in reads {
+        let share = ((done * threads as u64) / total.max(1)) as usize;
+        done += read.end - read.start;
+        if let Some(s) = shares.get_mut(share.min(threads - 1)) {
+            s.push(read);
+        }
+    }
+    let checker = search::Checker::new(plan, indexed.format);
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = shares
+            .iter()
+            .map(|share| {
+                let checker = &checker;
+                scope.spawn(move || -> Result<Checked, CliError> {
+                    let mut found = Checked::default();
+                    let mut file = open(path)?;
+                    let mut buf = Vec::new();
+                    for read in share {
+                        let len = usize::try_from(read.end - read.start).unwrap_or(usize::MAX);
+                        buf.resize(len, 0);
+                        file.seek(SeekFrom::Start(read.start))
+                            .and_then(|_| file.read_exact(&mut buf))
+                            .map_err(io_context(format!("could not read {path}")))?;
+                        found.bytes += read.end - read.start;
+                        let records = find_records(&buf, 0, usize::MAX, true, indexed.rule);
+                        for (i, range) in records.into_iter().enumerate() {
+                            let row = read.first_row as usize + i;
+                            let Some(record) = buf.get(range).filter(|_| wanted.contains(row))
+                            else {
+                                continue;
+                            };
+                            found.records += 1;
+                            let fast = checker.matches(record);
+                            if fast {
+                                found.matched.push(row);
+                            }
+                            if check_all && found.disagree.is_none() {
+                                let truth = search::matches(plan, record, indexed.format);
+                                let memory_wrong = !answer.maybe.contains(row)
+                                    && answer.yes.contains(row) != truth;
+                                if truth != fast || memory_wrong {
+                                    found.disagree = Some(row);
+                                }
+                            }
+                        }
+                    }
+                    Ok(found)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(CliError::Usage("a thread failed".into())))
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut all = Checked::default();
+    for result in results {
+        let found = result?;
+        all.matched.extend(found.matched);
+        all.records += found.records;
+        all.bytes += found.bytes;
+        all.disagree = all.disagree.or(found.disagree);
+    }
+    Ok((all, threads))
+}
+
+/// Answers `search` from memory, checks the records memory couldn't settle on
+/// every core, and prints counts, times and the first matches. With
+/// `check_all`, also checks every record in full, failing if any answer
+/// differs.
 fn cmd_search(path: &str, search: &str, check_all: bool) -> Result<(), CliError> {
     let bad = |error| CliError::BadSearch {
         search: search.to_string(),
@@ -490,36 +564,26 @@ fn cmd_search(path: &str, search: &str, check_all: bool) -> Result<(), CliError>
     let started = Instant::now();
     let maybe = answer.maybe.count();
     let mut matched = answer.yes.clone();
-    let (mut row, mut disagree, mut shown) = (0usize, None, Vec::new());
+    let mut records_line = None;
     if maybe > 0 || check_all {
-        each_record(path, indexed.start, indexed.rule, &mut |record| {
-            let certain = answer.yes.contains(row);
-            let checked = answer.maybe.contains(row);
-            if checked || check_all {
-                let truth = search::matches(&plan, record, indexed.format);
-                if checked && truth {
-                    matched.insert(row);
-                }
-                if check_all && !checked && truth != certain && disagree.is_none() {
-                    disagree = Some(row);
-                }
-            }
-            if shown.len() < SHOWN_MATCHES && matched.contains(row) {
-                shown.push(show_match(row, record));
-            }
-            row += 1;
-        })?;
-    }
-    let records_secs = started.elapsed().as_secs_f64();
-    if let Some(row) = disagree {
-        return Err(CliError::Disagree { row });
-    }
-    // No pass was made, so read the few records shown one by one.
-    if maybe == 0 && !check_all {
-        for row in matched.rows().take(SHOWN_MATCHES) {
-            let record = read_record(path, &indexed, row as u64)?;
-            shown.push(show_match(row, &record));
+        let wanted = if check_all {
+            search::RowSet::all(store.rows())
+        } else {
+            answer.maybe.clone()
+        };
+        let (checked, threads) = check_records(path, &indexed, &plan, &answer, &wanted, check_all)?;
+        if let Some(row) = checked.disagree {
+            return Err(CliError::Disagree { row });
         }
+        for row in checked.matched {
+            matched.insert(row);
+        }
+        records_line = Some(format!(
+            "records     {} checked, {:.1} MB read, {:.2} s on {threads} threads\n",
+            checked.records,
+            checked.bytes as f64 / 1048576.0,
+            started.elapsed().as_secs_f64(),
+        ));
     }
 
     let blocks = store.blocks().len();
@@ -534,19 +598,13 @@ fn cmd_search(path: &str, search: &str, check_all: bool) -> Result<(), CliError>
         answer.skipped_blocks,
         memory_secs * 1000.0,
     );
-    if maybe > 0 || check_all {
-        let what = if check_all {
-            "every record checked"
-        } else {
-            "records checked"
-        };
-        out.push_str(&format!("records     {what} in {records_secs:.2} s\n"));
-    }
+    out.push_str(&records_line.unwrap_or_default());
     if check_all {
         out.push_str("agreement   every record agrees with the answer from memory\n");
     }
-    for line in shown {
-        out.push_str(&line);
+    for row in matched.rows().take(SHOWN_MATCHES) {
+        let record = read_record(path, &indexed, row as u64)?;
+        out.push_str(&show_match(row, &record));
         out.push('\n');
     }
     io::stdout()
