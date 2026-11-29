@@ -90,9 +90,11 @@ to get them wrong.
 
 - **No `unwrap`, `expect`, `panic!`, `todo!` or `unsafe` outside tests.** Return
   errors with `?`. Never silence a lint with `#[allow]` to get past this.
-- **Every function and type gets a doc comment** that says what it does and its
-  effect (what it returns, changes or writes, and when it fails). Keep it to
-  one to three lines, and describe only what the code really does today.
+- **Every function and type gets a doc comment, and nothing says the obvious.**
+  A doc says only what the name and signature don't: the effect, and when it
+  fails. Fields and constants get one only when the name can't carry the
+  meaning. Inline comments say why, never what. Describe only what the code
+  really does today.
 - **Error messages say what failed and what to do,** and never include text
   from the user's log file.
 - **Batch every boundary crossing.** One message, one disk read and one engine
@@ -111,10 +113,15 @@ to get them wrong.
 
 ## Things specific to this codebase
 
-- **Record rule.** `NewlineIndexer` and `find_records` in
+- **Record rule.** `RecordIndexer` and `find_records` in
   `crates/bytesift-core/src/index.rs` must agree on what a record is (non-blank,
-  trailing `\r` dropped). Change one and you must change the other. The test
-  `locate_then_find_records_round_trips_every_row` guards this.
+  trailing `\r` dropped, and for CSV, line breaks inside quotes don't count).
+  Change one and you must change the other. The two tests named
+  `locate_then_find_records_round_trips_every_row` guard this.
+- **CSV shard starts are guesses until checked.** Every CSV shard must start
+  outside quotes. The coordinator checks this from the shards' quote counts and
+  re-indexes the slices it corrects (`repairCsvSlices`). Don't skip the check
+  for speed; it is what makes the result exact.
 - **Generated engine bindings.** `web/src/wasm/pkg` is built output and is not
   committed. After changing anything a Rust crate exposes to JavaScript, run
   `npm run wasm` before type-checking the web app.

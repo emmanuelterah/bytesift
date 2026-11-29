@@ -138,9 +138,9 @@ ordinary Rust library.
 bytesift/
 ├─ crates/
 │  ├─ bytesift-core/     the engine
-│  │   ├─ src/index.rs       line index (M1)
+│  │   ├─ src/index.rs       record index, for lines and CSV (M1, M2)
+│  │   ├─ src/csv.rs         finding CSV record starts mid-file (M2)
 │  │   ├─ src/format.rs      recognising the file format (M1)
-│  │   ├─ src/scan/          record boundaries per format, CSV-aware (M2)
 │  │   ├─ src/columns/       stored field values (M2)
 │  │   ├─ src/query/         reading and running searches (M3)
 │  │   └─ src/histogram.rs   counts over time (M3)
@@ -181,7 +181,9 @@ order.
 3. **The format is recognised.** The coordinator reads the first megabyte and
    decides whether it is JSON lines (each line a `{…}` object), logfmt (lines
    of `key=value` pairs) or CSV (a header row, then rows with the same number
-   of commas). You can override the guess.
+   of fields, with commas and line breaks inside quotes not counted). The
+   first megabyte must hold the header and at least one whole record for a
+   file to be recognised as CSV. You can override the guess.
 4. **The useful fields are chosen** (M2). From the first ten thousand records,
    bytesift picks up to eight fields worth keeping in memory: a timestamp, a
    log level, numbers that appear in nearly every record, and text fields that
@@ -189,7 +191,8 @@ order.
    the choice.
 5. **The file is split.** The file is divided into equal slices, one per CPU
    core, up to eight. Each cut is then moved forward to the start of the next
-   record, so no record is ever split between two shards. Files under 32 MB
+   record, so no record is ever split between two shards (for CSV, see
+   "Splitting a CSV file safely" below). Files under 32 MB
    get a single shard, because starting several workers would take longer
    than the work itself.
 6. **Every shard indexes its slice at the same time.** Each shard reads its
@@ -213,26 +216,41 @@ follow exactly the same rule, so they can never disagree.
 | logfmt | each line break | Values can be quoted, but never across lines |
 | CSV | a line break outside quotes | A quoted value may contain line breaks, so plain line breaks are not enough |
 
-### Splitting a CSV file safely (M2)
+### Splitting a CSV file safely
 
 CSV makes splitting tricky. A shard that starts reading halfway through the
 file cannot tell whether it has landed inside a quoted value. To be certain,
 it would have to count every quote mark from the beginning of the file, which
 means reading the whole file once before any shard can start.
 
-Instead, each shard makes an educated guess. It looks at the first few quote
-marks in its slice: a quote followed by a comma or line break is almost
-certainly closing a value, and a comma or line break followed by a quote is
-almost certainly opening one. It indexes its slice based on that guess, and
-counts the quote marks as it goes.
+So the coordinator guesses each cut, and checks the guesses afterwards.
 
-When all shards are done, the coordinator checks every guess. It knows the
-quote count of every slice, so it can work out exactly whether each shard
-started inside quotes or not. Any shard that guessed wrong redoes its slice
-with the right answer. On real logs that almost never happens, and either way
-the result is exact.
+**The guess.** Around each proposed cut I look for a run of quote marks that
+can only mean one thing. In valid CSV, quotes inside a value are always
+doubled, so a run of an odd number of quotes is either the opening quote of a
+value (it comes right after a comma or line break) or the closing one (it comes
+right before one). When a run has a comma or line break on one side only, I
+know which it is, and so whether the bytes after it are inside quotes. From
+there, the first line break outside quotes is the cut. When the 64 KB around
+the cut holds no such run, I take the first line break and hope. On valid CSV
+the first kind of guess is never wrong; the second is wrong only when the
+whole window sits inside one long quoted value.
 
-Until this lands, CSV files are indexed by a single shard.
+**The check.** Every shard counts the quote marks in its slice while it
+indexes, which costs nothing extra. Once all shards are done, the coordinator
+adds the counts up in order. A cut is right exactly when an even number of
+quotes comes before it. A wrong cut is moved to the next real record start
+(reading forward from it, now knowing it was inside quotes), and only the
+shards whose slices changed are indexed again. The result is exact either way;
+a bad guess only costs time. The number of moved cuts is reported as
+`repairedBoundaries` when a file opens.
+
+**The header.** The first non-blank record of a CSV file is its header. It is
+not counted as a row: indexing starts right after it, and the page shows it
+above the rows. A header longer than 1 MB is refused with a clear message.
+
+**Line breaks inside values** are shown as ↵, so every record stays one row
+tall in the view.
 
 ### Reading field values (M2)
 
@@ -433,13 +451,13 @@ Between the coordinator and each shard:
 type ShardRequest =
   | { type: "init"; shard: number; module: WebAssembly.Module; file: File;
       start: number; end: number; averageRecordBytes: number; format: Format;
-      hotFields: FieldSpec[]; csvAssumeInQuote?: boolean }
+      hotFields: FieldSpec[] }
   | { type: "query"; queryId: number; ast: Uint8Array }   // the search, already checked by the coordinator
   | { type: "rows"; queryId: number | null; localRows: Uint32Array }
   | { type: "histogram"; queryId: number | null; t0: number; bucketMs: number; buckets: number };
 
 type ShardEvent =
-  | { type: "indexed"; shard: number; records: number; quoteCount?: number; stats: ColumnStats[] }
+  | { type: "indexed"; shard: number; records: number; quotes: number; stats: ColumnStats[] }
   | { type: "queryDone"; queryId: number; matches: number; bitmap: ArrayBuffer }
   | { type: "rows"; rows: RowView[] }
   | { type: "histogram"; counts: Uint32Array; errors: Uint32Array };
@@ -734,7 +752,7 @@ browsers. That's why I measure it in M1, before building anything on top of it.
 | Firefox or Safari reads local files much more slowly than Chrome | Slower indexing and text search there | Run the speed test on real machines for both; lean on searches answered from memory |
 | A browser mishandles gzip files made of several joined pieces | Rotated log files open only partly | Test such files in every browser; if needed, unpack them with my own Rust code instead |
 | Not enough private storage for a large unpacked gzip file | Big compressed files can't be opened | Check the space first, say clearly how much is needed, and let people clear old copies |
-| The CSV guess is often wrong on unusual files | Some shards redo their work | The check makes the result correct regardless; if too many shards redo, fall back to counting quotes first |
+| The CSV guess is often wrong on unusual files | Some shards redo their work | The check makes the result correct regardless. On a 64 MB test file of 300 KB quoted values with no quotes inside them, one cut moved and the file still opened in about 0.2 s in Chromium. If real files make many cuts move, count quotes first instead |
 | bytesift picks unhelpful fields to keep in memory | Searches on other fields are slower | Show the chosen fields after opening, and make them easy to change |
 | Starting eight engines takes noticeable time | Slower first open | The engine is compiled once and shared with every shard (already done) |
 | Safari limits memory or the number of workers more tightly | Large files fail in Safari | Use fewer shards and smaller buffers in Safari; test a 5 GB file there in M4 |
@@ -759,6 +777,13 @@ structure can only be searched as text for now. A later version could let
 people describe their own line format with a pattern, so fields can be pulled
 out of any log. It's useful, but not needed for the first release.
 
+**Which CSV files to accept beyond the standard.** Right now a CSV file must
+use commas, double quotes and a header row. Files separated by tabs or
+semicolons, and files with no header, are common in practice. Supporting them
+means guessing the separator and whether the first row is a header, and both
+guesses can be wrong in ways that are hard to notice. I'll decide once
+field reading (the next step) shows how much a wrong guess would hurt.
+
 **Whether saved indexes are on by default.** Saving an index makes reopening a
 file nearly instant, but it leaves a summary of the file in the browser's
 storage. That's convenient for most people and unwelcome for some. Turning it
@@ -771,10 +796,11 @@ A few things are easy to break by accident and expensive to notice late, so
 I hold to these rules.
 
 **One definition of a record.** The code that builds the index and the code
-that finds a line again must agree on what counts as a record: any non-empty
-line, with a trailing carriage return removed. If one changes, the other must
-change with it. The test `locate_then_find_records_round_trips_every_row` will
-catch a mismatch.
+that finds a record again must agree on what counts as one: text up to a line
+break (outside quotes, for CSV) that is not empty, with a trailing carriage
+return removed. If one changes, the other must change with it. The tests named
+`locate_then_find_records_round_trips_every_row`, one for lines and one for
+CSV, will catch a mismatch.
 
 **No log data on the page itself.** Only the decoded text of the lines
 currently on screen, cut to a sensible length, is ever sent to the page.
