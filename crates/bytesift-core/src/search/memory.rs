@@ -81,6 +81,13 @@ impl RowSet {
         }
     }
 
+    /// Keeps only the rows that are also in `other`.
+    pub fn keep_only(&mut self, other: &RowSet) {
+        for (i, word) in self.words.iter_mut().enumerate() {
+            *word &= other.words.get(i).copied().unwrap_or(0);
+        }
+    }
+
     /// One word per 64 rows: bit `i` of word `w` is row `w * 64 + i`.
     pub fn words(&self) -> &[u64] {
         &self.words

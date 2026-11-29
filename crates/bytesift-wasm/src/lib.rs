@@ -5,10 +5,15 @@
 //! Formats are passed by name; an unknown name throws.
 
 use bytesift_core::schema::{chosen_specs, survey_sample, Candidate};
+use bytesift_core::search::{self, pick_records, RowSet, Schema, ShardSearch};
 use bytesift_core::{
     self as core, csv, ColumnStore, CsvHeader, FieldSpec, Format, Query, RecordIndexer, RecordRule,
     Scan, SparseIndex, StoredKind,
 };
+
+/// Matching rows of a search's results are read in stretches this close
+/// together as one.
+const PAGE_JOIN_GAP_BYTES: u64 = 256 * 1024;
 use wasm_bindgen::prelude::*;
 
 /// One shard worker's index and stored fields. The index is built first, so
@@ -26,6 +31,12 @@ pub struct Shard {
     /// Finds records for the store during the second pass.
     filler: Option<RecordIndexer>,
     fields_done: bool,
+    /// The search being read, by run.
+    active: Option<(u32, ShardSearch)>,
+    /// Finished searches the coordinator still offers, by run.
+    finished: Vec<(u32, ShardSearch)>,
+    /// A stretch of the active search being streamed, and its next row.
+    streaming: Option<(RecordIndexer, usize)>,
 }
 
 #[wasm_bindgen]
@@ -61,6 +72,9 @@ impl Shard {
             store,
             filler: None,
             fields_done: false,
+            active: None,
+            finished: Vec::new(),
+            streaming: None,
         })
     }
 
@@ -222,6 +236,247 @@ impl Shard {
         self.index
             .as_ref()
             .map_or(0.0, |index| index.heap_bytes() as f64)
+    }
+}
+
+/// Searching: one search is read at a time, and finished ones are kept for
+/// paging through their matches. Rows here are shard-local.
+#[wasm_bindgen]
+impl Shard {
+    /// Starts search `run`, a standard form, replacing any unfinished one, and
+    /// returns the stretches to read and check as `[start, end, firstRow, …]`.
+    /// Kept fields answer it first once they are all stored. `header` is a CSV
+    /// file's header record and `timestamp` the field `@ts` stands for. With
+    /// `within`, a finished run this one narrows, only its matches can match.
+    /// Throws if the index is unfinished or the search can't be planned.
+    #[wasm_bindgen(js_name = startSearch)]
+    pub fn start_search(
+        &mut self,
+        run: u32,
+        standard: &str,
+        header: Option<String>,
+        timestamp: Option<String>,
+        within: Option<u32>,
+    ) -> Result<Vec<f64>, JsError> {
+        self.active = None;
+        self.streaming = None;
+        let index = self
+            .index
+            .as_ref()
+            .ok_or_else(|| JsError::new("this shard hasn't finished indexing"))?;
+        let query = Query::from_standard(standard)
+            .map_err(|e| JsError::new(&e.to_string()))?
+            .ok_or_else(|| JsError::new("the search is blank"))?;
+        let header = header.map(|h| CsvHeader::parse(h.as_bytes()));
+        let schema = Schema {
+            format: self.format,
+            header: header.as_ref(),
+            timestamp: timestamp.as_deref(),
+        };
+        let store = self.store.as_ref().filter(|_| self.fields_done);
+        let within = within.and_then(|w| self.finished.iter().find(|(r, _)| *r == w));
+        let rows = index.records as usize;
+        let found = ShardSearch::start(
+            &query,
+            &schema,
+            rows,
+            store,
+            within.map(|(_, s)| s.matched()),
+        )
+        .map_err(|e| JsError::new(&e.to_string()))?;
+        let reads = found
+            .reads(index)
+            .iter()
+            .flat_map(|r| [r.start as f64, r.end as f64, r.first_row as f64])
+            .collect();
+        self.active = Some((run, found));
+        Ok(reads)
+    }
+
+    /// Checks one stretch of search `run`, `bytes` read from `[start, end)`
+    /// as given, holding whole records from `first_row`. Throws if `run`
+    /// isn't the search being read.
+    #[wasm_bindgen(js_name = checkRead)]
+    pub fn check_read(&mut self, run: u32, bytes: &[u8], first_row: f64) -> Result<(), JsError> {
+        match &mut self.active {
+            Some((r, found)) if *r == run => {
+                found.check(bytes, first_row as u64);
+                Ok(())
+            }
+            _ => Err(JsError::new("this search is no longer running")),
+        }
+    }
+
+    /// Starts streaming a stretch of search `run` that is too long to read at
+    /// once, from record start `start`, row `first_row`. Records longer than
+    /// 1 MB are checked on their first 1 MB, as when storing fields.
+    #[wasm_bindgen(js_name = streamStart)]
+    pub fn stream_start(&mut self, run: u32, start: f64, first_row: f64) -> Result<(), JsError> {
+        self.running(run)?;
+        self.streaming = Some((
+            RecordIndexer::new(start as u64, self.rule),
+            first_row as usize,
+        ));
+        Ok(())
+    }
+
+    /// Checks the records completed by the next `chunk` of the stretch.
+    #[wasm_bindgen(js_name = streamPush)]
+    pub fn stream_push(&mut self, run: u32, chunk: &[u8]) -> Result<(), JsError> {
+        self.stream(run, |indexer, mut visit| {
+            indexer.push_visiting(chunk, &mut visit)
+        })
+    }
+
+    /// Checks the stretch's last record and ends the stretch.
+    #[wasm_bindgen(js_name = streamFinish)]
+    pub fn stream_finish(&mut self, run: u32) -> Result<(), JsError> {
+        self.stream(run, |indexer, mut visit| {
+            let done = std::mem::replace(indexer, RecordIndexer::new(0, RecordRule::Lines));
+            done.finish_visiting(&mut visit);
+        })?;
+        self.streaming = None;
+        Ok(())
+    }
+
+    /// Finishes search `run` and returns `[matches, certain, checked]`:
+    /// rows matched, how many memory settled, records read. Keeps it, and of
+    /// the earlier ones only those in `keep`. Throws if `run` isn't running.
+    #[wasm_bindgen(js_name = finishSearch)]
+    pub fn finish_search(&mut self, run: u32, keep: Vec<u32>) -> Result<Vec<f64>, JsError> {
+        let (r, mut found) = match self.active.take() {
+            Some((r, found)) if r == run => (r, found),
+            other => {
+                self.active = other;
+                return Err(JsError::new("this search is no longer running"));
+            }
+        };
+        found.finish();
+        let stats = vec![
+            found.matched().count() as f64,
+            found.certain() as f64,
+            found.checked() as f64,
+        ];
+        self.finished.retain(|(k, _)| keep.contains(k));
+        self.finished.push((r, found));
+        Ok(stats)
+    }
+
+    /// Stops any unfinished search.
+    #[wasm_bindgen(js_name = stopSearch)]
+    pub fn stop_search(&mut self) {
+        self.active = None;
+        self.streaming = None;
+    }
+
+    /// Keeps only the finished searches in `keep`.
+    #[wasm_bindgen(js_name = keepSearches)]
+    pub fn keep_searches(&mut self, keep: Vec<u32>) {
+        self.finished.retain(|(k, _)| keep.contains(k));
+    }
+
+    /// The rows of up to `count` matches of finished search `run`, from the
+    /// `from`th. Throws if `run` isn't kept.
+    #[wasm_bindgen(js_name = matchRows)]
+    pub fn match_rows(&self, run: u32, from: f64, count: f64) -> Result<Vec<u32>, JsError> {
+        let (_, found) = self
+            .finished
+            .iter()
+            .find(|(r, _)| *r == run)
+            .ok_or_else(|| JsError::new("this search's results are no longer kept"))?;
+        Ok(found
+            .rows_at(from as usize, count as usize)
+            .into_iter()
+            .map(|row| u32::try_from(row).unwrap_or(u32::MAX))
+            .collect())
+    }
+
+    /// The stretches holding `rows` (sorted), as `[start, end, firstRow, …]`,
+    /// joining nearby ones. Empty before the index is finished.
+    #[wasm_bindgen(js_name = readsForRows)]
+    pub fn reads_for_rows(&self, rows: Vec<u32>) -> Vec<f64> {
+        let Some(index) = &self.index else {
+            return Vec::new();
+        };
+        let mut set = RowSet::empty(index.records as usize);
+        rows.iter().for_each(|&r| set.insert(r as usize));
+        search::reads(
+            index,
+            &set,
+            PAGE_JOIN_GAP_BYTES,
+            search::session::MAX_READ_BYTES,
+        )
+        .iter()
+        .flat_map(|r| [r.start as f64, r.end as f64, r.first_row as f64])
+        .collect()
+    }
+
+    /// The records of `rows` (sorted) in `bytes`, whole records from
+    /// `first_row`, as `[row, start, end, …]`.
+    #[wasm_bindgen(js_name = pickRecords)]
+    pub fn pick_records(&self, bytes: &[u8], first_row: f64, rows: Vec<u32>) -> Vec<u32> {
+        let rows: Vec<u64> = rows.into_iter().map(u64::from).collect();
+        pick_records(bytes, first_row as u64, self.rule, &rows)
+            .into_iter()
+            .flat_map(|(row, range)| {
+                let as32 = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+                [
+                    u32::try_from(row).unwrap_or(u32::MAX),
+                    as32(range.start),
+                    as32(range.end),
+                ]
+            })
+            .collect()
+    }
+
+    /// As [`cells`](Self::cells), for each of `rows`.
+    #[wasm_bindgen(js_name = cellsOf)]
+    pub fn cells_of(&self, rows: Vec<u32>) -> Vec<JsValue> {
+        let Some(store) = &self.store else {
+            return Vec::new();
+        };
+        let columns = store.fields().count();
+        let mut out = Vec::with_capacity(rows.len() * columns);
+        for row in rows {
+            for column in 0..columns {
+                out.push(
+                    store
+                        .cell(row as usize, column)
+                        .map_or(JsValue::NULL, |c| c.to_string().into()),
+                );
+            }
+        }
+        out
+    }
+}
+
+impl Shard {
+    /// Fails unless `run` is the search being read.
+    fn running(&self, run: u32) -> Result<(), JsError> {
+        match &self.active {
+            Some((r, _)) if *r == run => Ok(()),
+            _ => Err(JsError::new("this search is no longer running")),
+        }
+    }
+
+    /// Runs `step` on the streamed stretch, checking each record it visits.
+    fn stream(
+        &mut self,
+        run: u32,
+        step: impl FnOnce(&mut RecordIndexer, &mut dyn FnMut(&[u8])),
+    ) -> Result<(), JsError> {
+        let (Some((r, found)), Some((indexer, row))) = (&mut self.active, &mut self.streaming)
+        else {
+            return Err(JsError::new("no stretch of this search is being streamed"));
+        };
+        if *r != run {
+            return Err(JsError::new("this search is no longer running"));
+        }
+        step(indexer, &mut |record| {
+            found.check_one(*row, record);
+            *row += 1;
+        });
+        Ok(())
     }
 }
 
@@ -471,18 +726,37 @@ impl SearchCheck {
     }
 }
 
-/// Reads a search as typed in the search bar. See `Query::parse`.
+/// Reads a search as typed in the search bar and checks it can run on a file
+/// in `format`, with CSV `header` and the field `timestamp` for `@ts`: see
+/// `Query::parse` and `search::plan`.
 #[wasm_bindgen(js_name = checkSearch)]
-pub fn check_search(text: &str) -> SearchCheck {
+pub fn check_search(
+    text: &str,
+    format: &str,
+    header: Option<String>,
+    timestamp: Option<String>,
+) -> Result<SearchCheck, JsError> {
+    let format = Format::parse(format)
+        .ok_or_else(|| JsError::new(&format!("unknown log format: {format}")))?;
     let utf16 = |byte: usize| {
         let units = text
             .get(..byte)
             .map_or(0, |before| before.encode_utf16().count());
         u32::try_from(units).unwrap_or(u32::MAX)
     };
-    match Query::parse(text) {
-        Ok(query) => SearchCheck {
-            result: Ok(query.map(|q| q.standard().to_string())),
+    let header = header.map(|h| CsvHeader::parse(h.as_bytes()));
+    let schema = Schema {
+        format,
+        header: header.as_ref(),
+        timestamp: timestamp.as_deref(),
+    };
+    let checked = Query::parse(text).and_then(|query| match query {
+        Some(q) => search::plan(&q, &schema).map(|_| Some(q.standard().to_string())),
+        None => Ok(None),
+    });
+    Ok(match checked {
+        Ok(standard) => SearchCheck {
+            result: Ok(standard),
             start: 0,
             end: 0,
         },
@@ -491,5 +765,18 @@ pub fn check_search(text: &str) -> SearchCheck {
             start: utf16(e.span.start),
             end: utf16(e.span.end),
         },
+    })
+}
+
+/// Whether search `narrower` only matches records `broader` matches, both
+/// standard forms; see `Query::narrows`. False if either can't be read.
+#[wasm_bindgen(js_name = searchNarrows)]
+pub fn search_narrows(narrower: &str, broader: &str) -> bool {
+    match (
+        Query::from_standard(narrower),
+        Query::from_standard(broader),
+    ) {
+        (Ok(Some(n)), Ok(Some(b))) => n.narrows(&b),
+        _ => false,
     }
 }

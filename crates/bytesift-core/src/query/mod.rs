@@ -71,6 +71,20 @@ impl Query {
     pub fn standard(&self) -> &str {
         &self.standard
     }
+
+    /// Whether every record this search matches is also matched by `broader`:
+    /// true when each part of `broader`'s top-level AND is also a part of
+    /// this one's. False doesn't mean it isn't so, only that it isn't plain.
+    pub fn narrows(&self, broader: &Query) -> bool {
+        fn parts(expr: &Expr) -> Vec<String> {
+            match expr {
+                Expr::And(parts) => parts.iter().map(Expr::to_string).collect(),
+                other => vec![other.to_string()],
+            }
+        }
+        let mine = parts(&self.expr);
+        parts(&broader.expr).iter().all(|p| mine.contains(p))
+    }
 }
 
 #[cfg(test)]
@@ -147,6 +161,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_search_narrows_one_whose_conditions_it_all_has() {
+        let q = |text: &str| Query::parse(text).unwrap().unwrap();
+        assert!(q("a == 1 AND b == 2").narrows(&q("a == 1")));
+        assert!(q("b == 2 a == 1 c EXISTS").narrows(&q("a == 1 AND b == 2")));
+        assert!(q("a == 1").narrows(&q("a == 1")));
+        assert!(q("(x OR y) AND z").narrows(&q("y OR x")));
+        assert!(!q("a == 1").narrows(&q("a == 1 AND b == 2")));
+        assert!(!q("a == 1 OR b == 2").narrows(&q("a == 1")));
+        assert!(!q("NOT (a == 1 AND b == 2)").narrows(&q("NOT a == 1")));
     }
 
     #[test]
