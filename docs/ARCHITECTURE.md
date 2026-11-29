@@ -139,7 +139,11 @@ bytesift/
 ├─ crates/
 │  ├─ bytesift-core/     the engine
 │  │   ├─ src/index.rs       record index, for lines and CSV (M1, M2)
-│  │   ├─ src/csv.rs         finding CSV record starts mid-file (M2)
+│  │   ├─ src/csv.rs         CSV record starts mid-file, and CSV fields (M2)
+│  │   ├─ src/fields.rs      one record's fields, in any format (M2)
+│  │   ├─ src/json.rs        JSON field reader (M2)
+│  │   ├─ src/logfmt.rs      logfmt field reader (M2)
+│  │   ├─ src/time.rs        reading and writing timestamps (M2)
 │  │   ├─ src/format.rs      recognising the file format (M1)
 │  │   ├─ src/columns/       stored field values (M2)
 │  │   ├─ src/query/         reading and running searches (M3)
@@ -252,15 +256,62 @@ above the rows. A header longer than 1 MB is refused with a clear message.
 **Line breaks inside values** are shown as ↵, so every record stays one row
 tall in the view.
 
-### Reading field values (M2)
+### Reading field values
 
-For JSON lines, bytesift does not fully parse each record. A small reader
-walks through the record's top-level keys, picks out the values it was asked
-for, and skips over everything else as fast as it can. Nested values such as
-`http.status` are only looked into when a search asks for them. For logfmt and
-CSV, fields are found by name or by column. Timestamps are understood in the
-common forms: ISO 8601 (`2026-11-28T14:30:00Z`), Unix time in seconds,
-milliseconds, microseconds or nanoseconds, and the web-server access-log style.
+Every format has a small reader that walks a record's top-level fields in
+order, without copying anything. Each value comes back as the bytes it was
+written as, plus what kind of value it is. It is only decoded into text, a
+number or a time when something asks, so a field nobody wants costs a scan and
+nothing more.
+
+- **JSON lines.** The reader steps from key to key. Strings are scanned to their
+  closing quote, and nested objects and arrays are skipped by counting
+  brackets, so they are not checked on the way. A nested value such as
+  `http.status` is read the same way, by walking the inner object, when a
+  search asks for it. Escapes are decoded the way JSON defines them, including
+  `\u` pairs for characters such as emoji.
+- **logfmt.** I follow the grammar of the Go logfmt decoders: a key is a run of
+  characters other than spaces, `=` and `"`; a value is such a run or a quoted
+  string with backslash escapes; `key=` is empty and a lone `key` means true.
+  Anything else between pairs is skipped.
+- **CSV.** Values are split on commas outside quotes, the same rule that
+  decides where records end, and `""` inside quotes is read as `"`. Columns
+  get their names from the header row.
+
+A record that breaks the rules gives back the fields before the problem, then
+says where it went wrong, such as "byte 29: a quote is never closed". Only
+JSON and an unclosed logfmt quote can fail; CSV always reads, the way
+spreadsheet programs do.
+
+A value reads as a number only if it looks like one. A JSON string such as
+`"200"` stays text, since JSON says so; logfmt and CSV have no types, so their
+values are read as numbers when they parse as numbers.
+
+**Timestamps** are understood in these forms:
+
+- RFC 3339, as in `2026-11-28T14:30:00.152Z`, plus what real logs do with it: a
+  space or lower-case `t` before the time, a comma before the fraction (as
+  Python's logging writes it), and offsets written `+03:00`, `+0300` or `+03`.
+  A time with no offset is read as UTC.
+- Unix time as digits, the unit told by length: 9 to 11 digits are seconds
+  (optionally with a fraction), 12 to 14 milliseconds, 15 to 17 microseconds,
+  18 or 19 nanoseconds. Shorter numbers are never times, so a status code or a
+  duration is not mistaken for a moment in 1970.
+- The web-server access-log style, `28/Nov/2026:14:30:00 +0000`, with or
+  without brackets.
+
+Dates that don't exist, such as 31 November, are refused rather than rolled
+over. Times are kept to the millisecond.
+
+I checked the readers against independent ones. The JSON reader agrees with
+`serde_json` on 5,000 random objects full of escapes, emoji, nested values and
+odd spacing. The CSV reader agrees with Python's `csv` module on every field of
+a 300 MB generated file, 3.3 million records including multi-line values.
+
+Reading every field of every record, timestamp included, runs at about
+600–660 MB/s on one core natively, for all three formats. Step 3 copies only
+the chosen fields during indexing, and I'll measure that in the browser before
+deciding whether the readers need to be faster.
 
 ### Gzipped files
 

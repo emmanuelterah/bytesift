@@ -9,9 +9,10 @@ parts it needs, when it needs them.
 > **Where things stand:** the first milestone is done. Files open, get indexed
 > using every CPU core, and scroll smoothly however large they are. In Chrome,
 > reading a file reaches about 98% of native speed. I'm now on the second
-> milestone: CSV files, including values that span several lines, already split
-> safely across every core. Next comes reading fields, then searching. I've written up the full design in
-> `docs/ARCHITECTURE.md`.
+> milestone: CSV files, including values that span several lines, split safely
+> across every core, and every format's fields and timestamps can be read. Next
+> comes keeping the useful fields in memory, then searching. I've written up the
+> full design in `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
 
@@ -74,6 +75,8 @@ cargo run --release -p bytesift-gen -- --size-mb 500 --seed 42 --format csv --ou
 
 # Index it from the command line, to compare with the browser later
 cargo run --release -p bytesift-cli -- index sample.jsonl
+# See how bytesift reads one record's fields (here the first)
+cargo run --release -p bytesift-cli -- fields sample.jsonl 0
 
 # Start the web app
 cd web
@@ -100,9 +103,10 @@ and Safari 16.4 or later, and only uses features all four support.
 1. **Foundations** (done). Project set-up, the workers, the line index, gzip
    support, custom scrolling, and a speed test measured in Chrome and Edge.
    Firefox and Safari are still to be measured on real machines.
-2. **Indexing and viewing** (in progress). CSV records and safe splitting are
-   done. Still to come: reading fields from JSON lines, logfmt and CSV, and
-   keeping the most useful ones in memory so searches on them are instant.
+2. **Indexing and viewing** (in progress). CSV records and safe splitting, and
+   reading fields and timestamps from JSON lines, logfmt and CSV, are done.
+   Still to come: keeping the most useful fields in memory so searches on them
+   are instant, and showing them on screen.
 3. **Searching.** A search language, fast answers from memory, quick text
    search across all cores, and a histogram of matches over time.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
