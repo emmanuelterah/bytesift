@@ -195,8 +195,8 @@ order.
    (up to ten thousand), bytesift picks up to eight fields worth keeping in
    memory: a timestamp, a log level, numbers that appear in nearly every
    record, and text fields that only take a limited number of values, such as
-   service names. "What is kept in memory" below has the exact rules. You'll
-   be able to change the choice (M2, step 4).
+   service names. "What is kept in memory" below has the exact rules. You can
+   change the choice with the field picker.
 5. **The file is split.** The file is divided into equal slices, one per CPU
    core, up to eight. Each cut is then moved forward to the start of the next
    record, so no record is ever split between two shards (for CSV, see
@@ -534,7 +534,7 @@ From the page to the coordinator:
 ```ts
 type UiRequest =
   | { id: number; type: "open"; file: File; format?: Format }
-  | { id: number; type: "setSchema"; hotFields: FieldSpec[] }
+  | { id: number; type: "setFields"; kept: number[] }   // indexes into the opened file's candidates
   | { id: number; type: "query"; text: string }            // a newer search cancels an older one
   | { id: number; type: "rows"; queryId: number | null; from: number; count: number }
   | { id: number; type: "histogram"; queryId: number | null; buckets: number }
@@ -622,11 +622,47 @@ able to jump straight to a time (M3) or a line number.
 | Search bar (M3) | Where searches are typed. Underlines mistakes, suggests field names and values, remembers past searches |
 | Stats bar | File size, line count, indexing speed, search time, number of matches, memory used, and the network-request counter |
 | Histogram (M3) | Lines over time, with errors shown on top. Drag across it to search a time range |
-| Log view | The scrolling list of lines, with line numbers and a colour per log level |
-| Record details (M3) | The full record laid out as a tree or a table. Click a value to add it to the search |
-| Field picker (M2) | Shows which fields are kept in memory and lets you change them |
+| Log view | The scrolling list of lines, with line numbers and a coloured bar per log level |
+| Record details | The selected record in full, with its real line breaks, and its kept fields. In M3, a tree or table where clicking a value adds it to the search |
+| Field picker | Every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Pick up to eight |
 | Speed test panel (M4) | Runs the benchmarks in your own browser |
 | Sample loader (M4) | Creates the sample outage file and opens it |
+
+### Reading records
+
+Every row is one line tall, whatever the record holds, because rows of fixed
+height are what let the view scroll through millions of records without
+measuring any of them. A line break inside a CSV value shows as ↵.
+
+To read a record in full, click it and press Enter, or double-click it. A
+panel opens under the log view with the record as written, line breaks and
+all, beside its kept fields. The arrow keys (or j and k) then move from record
+to record, and Escape closes the panel.
+
+The bar at the left of each row shows the record's log level: grey for trace
+and debug, green for info, amber for warnings, red for errors and a brighter
+purple for fatal. It comes from the stored level field, so it appears once the
+fields have been read, and not at all for files without a level.
+
+### Changing which fields are kept
+
+The field picker lists every field found in the first megabyte, in the order
+they first appear, with the share of records that have it and how it would be
+stored. A field that can't be kept says why: nearly every value differs (a
+trace id, say), its values are nested objects, or its values are of mixed
+kinds.
+
+Choosing other fields doesn't reopen the file. Each shard drops its stored
+fields and reads its slice again for the new ones, in the background, as it
+does after opening; scrolling keeps working. Each choice is numbered, and a
+shard stops an older pass at its next piece of the file when a newer one
+arrives, so choosing twice in quick succession only ever ends with the second.
+The page asks for fields by their place in the list rather than by name and
+kind, so it can't ask the engine to store a field in a way the survey didn't
+allow.
+
+If more than one time or level field is kept, the block summaries use the
+first of each.
 
 ### Staying smooth
 
