@@ -10,12 +10,16 @@
 //! - `bytesift sniff <file>`: print the detected format
 //! - `bytesift check <search>`: print a search's standard form, or point at its
 //!   mistake
+//! - `bytesift search <file> <search> [--check-all]`: answer a search, from the
+//!   kept fields where they can; with `--check-all`, also check every record
+//!   and confirm the answers agree
 //!
 //! Files are read 4 MB at a time, as in the browser, so the two can be timed
 //! against each other.
 
 use bytesift_core::csv::header_end;
-use bytesift_core::schema::choose_fields_in_sample;
+use bytesift_core::schema::{chosen_specs, survey_sample, timestamp_field};
+use bytesift_core::search::{self, Schema};
 use bytesift_core::{
     find_records, format_timestamp, record_fields, sniff, ColumnStore, CsvHeader, FieldError,
     Format, Key, Kind, Query, QueryError, RecordIndexer, RecordRule, SparseIndex,
@@ -32,7 +36,8 @@ const FIRST_WINDOW_BYTES: usize = 64 * 1024;
 const SNIFF_BYTES: u64 = 1024 * 1024;
 const USAGE: &str = "usage:\n  bytesift index <file>\n  bytesift row <file> <n>\n  \
                      bytesift fields <file> <n>\n  bytesift columns <file> [n]\n  \
-                     bytesift sniff <file>\n  bytesift check <search>";
+                     bytesift sniff <file>\n  bytesift check <search>\n  \
+                     bytesift search <file> <search> [--check-all]";
 /// Longer values are cut, so each field stays on one line.
 const SHOWN_VALUE_CHARS: usize = 100;
 
@@ -56,6 +61,10 @@ enum CliError {
         search: String,
         error: QueryError,
     },
+    /// `search --check-all` found a record memory answered wrongly: a bug.
+    Disagree {
+        row: usize,
+    },
 }
 
 impl fmt::Display for CliError {
@@ -74,6 +83,11 @@ impl fmt::Display for CliError {
             CliError::BadRecord { row, error } => {
                 write!(f, "row {row} stops making sense at {error}")
             }
+            CliError::Disagree { row } => write!(
+                f,
+                "row {row} matches differently when its record is checked; \
+                 this is a bug in bytesift, please report it"
+            ),
             CliError::BadSearch { search, error } => {
                 let before = search
                     .get(..error.span.start)
@@ -119,6 +133,8 @@ fn main() -> ExitCode {
             .and_then(|row| cmd_columns(path, Some(row))),
         ["sniff", path] => cmd_sniff(path),
         ["check", search] => cmd_check(search),
+        ["search", path, search] => cmd_search(path, search, false),
+        ["search", path, search, "--check-all"] => cmd_search(path, search, true),
         _ => Err(CliError::Usage("unknown command".to_string())),
     };
     match result {
@@ -159,6 +175,10 @@ struct Indexed {
     header: Option<CsvHeader>,
     /// The kept fields, when asked for.
     store: Option<ColumnStore>,
+    /// The timestamp field `@ts` stands for, when fields are kept.
+    timestamp: Option<String>,
+    /// Where the first record starts.
+    start: u64,
     /// Spent reading and indexing.
     secs: f64,
 }
@@ -190,12 +210,16 @@ fn build_index(path: &str, keep_fields: bool) -> Result<Indexed, CliError> {
     let mut file = open(path)?;
     file.seek(SeekFrom::Start(start))
         .map_err(io_context(format!("could not read {path}")))?;
-    let mut store = keep_fields.then(|| {
-        let records = sample.get(start as usize..).unwrap_or_default();
-        let whole = (sample.len() as u64) < SNIFF_BYTES;
-        let fields = choose_fields_in_sample(records, whole, format, header.as_ref());
-        ColumnStore::new(&fields, format)
-    });
+    let candidates = match keep_fields {
+        true => {
+            let records = sample.get(start as usize..).unwrap_or_default();
+            let whole = (sample.len() as u64) < SNIFF_BYTES;
+            survey_sample(records, whole, format, header.as_ref())
+        }
+        false => Vec::new(),
+    };
+    let timestamp = timestamp_field(&candidates).map(|c| c.name.clone());
+    let mut store = keep_fields.then(|| ColumnStore::new(&chosen_specs(&candidates), format));
     let mut buf = vec![0u8; CHUNK_BYTES];
     let mut indexer = RecordIndexer::new(start, rule);
     let started = Instant::now();
@@ -218,6 +242,8 @@ fn build_index(path: &str, keep_fields: bool) -> Result<Indexed, CliError> {
     Ok(Indexed {
         index,
         store,
+        timestamp,
+        start,
         rule,
         format,
         header,
@@ -395,6 +421,139 @@ fn read_record(path: &str, indexed: &Indexed, row: u64) -> Result<Vec<u8>, CliEr
 }
 
 /// Prints the detected format.
+/// Calls `visit` with every record of the file after `start`, in order.
+fn each_record(
+    path: &str,
+    start: u64,
+    rule: RecordRule,
+    visit: &mut impl FnMut(&[u8]),
+) -> Result<(), CliError> {
+    let mut file = open(path)?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(io_context(format!("could not read {path}")))?;
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    let mut indexer = RecordIndexer::new(start, rule);
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(io_context(format!("could not read {path}")))?;
+        let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+            break;
+        };
+        indexer.push_visiting(chunk, visit);
+    }
+    indexer.finish_visiting(visit);
+    Ok(())
+}
+
+/// Matching records shown by `search`.
+const SHOWN_MATCHES: usize = 5;
+/// Characters of each shown record.
+const SHOWN_RECORD_CHARS: usize = 160;
+
+/// One line for a matching record: its row and its start.
+fn show_match(row: usize, record: &[u8]) -> String {
+    let text: String = String::from_utf8_lossy(record)
+        .chars()
+        .take(SHOWN_RECORD_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("  row {row:<10} {text}")
+}
+
+/// Answers `search` from memory, checks the records memory couldn't settle in
+/// one more pass, and prints counts, times and the first matches. With
+/// `check_all`, also checks every record, failing if any answer differs.
+fn cmd_search(path: &str, search: &str, check_all: bool) -> Result<(), CliError> {
+    let bad = |error| CliError::BadSearch {
+        search: search.to_string(),
+        error,
+    };
+    let Some(query) = Query::parse(search).map_err(bad)? else {
+        return Err(CliError::Usage("the search is blank".to_string()));
+    };
+    let indexed = build_index(path, true)?;
+    let Some(store) = &indexed.store else {
+        return Ok(());
+    };
+    let schema = Schema {
+        format: indexed.format,
+        header: indexed.header.as_ref(),
+        timestamp: indexed.timestamp.as_deref(),
+    };
+    let plan = search::plan(&query, &schema).map_err(bad)?;
+
+    let started = Instant::now();
+    let answer = search::answer(&plan, store);
+    let memory_secs = started.elapsed().as_secs_f64();
+
+    let started = Instant::now();
+    let maybe = answer.maybe.count();
+    let mut matched = answer.yes.clone();
+    let (mut row, mut disagree, mut shown) = (0usize, None, Vec::new());
+    if maybe > 0 || check_all {
+        each_record(path, indexed.start, indexed.rule, &mut |record| {
+            let certain = answer.yes.contains(row);
+            let checked = answer.maybe.contains(row);
+            if checked || check_all {
+                let truth = search::matches(&plan, record, indexed.format);
+                if checked && truth {
+                    matched.insert(row);
+                }
+                if check_all && !checked && truth != certain && disagree.is_none() {
+                    disagree = Some(row);
+                }
+            }
+            if shown.len() < SHOWN_MATCHES && matched.contains(row) {
+                shown.push(show_match(row, record));
+            }
+            row += 1;
+        })?;
+    }
+    let records_secs = started.elapsed().as_secs_f64();
+    if let Some(row) = disagree {
+        return Err(CliError::Disagree { row });
+    }
+    // No pass was made, so read the few records shown one by one.
+    if maybe == 0 && !check_all {
+        for row in matched.rows().take(SHOWN_MATCHES) {
+            let record = read_record(path, &indexed, row as u64)?;
+            shown.push(show_match(row, &record));
+        }
+    }
+
+    let blocks = store.blocks().len();
+    let mut out = format!(
+        "search      {}\nmatches     {} of {} records\n\
+         memory      {} certain, {} to check, {} of {blocks} blocks skipped, {:.1} ms\n",
+        query.standard(),
+        matched.count(),
+        store.rows(),
+        answer.yes.count(),
+        maybe,
+        answer.skipped_blocks,
+        memory_secs * 1000.0,
+    );
+    if maybe > 0 || check_all {
+        let what = if check_all {
+            "every record checked"
+        } else {
+            "records checked"
+        };
+        out.push_str(&format!("records     {what} in {records_secs:.2} s\n"));
+    }
+    if check_all {
+        out.push_str("agreement   every record agrees with the answer from memory\n");
+    }
+    for line in shown {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    io::stdout()
+        .write_all(out.as_bytes())
+        .map_err(io_context("could not write output"))
+}
+
 /// Prints the standard form of `search`, or nothing if it is blank.
 fn cmd_check(search: &str) -> Result<(), CliError> {
     let query = Query::parse(search).map_err(|error| CliError::BadSearch {
