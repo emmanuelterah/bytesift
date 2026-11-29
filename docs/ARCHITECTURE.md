@@ -204,15 +204,28 @@ order.
    get a single shard, because starting several workers would take longer
    than the work itself.
 6. **Every shard indexes its slice at the same time.** Each shard reads its
-   slice as one continuous stream, finds where each record starts, notes the
-   position of every 64th record, and copies the chosen fields into memory in
-   the same pass. A record split between two pieces of the stream is put back
-   together from a small carry-over buffer, capped at 1 MB so a file with no
-   line breaks can't use unbounded memory. If the number of bytes it receives doesn't match the slice, the
-   file changed while being read, and opening stops with a clear error.
+   slice as one continuous stream, finds where each record starts, and notes
+   the position of every 64th record. If the number of bytes it receives
+   doesn't match the slice, the file changed while being read, and opening
+   stops with a clear error.
 7. **The results are combined.** Each shard reports how many records it found.
    The coordinator adds them up, so it can turn "line 5,000,000 of the file"
-   into "line 1,234 of shard 3", and tells the page the file is ready.
+   into "line 1,234 of shard 3", and tells the page the file is ready. From
+   here on you can scroll.
+8. **The chosen fields are filled in.** Each shard reads its slice a second
+   time and copies the chosen fields into memory, while still answering
+   requests for rows between pieces of the file, so scrolling keeps working.
+   A record split between two pieces is put back together from a small
+   carry-over buffer, capped at 1 MB so a file with no line breaks can't use
+   unbounded memory. The stats bar shows progress, then the fields and their
+   memory. Rows fetched before the fields were ready are fetched again.
+
+Reading fields costs about twenty times as much per byte as finding where
+records end, so doing both in one pass made opening four times slower: a
+500 MB CSV took 1.5 seconds before anything could be scrolled. Reading the
+file twice costs a little more in total, but scrolling starts as soon as the
+fast index is done. Fields only matter for the level colours, the field
+picker and searching, none of which you need in the first second.
 
 Blank lines are ignored throughout: they are not counted and never appear in
 the view. The code that builds the index and the code that later finds a line
@@ -423,13 +436,15 @@ qualify here where the budget assumed five. With these logs' real line length
 of 180 bytes, 1 GB is 5.8 million records and about 120 MB. See "Yet to
 decide".
 
-Storing fields as well as indexing costs time. Natively, on one core,
-indexing plus storing runs at 390 MB/s for JSON lines and 230 MB/s for CSV,
-whose records are half as long. In Chromium with two shards, opening the
-300 MB JSON lines file went from about 0.4 to 1.0 seconds. With one shard per
-core on an eight-core machine, a 1 GB file should still open in a second or
-two, well inside the goal of "a few seconds", but I'll measure that on real
-machines at the end of M2 before calling it done.
+Storing fields is the slow part. On one core, reading every record's fields
+runs at 390 MB/s natively for JSON lines and 230 MB/s for CSV, whose records
+are half as long; WebAssembly manages about two-thirds of that. On an
+eight-core Windows machine in Chrome, a 500 MB CSV took 1.5 seconds with
+fields stored in the same pass as indexing, against 0.37 seconds for the
+index alone. That is why fields are now filled in a second pass (step 8
+above). In Chromium in a two-core test machine, scrolling now starts after
+about half a second for a 300 MB file, and the fields are ready one to one
+and a half seconds later.
 
 I checked every stored value against a fresh read of its record, for every
 record of generated JSON lines and CSV files, along with every block summary.
@@ -533,6 +548,9 @@ From the coordinator back to the page:
 type UiEvent =
   | { type: "progress"; phase: "decompress" | "index"; bytesDone: number; bytesTotal: number; mbPerSec: number }
   | { type: "opened"; id: number; format: Format; rows: number; fields: FieldInfo[]; timeRange?: [number, number] }
+  | { type: "fieldsProgress"; openId: number; bytesDone: number; bytesTotal: number }
+  | { type: "fieldsReady"; openId: number; ready: FieldsReady }   // missing counts, memory, time
+  | { type: "fieldsFailed"; openId: number; message: string }
   | { type: "queryDone"; id: number; matches: number; elapsedMs: number; plan: PlanSummary }
   | { type: "queryError"; id: number; message: string; span: [number, number] }
   | { type: "rows"; id: number; from: number; rows: RowView[] }  // RowView = { row, text, truncated }
@@ -549,11 +567,14 @@ type ShardRequest =
       fields: FieldSpec[] }
   | { type: "query"; queryId: number; ast: Uint8Array }   // the search, already checked by the coordinator
   | { type: "rows"; queryId: number | null; localRows: Uint32Array }
+  | { type: "storeFields" }   // the second pass, sent once indexing is done
   | { type: "histogram"; queryId: number | null; t0: number; bucketMs: number; buckets: number };
 
 type ShardEvent =
-  | { type: "indexed"; shard: number; records: number; quotes: number; fieldBytes: number;
-      missing: number[]; storedKinds: number[] }
+  | { type: "indexed"; shard: number; records: number; quotes: number }
+  | { type: "fieldsProgress"; shard: number; bytesDone: number }
+  | { type: "fieldsStored"; shard: number; fieldBytes: number; missing: number[];
+      storedKinds: number[] }
   | { type: "queryDone"; queryId: number; matches: number; bitmap: ArrayBuffer }
   | { type: "rows"; rows: RowView[] }
   | { type: "histogram"; counts: Uint32Array; errors: Uint32Array };
