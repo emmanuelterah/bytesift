@@ -16,9 +16,10 @@ parts it needs, when it needs them.
 > expressions included. The search bar points out mistakes word by word, and
 > a histogram shows matches over time. On every test file, bytesift gives the
 > same answers as an independent, plain TypeScript version, search for search
-> and row for row. Next: a sample outage to investigate, an in-browser speed
-> test, and published results. I've written up the full design in
-> `docs/ARCHITECTURE.md`.
+> and row for row. Next: opening several files at once in time order,
+> counting a field's values among the matches, a sample outage to
+> investigate, an in-browser speed test, and published results. I've written
+> up the full design in `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
 
@@ -130,8 +131,10 @@ and Safari 16.4 or later, and only uses features all four support.
    text search with regular expressions, the search bar with result sets, and
    the histogram. bytesift gives the same answers as a plain TypeScript
    version on every test file.
-4. **Polish and proof.** A sample outage to investigate, an in-browser speed
-   test, saved indexes, and automated tests in all three browser engines.
+4. **Polish and proof.** Opening several files at once, merged by time;
+   counting a field's values among a search's matches; a sample outage to
+   investigate, an in-browser speed test, saved indexes, and automated tests
+   in all three browser engines, gzipped files included.
 
 ## Contributing
 

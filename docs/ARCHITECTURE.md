@@ -30,12 +30,15 @@ For the first release, I want bytesift to:
 - run free-text searches as fast as the disk can be read, using every CPU core;
 - stay under about 150 MB of memory for a 1 GB file of typical logs;
 - work in current Chrome, Edge, Firefox and Safari with no special server set-up;
-- make no network requests after the page has loaded, in a way anyone can check.
+- make no network requests after the page has loaded, in a way anyone can check;
+- open several files at once, such as the logs of a few services from the same
+  incident, and show them as one list in time order;
+- count the values of a field among a search's matches, such as errors by
+  service.
 
 I've deliberately left some things out of the first release: following a log
-file as it grows, searching across several files at once, making sense of
-free-form text logs beyond plain text search, and anything involving a server,
-accounts or syncing.
+file as it grows, making sense of free-form text logs beyond plain text
+search, and anything involving a server, accounts or syncing.
 
 ## The big decisions
 
@@ -473,6 +476,32 @@ A shard will be able to save its index and stored fields into the browser's
 private storage, labelled so that the same file is recognised later. Reopening
 the file then takes moments instead of re-reading it.
 
+### Several files at once (M4)
+
+During an incident the evidence is often spread over a few files: one per
+service, or one per server. bytesift will open several at once and show them
+as one list, in time order, with each line marked with the file it came from.
+
+Each file opens exactly as a single file does, with its own index, kept
+fields and block summaries, so files of different formats can be mixed: a
+JSON lines file from one service next to a CSV export from another. The
+shards are shared out between the files by size, so the total stays at one
+per core however many files are open.
+
+The order across files comes from each file's kept timestamp field. Logs are
+almost always written in time order already, so the coordinator doesn't sort
+every line. It walks the files' blocks by their time ranges and only merges
+lines where two files' ranges overlap, keeping the result as runs of
+consecutive lines from one file. Where services log at once, runs get short,
+and in the worst case the order costs 4 bytes a line. A file with no
+timestamp, or one whose lines are badly out of order, can't be placed by
+time, so it's shown after the others, as it is, and the stats bar says why.
+
+A search runs on every file with the same text. Each file reads it against
+its own fields, so a condition on a field one file doesn't have simply
+doesn't match there, the same rule as for a single file. Matches are shown in
+the same merged order, and the histogram adds up every file's counts.
+
 ## Searching (M3)
 
 A search combines conditions on fields with plain words to look for anywhere
@@ -694,6 +723,27 @@ the file has none or it was left out in the field picker, the histogram
 says so instead of reading the file. Lines without a time are counted and
 shown as a number beside it.
 
+### Counting by field (M4)
+
+Searching finds the lines; counting says what they have in common. Picking a
+field, from the field picker or by clicking one in a record's details, shows
+its most common values among the current search's matches, with how many
+lines have each, such as errors by service. Twenty values are shown at most,
+with the rest added up as "other". Clicking a value adds it to the search,
+so `level == error` becomes `level == error AND service == "ledger"`.
+
+A kept field is counted from memory. Each shard counts the codes of its
+matching rows, which takes a few milliseconds even for millions of lines,
+and the coordinator adds the counts up and turns the codes back into text.
+For a kept number field, bytesift shows the smallest, largest and average
+value instead, since counting every distinct number rarely helps.
+
+A field that isn't kept has to be read from each matching record, the same
+way the raw text is searched, with the same progress line and the same
+limits on memory. Each shard keeps at most 100,000 distinct values; past
+that, the counts are marked as partial rather than growing without limit.
+The gate checks every count against the baseline, as it does for searches.
+
 ### Searching the raw text
 
 For regular expressions, bytesift uses the `regex` crate, which matches in
@@ -865,6 +915,8 @@ able to jump straight to a time (M3) or a line number.
 | Log view | The scrolling list of lines, with line numbers and a coloured bar per log level. After a search, only the matches, each with its line number in the file |
 | Record details | The selected record in full, with its real line breaks, and its kept fields. In M3, a tree or table where clicking a value adds it to the search |
 | Field picker | Every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Pick up to eight |
+| File list (M4) | The files open together, each with its format, line count and colour, and why one couldn't be placed by time |
+| Counts panel (M4) | A field's most common values among the current matches, with counts. Click a value to add it to the search |
 | Speed test panel (M4) | Runs the benchmarks in your own browser |
 | Sample loader (M4) | Creates the sample outage file and opens it |
 
@@ -1080,12 +1132,17 @@ else depends on the answer.
 │ Line index           │ logfmt and CSV       │ Quick text check     │ Saved indexes        │
 │ Gzip support         │ Safe CSV splitting   │ Result sets          │ Storage panel        │
 │ Custom scrolling     │ Field picker         │ Histogram            │ Tests in 3 browsers  │
+│                      │                      │                      │ Several files at once│
+│                      │                      │                      │ Counting by field    │
+│                      │                      │                      │ Gzip in 3 browsers   │
 ├──────────────────────┼──────────────────────┼──────────────────────┼──────────────────────┤
 │ Done when:           │ Done when:           │ Done when:           │ Done when:           │
 │ file reading speed   │ a 2 GB file scrolls  │ searches give the    │ measured results     │
 │ is measured in       │ smoothly in all      │ same answers as the  │ are published in     │
 │ Chrome, Firefox and  │ three browsers       │ TypeScript baseline  │ the README           │
-│ Safari               │                      │ on every test file   │                      │
+│ Safari               │                      │ on every test file   │ and merged files and │
+│                      │                      │                      │ counts agree with    │
+│                      │                      │                      │ the baseline         │
 └──────────────────────┴──────────────────────┴──────────────────────┴──────────────────────┘
 ```
 
@@ -1227,7 +1284,10 @@ Three things the gate doesn't cover:
   and a leading `(?i)`, which is what the test searches use. The Rust
   crate's own tests cover the rest.
 - **Gzipped files.** Decompressing only changes how the bytes reach the
-  engine, not what it does with them.
+  engine, not what it does with them, and only the browser does it. In M4,
+  the browser tests will open gzipped copies of the test files, including
+  ones made of several joined pieces, and check they give the same counts
+  as the plain files.
 - **The browser itself.** The gate uses the command-line tool, which runs
   the same engine. The browser tests in Chromium, Firefox and WebKit check
   that searches give the command-line tool's counts.
@@ -1275,6 +1335,19 @@ file nearly instant, but it leaves a summary of the file in the browser's
 storage. That's convenient for most people and unwelcome for some. Turning it
 on by default with a clear way to delete it, or off by default with a clear way
 to enable it, are both reasonable. I'll decide when I build it in M4.
+
+**Whether counting becomes part of the search language.** For now, counting
+is picked on screen, next to the search. Writing it into the search, as in
+`level == error | count by service`, would let people save and share it, but
+it turns the search language into a small query language, with all the
+grammar and checking that brings. I'll decide once the panel has been used on
+real incidents.
+
+**How far apart files can be and still be merged.** Merging by time assumes
+the files' clocks agree. Servers' clocks drift, and some logs are written in
+local time with no zone. A setting to shift one file's times by a fixed
+amount would fix most cases. I'll decide whether it's needed once I've
+merged real logs from a few machines.
 
 ## Rules to keep
 
