@@ -25,6 +25,40 @@ function Badge(props: { label: string; value: string; tone?: "good" | "warn"; de
   );
 }
 
+/** The kept fields, once ready; `undefined` until then. */
+const fieldsDone = () => {
+  const state = engine.fields();
+  return state.status === "ready" ? state.ready : undefined;
+};
+
+/**
+ * The stored-fields figure: progress while the fields fill in, then their
+ * count and memory, with each field listed on hover.
+ */
+function storedFields(chosen: number): { label: string; value: string; detail?: string } {
+  const state = engine.fields();
+  const label = "Stored fields";
+  switch (state.status) {
+    case "none":
+      return { label, value: chosen === 0 ? "none" : "…" };
+    case "reading": {
+      const percent = state.bytesTotal ? (100 * state.bytesDone) / state.bytesTotal : 0;
+      return { label, value: `${chosen} · reading ${Math.min(99, percent).toFixed(0)}%` };
+    }
+    case "failed":
+      return { label, value: "failed", detail: state.message };
+    case "ready": {
+      const { fields, fieldBytes, fieldsMs } = state.ready;
+      const lines = fields.map((f) => {
+        const missing = f.missing ? `, ${count(f.missing)} missing` : "";
+        return `${f.name} (${STORED_KINDS[f.kind] ?? "?"}${missing})`;
+      });
+      lines.push(`Read in ${(fieldsMs / 1000).toFixed(1)} s`);
+      return { label, value: `${fields.length} · ${bytes(fieldBytes)}`, detail: lines.join("\n") };
+    }
+  }
+}
+
 /** Figures about the open file, and the request count: green at 0, else amber. */
 export default function TelemetryHud() {
   const figures = (): { label: string; value: string; detail?: string }[] => {
@@ -43,17 +77,11 @@ export default function TelemetryHud() {
       { label: "Index time", value: `${file.indexMs.toFixed(0)} ms` },
       { label: "Ingest", value: `${mbPerSec.toFixed(0)} MB/s` },
       { label: "Index heap", value: bytes(file.indexBytes) },
+      storedFields(file.fields.length),
       {
-        label: "Stored fields",
-        value: `${file.fields.length} · ${bytes(file.fieldBytes)}`,
-        detail: file.fields
-          .map((f) => {
-            const missing = f.missing ? `, ${count(f.missing)} missing` : "";
-            return `${f.name} (${STORED_KINDS[f.kind] ?? "?"}${missing})`;
-          })
-          .join("\n"),
+        label: "WASM memory",
+        value: bytes(fieldsDone()?.wasmBytes ?? file.wasmBytes),
       },
-      { label: "WASM memory", value: bytes(file.wasmBytes) },
     ];
   };
   return (

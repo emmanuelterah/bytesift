@@ -61,7 +61,15 @@ interface ShardHandle {
   firstRow: number;
   /** Unanswered row requests, by id. */
   pending: Map<number, PendingRows>;
+  /** Receives this shard's second-pass messages, once they are asked for. */
+  onFields?: (message: FieldsMessage) => void;
 }
+
+/** A shard's messages about storing fields. */
+type FieldsMessage = Extract<
+  ShardEvent,
+  { type: "fieldsProgress" | "fieldsStored" | "fieldsFailed" }
+>;
 
 /** `[start, end)` in bytes. */
 type Slice = [number, number];
@@ -72,9 +80,6 @@ interface IndexedShard {
   indexBytes: number;
   wasmBytes: number;
   quotes: number;
-  fieldBytes: number;
-  missing: number[];
-  storedKinds: number[];
 }
 
 /**
@@ -87,6 +92,10 @@ interface Session {
   /** Every running worker, so closing can stop them all at any point. */
   workers: Set<Worker>;
   ready: boolean;
+  /** Fields the shards will store once indexing is done. */
+  fields: FieldSpec[];
+  /** Bytes the shards index, and so read again for fields. */
+  bytes: number;
 }
 
 let session: Session | null = null;
@@ -107,7 +116,9 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
   const request = event.data;
   try {
     if (request.type === "open") {
-      send({ type: "opened", id: request.id, info: await open(request.file) });
+      const info = await open(request.file);
+      send({ type: "opened", id: request.id, info });
+      storeFields(request.id);
     } else if (request.type === "rows") {
       const rows = await readRows(request.from, request.count);
       send({ type: "rows", id: request.id, from: request.from, rows });
@@ -130,7 +141,7 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
  */
 async function open(original: File): Promise<OpenedInfo> {
   closeSession();
-  const mine: Session = { shards: [], workers: new Set(), ready: false };
+  const mine: Session = { shards: [], workers: new Set(), ready: false, fields: [], bytes: 0 };
   session = mine;
   const stillCurrent = () => {
     if (session !== mine) throw new SupersededError();
@@ -177,6 +188,8 @@ async function open(original: File): Promise<OpenedInfo> {
     firstRow += shard.records;
   }
   mine.ready = true;
+  mine.fields = fields;
+  mine.bytes = file.size - dataStart;
   return {
     name: original.name,
     size: file.size,
@@ -187,16 +200,65 @@ async function open(original: File): Promise<OpenedInfo> {
     shards: mine.shards.length,
     repairedBoundaries,
     indexMs,
-    fields: fields.map((field, i) => ({
-      ...field,
-      // Widening only ever raises the code (small number 2 to number 3).
-      kind: Math.max(field.kind, ...done.map((d) => d.storedKinds[i] ?? field.kind)),
-      missing: done.reduce((sum, d) => sum + (d.missing[i] ?? 0), 0),
-    })),
-    fieldBytes: done.reduce((sum, d) => sum + d.fieldBytes, 0),
+    fields,
     indexBytes: done.reduce((sum, d) => sum + d.indexBytes, 0),
     wasmBytes: done.reduce((sum, d) => sum + d.wasmBytes, 0),
   };
+}
+
+/**
+ * Has every shard of the open file read its slice again and store the kept
+ * fields, reporting combined progress and the result to the page under
+ * `openId`. Does nothing if no fields are kept. Messages stop if another file
+ * is opened meanwhile.
+ */
+function storeFields(openId: number): void {
+  const current = session;
+  if (!current?.ready || current.fields.length === 0) return;
+  const shards = current.shards;
+  const bytesDone = new Array<number>(shards.length).fill(0);
+  const stored: Extract<FieldsMessage, { type: "fieldsStored" }>[] = [];
+  const started = performance.now();
+  let lastReport = 0;
+  let failed = false;
+  const stillCurrent = () => session === current && !failed;
+
+  shards.forEach((shard, i) => {
+    shard.onFields = (message) => {
+      if (!stillCurrent()) return;
+      if (message.type === "fieldsProgress") {
+        bytesDone[i] = message.bytesDone;
+        const now = performance.now();
+        if (now - lastReport < PROGRESS_EVERY_MS) return;
+        lastReport = now;
+        const done = bytesDone.reduce((sum, b) => sum + b, 0);
+        send({ type: "fieldsProgress", openId, bytesDone: done, bytesTotal: current.bytes });
+      } else if (message.type === "fieldsFailed") {
+        failed = true;
+        send({ type: "fieldsFailed", openId, message: `Shard ${i + 1}: ${message.message}` });
+      } else {
+        stored[i] = message;
+        if (stored.filter(Boolean).length < shards.length) return;
+        send({
+          type: "fieldsReady",
+          openId,
+          ready: {
+            fields: current.fields.map((field, f) => ({
+              ...field,
+              // Widening only ever raises the code (small number 2 to number 3).
+              kind: Math.max(field.kind, ...stored.map((s) => s.storedKinds[f] ?? field.kind)),
+              missing: stored.reduce((sum, s) => sum + (s.missing[f] ?? 0), 0),
+            })),
+            fieldBytes: stored.reduce((sum, s) => sum + s.fieldBytes, 0),
+            wasmBytes: stored.reduce((sum, s) => sum + s.wasmBytes, 0),
+            fieldsMs: performance.now() - started,
+          },
+        });
+      }
+    };
+    const request: ShardRequest = { type: "storeFields" };
+    shard.worker.postMessage(request);
+  });
 }
 
 /** The fields worth keeping, chosen from the records in `records`. */
@@ -397,10 +459,13 @@ function indexSlices(
                 indexBytes: message.indexBytes,
                 wasmBytes: message.wasmBytes,
                 quotes: message.quotes,
-                fieldBytes: message.fieldBytes,
-                missing: message.missing,
-                storedKinds: message.storedKinds,
               });
+            } else if (
+              message.type === "fieldsProgress" ||
+              message.type === "fieldsStored" ||
+              message.type === "fieldsFailed"
+            ) {
+              shard.onFields?.(message);
             } else if (message.type === "rows") {
               shard.pending.get(message.reqId)?.resolve(message.rows);
               shard.pending.delete(message.reqId);

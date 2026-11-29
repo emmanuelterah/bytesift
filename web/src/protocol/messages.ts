@@ -58,13 +58,8 @@ export interface OpenedInfo {
   format: Format;
   /** Only for CSV; not counted as a record. */
   header?: string;
-  /**
-   * Fields kept in memory, with how many records lack each. A small-number
-   * field that met a bigger value is reported as a number.
-   */
-  fields: (FieldSpec & { missing: number })[];
-  /** Heap bytes of every shard's stored fields. */
-  fieldBytes: number;
+  /** Fields chosen to keep in memory; they fill in after opening. */
+  fields: FieldSpec[];
   rows: number;
   shards: number;
   /**
@@ -75,8 +70,23 @@ export interface OpenedInfo {
   indexMs: number;
   /** All shards' indexes. */
   indexBytes: number;
-  /** All shards' engine instances. */
+  /** All shards' engine instances, before fields are stored. */
   wasmBytes: number;
+}
+
+/** The kept fields, once every shard has stored them. */
+export interface FieldsReady {
+  /**
+   * With how many records lack each. A small-number field that met a bigger
+   * value is reported as a number.
+   */
+  fields: (FieldSpec & { missing: number })[];
+  /** Heap bytes of every shard's stored fields. */
+  fieldBytes: number;
+  /** All shards' engine instances, fields included. */
+  wasmBytes: number;
+  /** From the request to store them until the last shard finished. */
+  fieldsMs: number;
 }
 
 /** A reply carrying a request `id`, or progress. */
@@ -90,6 +100,10 @@ export type UiEvent =
       mbPerSec: number;
     }
   | { type: "opened"; id: number; info: OpenedInfo }
+  /** Field progress and results carry the `open` request's id as `openId`. */
+  | { type: "fieldsProgress"; openId: number; bytesDone: number; bytesTotal: number }
+  | { type: "fieldsReady"; openId: number; ready: FieldsReady }
+  | { type: "fieldsFailed"; openId: number; message: string }
   | { type: "rows"; id: number; from: number; rows: RowView[] }
   | { type: "error"; id: number; message: string; superseded?: boolean };
 
@@ -104,7 +118,7 @@ export type ShardRequest =
       module: WebAssembly.Module;
       file: File;
       format: Format;
-      /** Fields to store while indexing. */
+      /** Fields to store when asked, after indexing. */
       fields: FieldSpec[];
       /** Always a record start. */
       start: number;
@@ -112,7 +126,9 @@ export type ShardRequest =
       /** Measured from the start of the file. */
       averageRecordBytes: number;
     }
-  | { type: "rows"; reqId: number; localFrom: number; count: number };
+  | { type: "rows"; reqId: number; localFrom: number; count: number }
+  /** Read the range again and store the fields. Sent once, after indexing. */
+  | { type: "storeFields" };
 
 // ---------- shard -> coordinator ----------
 
@@ -127,11 +143,18 @@ export type ShardEvent =
       wasmBytes: number;
       /** CSV only, else 0; shows whether the next shard starts inside quotes. */
       quotes: number;
+    }
+  | { type: "fieldsProgress"; shard: number; bytesDone: number }
+  | {
+      type: "fieldsStored";
+      shard: number;
       fieldBytes: number;
+      wasmBytes: number;
       /** Per field, in order. */
       missing: number[];
       /** Per field, in order: the kind each ended up stored as. */
       storedKinds: number[];
     }
+  | { type: "fieldsFailed"; shard: number; message: string }
   | { type: "rows"; reqId: number; rows: ShardRow[] }
   | { type: "error"; shard: number; reqId?: number; message: string };

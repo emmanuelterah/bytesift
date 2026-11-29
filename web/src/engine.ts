@@ -4,10 +4,23 @@
  * worker directly.
  */
 import { createSignal } from "solid-js";
-import type { OpenedInfo, RowView, UiEvent, UiRequest } from "./protocol/messages";
+import type {
+  FieldsReady,
+  OpenedInfo,
+  RowView,
+  UiEvent,
+  UiRequest,
+} from "./protocol/messages";
 
 /** What the app is doing. */
 export type Phase = "idle" | "decompress" | "index" | "ready" | "error";
+
+/** Where the open file's kept fields are; they fill in after it opens. */
+export type FieldsState =
+  | { status: "none" }
+  | { status: "reading"; bytesDone: number; bytesTotal: number }
+  | { status: "ready"; ready: FieldsReady }
+  | { status: "failed"; message: string };
 
 /** A request awaiting the coordinator's reply. */
 interface Pending {
@@ -31,6 +44,7 @@ const [phase, setPhase] = createSignal<Phase>("idle");
 const [progress, setProgress] = createSignal({ bytesDone: 0, bytesTotal: 0, mbPerSec: 0 });
 const [info, setInfo] = createSignal<OpenedInfo | null>(null);
 const [error, setError] = createSignal<string | null>(null);
+const [fields, setFields] = createSignal<FieldsState>({ status: "none" });
 /** Bumped each time a file finishes opening, so caches know to reset. */
 const [generation, setGeneration] = createSignal(0);
 
@@ -56,6 +70,22 @@ worker.onmessage = (event: MessageEvent<UiEvent>) => {
       break;
     case "opened":
       settle(message.id, message.info);
+      break;
+    case "fieldsProgress":
+      if (message.openId !== latestOpenId) break;
+      setFields({
+        status: "reading",
+        bytesDone: message.bytesDone,
+        bytesTotal: message.bytesTotal,
+      });
+      break;
+    case "fieldsReady":
+      if (message.openId === latestOpenId) setFields({ status: "ready", ready: message.ready });
+      break;
+    case "fieldsFailed":
+      if (message.openId === latestOpenId) {
+        setFields({ status: "failed", message: message.message });
+      }
       break;
     case "rows":
       settle(message.id, message.rows);
@@ -101,6 +131,7 @@ export async function openFile(file: File): Promise<void> {
   latestOpenId = id;
   setError(null);
   setInfo(null);
+  setFields({ status: "none" });
   setPhase("index");
   setProgress({ bytesDone: 0, bytesTotal: file.size, mbPerSec: 0 });
   // Keep unpacked copies when space runs low. Only the page can ask; a refusal
@@ -110,6 +141,10 @@ export async function openFile(file: File): Promise<void> {
     const opened = await send<OpenedInfo>({ type: "open", file }, id);
     if (id !== latestOpenId) return;
     setInfo(opened);
+    // Progress messages may already have arrived; only start the count if not.
+    if (opened.fields.length > 0 && fields().status === "none") {
+      setFields({ status: "reading", bytesDone: 0, bytesTotal: opened.size });
+    }
     setGeneration((g) => g + 1);
     setPhase("ready");
   } catch (err) {
@@ -125,4 +160,4 @@ export function fetchRows(from: number, count: number): Promise<RowView[]> {
 }
 
 /** Read-only state for the screen. */
-export const engine = { phase, progress, info, error, generation };
+export const engine = { phase, progress, info, error, generation, fields };

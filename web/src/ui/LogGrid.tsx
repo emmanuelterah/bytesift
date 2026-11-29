@@ -26,6 +26,12 @@ const MAX_CACHED_PAGES = 50;
 interface PageCache {
   /** See `engine.generation`. */
   generation: number;
+  /**
+   * Whether the pages were fetched after the kept fields were ready. Pages
+   * fetched before hold blanks for them, so they are dropped when the fields
+   * arrive.
+   */
+  withFields: boolean;
   pages: Map<number, RowView[]>;
 }
 
@@ -41,7 +47,12 @@ export default function LogGrid() {
   let track!: HTMLDivElement;
   const [height, setHeight] = createSignal(600);
   const [topRow, setTopRow] = createSignal(0);
-  const [cache, setCache] = createSignal<PageCache>({ generation: -1, pages: new Map() });
+  const [cache, setCache] = createSignal<PageCache>({
+    generation: -1,
+    withFields: false,
+    pages: new Map(),
+  });
+  const fieldsReady = () => engine.fields().status === "ready";
   // Replaced on every open, so a fetch for an older file can never clear an
   // entry belonging to a newer one.
   let inFlight = new Set<number>();
@@ -55,17 +66,26 @@ export default function LogGrid() {
 
   createEffect(
     on(engine.generation, (generation) => {
-      setCache({ generation, pages: new Map() });
+      setCache({ generation, withFields: fieldsReady(), pages: new Map() });
       inFlight = new Set();
       setLoadError(null);
       setTopRow(0);
     }),
   );
 
+  // Fetch again once the fields are ready, keeping the scroll position.
+  createEffect(
+    on(fieldsReady, (ready) => {
+      if (!ready) return;
+      setCache((latest) => ({ generation: latest.generation, withFields: true, pages: new Map() }));
+      inFlight = new Set();
+    }),
+  );
+
   // Plus one page either side of the view.
   createEffect(() => {
     if (totalRows() === 0) return;
-    const { generation, pages } = cache();
+    const { generation, withFields, pages } = cache();
     const fetching = inFlight;
     const firstPage = Math.floor(firstShown() / PAGE_SIZE);
     const lastPage = Math.floor((firstShown() + visibleRows()) / PAGE_SIZE);
@@ -77,10 +97,11 @@ export default function LogGrid() {
         .then((rows) =>
           // Into the latest cache: other pages may have arrived meanwhile.
           setCache((latest) => {
-            if (latest.generation !== generation) return latest; // An older file.
+            // An older file, or fetched before the fields were ready.
+            if (latest.generation !== generation || latest.withFields !== withFields) return latest;
             const merged = new Map(latest.pages).set(page, rows);
             dropFarPages(merged, Math.floor(firstShown() / PAGE_SIZE));
-            return { generation, pages: merged };
+            return { generation, withFields, pages: merged };
           }),
         )
         .catch((err: unknown) => {

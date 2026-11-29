@@ -28,8 +28,11 @@ const PROGRESS_EVERY_MS = 100;
 interface ShardState {
   id: number;
   index: Shard;
+  /** Its size is the memory reserved, which grows as fields are stored. */
+  memory: WebAssembly.Memory;
   file: File;
   format: Format;
+  start: number;
   end: number;
   averageRecordBytes: number;
 }
@@ -45,6 +48,8 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
   try {
     if (request.type === "init") {
       await indexRange(request);
+    } else if (request.type === "storeFields") {
+      await storeFields();
     } else {
       const rows = await readRows(request);
       send({ type: "rows", reqId: request.reqId, rows: withFields(rows, request.localFrom) });
@@ -59,14 +64,7 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
   }
 };
 
-/**
- * Indexes the whole range as one stream. Throws if the bytes received don't
- * match the range, which means the file changed.
- *
- * A stream measured faster than fixed 4 MB slices in Chrome and Edge (see
- * benchmarks/results). Its pieces are about 64 KB in Chrome and Firefox and
- * 512 KB in Safari's engine, so little memory is in flight.
- */
+/** The first pass: indexes the whole range, so rows can be shown. */
 async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Promise<void> {
   const engine = await startEngine(request.module);
   const estimatedRecords = Math.ceil((request.end - request.start) / request.averageRecordBytes);
@@ -82,46 +80,93 @@ async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Pro
   state = {
     id: request.shard,
     index,
+    memory: engine.memory,
     file: request.file,
     format: request.format,
+    start: request.start,
     end: request.end,
     averageRecordBytes: request.averageRecordBytes,
   };
+  const shard = request.shard;
+  await streamRange(
+    (chunk) => index.push(chunk),
+    (bytesDone) => send({ type: "progress", shard, bytesDone }),
+  );
+  index.finish();
+  send({
+    type: "indexed",
+    shard,
+    records: index.recordCount(),
+    indexBytes: index.indexBytes(),
+    wasmBytes: engine.memory.buffer.byteLength,
+    quotes: index.quoteCount(),
+  });
+}
 
-  const expected = request.end - request.start;
-  const reader = request.file.slice(request.start, request.end).stream().getReader();
+/**
+ * The second pass: reads the range again and stores the kept fields. Row
+ * requests are answered between chunks, so scrolling keeps working. Failures
+ * are reported as `fieldsFailed`, leaving the rows usable.
+ */
+async function storeFields(): Promise<void> {
+  if (!state) throw new Error("This shard has not been given a file yet.");
+  const { id: shard, index, memory } = state;
+  try {
+    await streamRange(
+      (chunk) => index.pushFields(chunk),
+      (bytesDone) => send({ type: "fieldsProgress", shard, bytesDone }),
+    );
+    index.finishFields();
+    send({
+      type: "fieldsStored",
+      shard,
+      fieldBytes: index.fieldBytes(),
+      wasmBytes: memory.buffer.byteLength,
+      missing: Array.from(index.missingCounts()),
+      storedKinds: Array.from(index.storedKinds()),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    send({ type: "fieldsFailed", shard, message });
+  }
+}
+
+/**
+ * Streams this shard's range into `take`, reporting bytes read to `progress`
+ * every so often and at the end. Throws if the bytes read don't match the
+ * range, which means the file changed.
+ *
+ * A stream measured faster than fixed 4 MB slices in Chrome and Edge (see
+ * benchmarks/results). Its pieces are about 64 KB in Chrome and Firefox and
+ * 512 KB in Safari's engine, so little memory is in flight.
+ */
+async function streamRange(
+  take: (chunk: Uint8Array) => void,
+  progress: (bytesDone: number) => void,
+): Promise<void> {
+  if (!state) throw new Error("This shard has not been given a file yet.");
+  const { file, start, end } = state;
+  const reader = file.slice(start, end).stream().getReader();
   let bytesDone = 0;
   let lastReport = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    index.push(value);
+    take(value);
     bytesDone += value.length;
     const now = performance.now();
     if (now - lastReport > PROGRESS_EVERY_MS) {
       lastReport = now;
-      send({ type: "progress", shard: request.shard, bytesDone });
+      progress(bytesDone);
     }
   }
-  if (bytesDone !== expected) {
+  if (bytesDone !== end - start) {
     throw new Error(
-      `Read ${bytesDone} of ${expected} bytes. The file changed while it was being read; ` +
+      `Read ${bytesDone} of ${end - start} bytes. The file changed while it was being read; ` +
         "open it again.",
     );
   }
-  send({ type: "progress", shard: request.shard, bytesDone });
-  index.finish();
-  send({
-    type: "indexed",
-    shard: request.shard,
-    records: index.recordCount(),
-    indexBytes: index.indexBytes(),
-    wasmBytes: engine.memory.buffer.byteLength,
-    quotes: index.quoteCount(),
-    fieldBytes: index.fieldBytes(),
-    missing: Array.from(index.missingCounts()),
-    storedKinds: Array.from(index.storedKinds()),
-  });
+  progress(bytesDone);
 }
 
 /**

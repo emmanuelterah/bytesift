@@ -11,13 +11,20 @@ use bytesift_core::{
 };
 use wasm_bindgen::prelude::*;
 
-/// One shard worker's index and stored fields: being built, then finished.
+/// One shard worker's index and stored fields. The index is built first, so
+/// rows can be shown; the fields are filled in a second pass over the same
+/// range.
 #[wasm_bindgen]
 pub struct Shard {
+    start: u64,
+    rule: RecordRule,
     indexer: Option<RecordIndexer>,
     index: Option<SparseIndex>,
     /// `None` when no fields are kept.
     store: Option<ColumnStore>,
+    /// Finds records for the store during the second pass.
+    filler: Option<RecordIndexer>,
+    fields_done: bool,
 }
 
 #[wasm_bindgen]
@@ -49,29 +56,29 @@ impl Shard {
             let column = usize::try_from(column).ok();
             specs.push(FieldSpec { name, column, kind });
         }
+        let rule = RecordRule::for_format(format_parsed);
         let store = (!specs.is_empty()).then(|| ColumnStore::new(&specs, format_parsed));
         Ok(Shard {
+            start: start as u64,
+            rule,
             indexer: Some(RecordIndexer::with_estimated_records(
                 start as u64,
-                RecordRule::for_format(format_parsed),
+                rule,
                 estimated_records as u64,
             )),
             index: None,
             store,
+            filler: None,
+            fields_done: false,
         })
     }
 
-    /// Indexes the next chunk and stores its records' fields. Throws once
-    /// finished.
+    /// Indexes the next chunk. Throws once finished.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), JsError> {
-        let indexer = self
-            .indexer
+        self.indexer
             .as_mut()
-            .ok_or_else(|| JsError::new("this shard's index is already finished"))?;
-        match &mut self.store {
-            Some(store) => indexer.push_visiting(chunk, &mut |record| store.push(record)),
-            None => indexer.push(chunk),
-        }
+            .ok_or_else(|| JsError::new("this shard's index is already finished"))?
+            .push(chunk);
         Ok(())
     }
 
@@ -81,15 +88,55 @@ impl Shard {
             .indexer
             .take()
             .ok_or_else(|| JsError::new("this shard's index is already finished"))?;
-        self.index = Some(match &mut self.store {
-            Some(store) => indexer.finish_visiting(&mut |record| store.push(record)),
-            None => indexer.finish(),
-        });
+        self.index = Some(indexer.finish());
+        Ok(())
+    }
+
+    /// Stores the fields of the records in the next chunk of the second pass,
+    /// which must cover the same range as the first, from its start. Throws
+    /// before the index is finished, after the fields are, or if no fields are
+    /// kept.
+    #[wasm_bindgen(js_name = pushFields)]
+    pub fn push_fields(&mut self, chunk: &[u8]) -> Result<(), JsError> {
+        if self.index.is_none() || self.fields_done {
+            return Err(JsError::new("fields are stored after indexing, once"));
+        }
+        let store = self
+            .store
+            .as_mut()
+            .ok_or_else(|| JsError::new("no fields are kept"))?;
+        let filler = self
+            .filler
+            .get_or_insert_with(|| RecordIndexer::new(self.start, self.rule));
+        filler.push_visiting(chunk, &mut |record| store.push(record));
+        Ok(())
+    }
+
+    /// Completes the second pass. Throws if it found a different number of
+    /// records than the index, which means the file changed in between.
+    #[wasm_bindgen(js_name = finishFields)]
+    pub fn finish_fields(&mut self) -> Result<(), JsError> {
+        let store = self
+            .store
+            .as_mut()
+            .ok_or_else(|| JsError::new("no fields are kept"))?;
+        let filler = self
+            .filler
+            .take()
+            .unwrap_or_else(|| RecordIndexer::new(self.start, self.rule));
+        filler.finish_visiting(&mut |record| store.push(record));
+        let expected = self.index.as_ref().map_or(0, |i| i.records);
+        if store.rows() as u64 != expected {
+            return Err(JsError::new(
+                "the file changed between indexing and reading fields; open it again",
+            ));
+        }
+        self.fields_done = true;
         Ok(())
     }
 
     /// The stored fields of `count` rows from shard-local `from`, row by row:
-    /// one string per kept field, or null where it is missing.
+    /// one string per kept field, or null where it is missing or not read yet.
     pub fn cells(&self, from: f64, count: f64) -> Vec<JsValue> {
         let Some(store) = &self.store else {
             return Vec::new();
