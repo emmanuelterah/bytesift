@@ -8,6 +8,8 @@
 //! - `bytesift columns <file> [n]`: choose fields to keep, store them, and
 //!   report memory and speed; with `n`, print record `n`'s stored values
 //! - `bytesift sniff <file>`: print the detected format
+//! - `bytesift check <search>`: print a search's standard form, or point at its
+//!   mistake
 //!
 //! Files are read 4 MB at a time, as in the browser, so the two can be timed
 //! against each other.
@@ -16,7 +18,7 @@ use bytesift_core::csv::header_end;
 use bytesift_core::schema::choose_fields_in_sample;
 use bytesift_core::{
     find_records, format_timestamp, record_fields, sniff, ColumnStore, CsvHeader, FieldError,
-    Format, Key, Kind, RecordIndexer, RecordRule, SparseIndex,
+    Format, Key, Kind, Query, QueryError, RecordIndexer, RecordRule, SparseIndex,
 };
 use std::fmt;
 use std::fs::File;
@@ -30,7 +32,7 @@ const FIRST_WINDOW_BYTES: usize = 64 * 1024;
 const SNIFF_BYTES: u64 = 1024 * 1024;
 const USAGE: &str = "usage:\n  bytesift index <file>\n  bytesift row <file> <n>\n  \
                      bytesift fields <file> <n>\n  bytesift columns <file> [n]\n  \
-                     bytesift sniff <file>";
+                     bytesift sniff <file>\n  bytesift check <search>";
 /// Longer values are cut, so each field stays on one line.
 const SHOWN_VALUE_CHARS: usize = 100;
 
@@ -50,6 +52,10 @@ enum CliError {
         row: u64,
         error: FieldError,
     },
+    BadSearch {
+        search: String,
+        error: QueryError,
+    },
 }
 
 impl fmt::Display for CliError {
@@ -67,6 +73,16 @@ impl fmt::Display for CliError {
             }
             CliError::BadRecord { row, error } => {
                 write!(f, "row {row} stops making sense at {error}")
+            }
+            CliError::BadSearch { search, error } => {
+                let before = search
+                    .get(..error.span.start)
+                    .map_or(0, |t| t.chars().count());
+                let under = search
+                    .get(error.span.clone())
+                    .map_or(0, |t| t.chars().count());
+                let marks = "^".repeat(under.max(1));
+                write!(f, "{error}\n  {search}\n  {}{marks}", " ".repeat(before))
             }
         }
     }
@@ -102,6 +118,7 @@ fn main() -> ExitCode {
             .map_err(|_| CliError::Usage(format!("row number must be 0 or more, got {n}")))
             .and_then(|row| cmd_columns(path, Some(row))),
         ["sniff", path] => cmd_sniff(path),
+        ["check", search] => cmd_check(search),
         _ => Err(CliError::Usage("unknown command".to_string())),
     };
     match result {
@@ -378,6 +395,18 @@ fn read_record(path: &str, indexed: &Indexed, row: u64) -> Result<Vec<u8>, CliEr
 }
 
 /// Prints the detected format.
+/// Prints the standard form of `search`, or nothing if it is blank.
+fn cmd_check(search: &str) -> Result<(), CliError> {
+    let query = Query::parse(search).map_err(|error| CliError::BadSearch {
+        search: search.to_string(),
+        error,
+    })?;
+    let line = query.map_or_else(String::new, |q| format!("{}\n", q.standard()));
+    io::stdout()
+        .write_all(line.as_bytes())
+        .map_err(io_context("could not write output"))
+}
+
 fn cmd_sniff(path: &str) -> Result<(), CliError> {
     let line = format!("{}\n", sniff(&read_sample(path)?).as_str());
     io::stdout()

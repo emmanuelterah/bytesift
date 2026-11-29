@@ -6,8 +6,8 @@
 
 use bytesift_core::schema::{chosen_specs, survey_sample, Candidate};
 use bytesift_core::{
-    self as core, csv, ColumnStore, CsvHeader, FieldSpec, Format, RecordIndexer, RecordRule, Scan,
-    SparseIndex, StoredKind,
+    self as core, csv, ColumnStore, CsvHeader, FieldSpec, Format, Query, RecordIndexer, RecordRule,
+    Scan, SparseIndex, StoredKind,
 };
 use wasm_bindgen::prelude::*;
 
@@ -421,4 +421,75 @@ pub fn sniff_format(sample: &[u8]) -> String {
 #[wasm_bindgen(js_name = isGzip)]
 pub fn is_gzip(head: &[u8]) -> bool {
     core::is_gzip(head)
+}
+
+/// A search as `Query::parse` read it: blank, its standard form, or its
+/// mistake. Places in the text are UTF-16 code units, as JavaScript counts.
+#[wasm_bindgen]
+pub struct SearchCheck {
+    /// `Ok(None)` for a blank search.
+    result: Result<Option<String>, String>,
+    start: u32,
+    end: u32,
+}
+
+#[wasm_bindgen]
+impl SearchCheck {
+    /// True if the search was blank, meaning no search.
+    #[wasm_bindgen(js_name = isBlank)]
+    pub fn is_blank(&self) -> bool {
+        matches!(self.result, Ok(None))
+    }
+
+    /// True if the search was read.
+    #[wasm_bindgen(js_name = isOk)]
+    pub fn is_ok(&self) -> bool {
+        self.result.is_ok()
+    }
+
+    /// The standard form; empty if blank or not read.
+    pub fn standard(&self) -> String {
+        match &self.result {
+            Ok(Some(text)) => text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// What is wrong; empty if the search was read.
+    pub fn message(&self) -> String {
+        self.result.as_ref().err().cloned().unwrap_or_default()
+    }
+
+    /// Where the mistake starts; 0 if there is none.
+    pub fn start(&self) -> u32 {
+        self.start
+    }
+
+    /// Where the mistake ends, past its last unit; 0 if there is none.
+    pub fn end(&self) -> u32 {
+        self.end
+    }
+}
+
+/// Reads a search as typed in the search bar. See `Query::parse`.
+#[wasm_bindgen(js_name = checkSearch)]
+pub fn check_search(text: &str) -> SearchCheck {
+    let utf16 = |byte: usize| {
+        let units = text
+            .get(..byte)
+            .map_or(0, |before| before.encode_utf16().count());
+        u32::try_from(units).unwrap_or(u32::MAX)
+    };
+    match Query::parse(text) {
+        Ok(query) => SearchCheck {
+            result: Ok(query.map(|q| q.standard().to_string())),
+            start: 0,
+            end: 0,
+        },
+        Err(e) => SearchCheck {
+            result: Err(e.to_string()),
+            start: utf16(e.span.start),
+            end: utf16(e.span.end),
+        },
+    }
 }
