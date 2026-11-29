@@ -615,12 +615,16 @@ check that the shortcut never turns away a matching record.
 Each shard sends back its set of matching lines, how many there were, and how
 many fell into each time bucket for the histogram.
 
-The coordinator keeps each shard's results separately and works out, for any
-position in the results, which shard and which line it is, so it never has to
-merge millions of line numbers. It remembers the last eight searches, so
-narrowing a search ("…and also `status == 502`") only looks through the
-previous results. A new search cancels the one still running: shards pause
-briefly every few milliseconds to check whether they've been told to stop.
+Each shard keeps its own matches, one bit per row, and the coordinator works
+out, for any position in the results, which shard and which line it is, by
+counting the matches of the shards before it. So it never has to merge
+millions of line numbers. Coordinator and shards remember the last eight
+searches. Running one of them again shows its results at once, and narrowing
+one ("…and also `status == 502`") only looks through its matches: a search
+narrows another when it has all of that one's AND-ed conditions. A new
+search replaces the one still running. Each shard checks whether a newer
+search has started before every read, and stops if one has, while still
+answering requests for rows in between.
 
 The exact grammar is in the appendix at the end.
 
@@ -697,7 +701,19 @@ stretches: `status >= 500 AND trace_id CONTAINS "a1"` checks 29,185 records
 but reads 466 MB, because only every 64th record's position is saved.
 
 `bytesift-cli search` checks records on every core, each thread reading its
-own share of the stretches, the way shards will in the browser.
+own share of the stretches, the way shards do in the browser.
+
+A stretch of 64 records is usually a few kilobytes, but a crafted file can
+make one gigabytes long. A shard reads a stretch over 16 MB as a stream
+instead, record by record, and checks a record longer than 1 MB on its first
+1 MB, the same limit storing fields has. Matches in such a stretch are shown
+the way any row is, cut short past 16 KB.
+
+In the browser, on the two-core test machine, a 120 MB file of 700,000
+records searches in about the same time in Chromium, Firefox and WebKit:
+`status >= 500 AND latency_ms > 1200` in 0.01 s, settled from memory;
+`"connection reset"` in 0.2 to 0.3 s; and `trace_id =~ "^ab"`, whose field
+isn't kept, in 0.3 to 0.4 s.
 
 ## How the parts talk to each other
 
@@ -709,7 +725,7 @@ coordinator is the only thing that talks to shards. Each request carries a
 number, and the reply carries the same number back.
 
 `web/src/protocol/messages.ts` holds the messages that exist so far. The full
-set I'm working towards is below.
+set I'm working towards is below; the search messages are already built.
 
 From the page to the coordinator:
 
@@ -717,9 +733,9 @@ From the page to the coordinator:
 type UiRequest =
   | { id: number; type: "open"; file: File; format?: Format }
   | { id: number; type: "setFields"; kept: number[] }   // indexes into the opened file's candidates
-  | { id: number; type: "query"; text: string }            // a newer search cancels an older one
-  | { id: number; type: "rows"; queryId: number | null; from: number; count: number }
-  | { id: number; type: "histogram"; queryId: number | null; buckets: number }
+  | { id: number; type: "search"; text: string }           // a newer search replaces an older one
+  | { id: number; type: "rows"; from: number; count: number; search?: number }
+  | { id: number; type: "histogram"; search: number | null; buckets: number }
   | { id: number; type: "record"; row: number }            // one full record, for the details panel
   | { id: number; type: "close" };
 ```
@@ -733,8 +749,12 @@ type UiEvent =
   | { type: "fieldsProgress"; openId: number; bytesDone: number; bytesTotal: number }
   | { type: "fieldsReady"; openId: number; ready: FieldsReady }   // missing counts, memory, time
   | { type: "fieldsFailed"; openId: number; message: string }
-  | { type: "queryDone"; id: number; matches: number; elapsedMs: number; plan: PlanSummary }
-  | { type: "queryError"; id: number; message: string; span: [number, number] }
+  | { type: "searchStarted"; id: number; run: number; standard: string }
+  | { type: "searchCleared"; id: number }                      // the search was blank
+  | { type: "searchMistake"; id: number; message: string; start: number; end: number }
+  | { type: "searchProgress"; run: number; bytesDone: number; bytesTotal: number }
+  | { type: "searchDone"; run: number; result: SearchResult }  // matches, settled, read, time
+  | { type: "searchFailed"; run: number; message: string }
   | { type: "rows"; id: number; from: number; rows: RowView[] }  // RowView = { row, text, truncated }
   | { type: "histogram"; id: number; bucketMs: number; counts: Uint32Array; errors: Uint32Array }
   | { type: "telemetry"; wasmBytes: number; shards: number; cacheHits: number };
@@ -747,18 +767,23 @@ type ShardRequest =
   | { type: "init"; shard: number; module: WebAssembly.Module; file: File;
       start: number; end: number; averageRecordBytes: number; format: Format;
       fields: FieldSpec[] }
-  | { type: "query"; queryId: number; standard: string }  // the search, already checked by the coordinator
-  | { type: "rows"; queryId: number | null; localRows: Uint32Array }
+  | { type: "search"; run: number; standard: string; header: string | null;
+      timestamp: string | null; within: number | null; keep: number[] }
+  | { type: "stopSearch"; keep: number[] }
+  | { type: "rows"; reqId: number; localFrom: number; count: number; search?: number }
   | { type: "storeFields" }   // the second pass, sent once indexing is done
-  | { type: "histogram"; queryId: number | null; t0: number; bucketMs: number; buckets: number };
+  | { type: "histogram"; search: number | null; t0: number; bucketMs: number; buckets: number };
 
 type ShardEvent =
   | { type: "indexed"; shard: number; records: number; quotes: number }
   | { type: "fieldsProgress"; shard: number; bytesDone: number }
   | { type: "fieldsStored"; shard: number; fieldBytes: number; missing: number[];
       storedKinds: number[] }
-  | { type: "queryDone"; queryId: number; matches: number; bitmap: ArrayBuffer }
-  | { type: "rows"; rows: RowView[] }
+  | { type: "searchProgress"; shard: number; run: number; bytesDone: number; bytesTotal: number }
+  | { type: "searchDone"; shard: number; run: number; matches: number; certain: number;
+      checked: number; bytesRead: number }
+  | { type: "searchFailed"; shard: number; run: number; message: string }
+  | { type: "rows"; reqId: number; rows: ShardRow[]; localRows: number[] }
   | { type: "histogram"; counts: Uint32Array; errors: Uint32Array };
 ```
 
@@ -801,10 +826,10 @@ able to jump straight to a time (M3) or a line number.
 
 | Part | What it does |
 | --- | --- |
-| Search bar (M3) | Where searches are typed. Underlines mistakes, suggests field names and values, remembers past searches |
-| Stats bar | File size, line count, indexing speed, search time, number of matches, memory used, and the network-request counter |
+| Search bar | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from the log view. A mistake is underlined under the exact word, with the reason below. A line below says how a search is going, or what it found, how much memory settled and how much was read |
+| Stats bar | File size, line count, indexing speed, memory used, and the network-request counter |
 | Histogram (M3) | Lines over time, with errors shown on top. Drag across it to search a time range |
-| Log view | The scrolling list of lines, with line numbers and a coloured bar per log level |
+| Log view | The scrolling list of lines, with line numbers and a coloured bar per log level. After a search, only the matches, each with its line number in the file |
 | Record details | The selected record in full, with its real line breaks, and its kept fields. In M3, a tree or table where clicking a value adds it to the search |
 | Field picker | Every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Pick up to eight |
 | Speed test panel (M4) | Runs the benchmarks in your own browser |

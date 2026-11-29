@@ -17,8 +17,9 @@ parts it needs, when it needs them.
 > time in Chrome and Edge. I'm now on the third milestone, searching:
 > searches can be read and checked, with mistakes pointed out word by word,
 > answered from the fields kept in memory in milliseconds, and the rest found
-> in the raw text at gigabytes a second, regular expressions included. For
-> now they run from the command line; the search bar comes next.
+> in the raw text at gigabytes a second, regular expressions included. The
+> search bar runs them on every core, underlines mistakes, and scrolls
+> through the matches; a histogram of matches over time comes next.
 > I've written up the full design in `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
@@ -27,8 +28,9 @@ When you open a file, bytesift splits it into one slice per CPU core and hands
 each slice to its own background worker. Each worker runs the same engine,
 written in Rust and compiled to WebAssembly, and builds a small index of where
 its lines start. For an 8-million-line file, that index is about 1 MB.
-Nothing else is kept in memory: when you scroll, bytesift reads just those
-lines from disk.
+Besides the index, only up to eight of the most useful fields are kept in
+memory, compactly, so searches on them are answered without reading the
+file. When you scroll, bytesift reads just the lines on screen from disk.
 
 ```text
 The page (what you see)
@@ -122,9 +124,9 @@ and Safari 16.4 or later, and only uses features all four support.
    measured scrolling smoothly in Chrome and Edge. Firefox and Safari are
    still to be measured on real machines.
 3. **Searching** (in progress). Reading searches, answering them from memory,
-   and quick text search with regular expressions are done. Still to come:
-   searching in the browser's shards with the search bar, result sets, and a
-   histogram of matches over time.
+   quick text search with regular expressions, and the search bar with
+   result sets are done. Still to come: a histogram of matches over time, and
+   checking every answer against a plain TypeScript version.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
    test, saved indexes, and automated tests in all three browser engines.
 
