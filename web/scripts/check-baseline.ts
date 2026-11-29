@@ -1,0 +1,350 @@
+/**
+ * The Milestone 3 gate: bytesift must give the same answers as the plain
+ * TypeScript baseline on every test file.
+ *
+ * Makes the test files (generated JSON lines, CSV and logfmt, and an awkward
+ * file of each format, made here), runs every search through bytesift's
+ * command-line tool and through the baseline, and compares every matching
+ * row. Searches that aren't valid must be refused by both. Exits with 1 if
+ * any answer differs.
+ *
+ * Run from `web/`: `npm run check-baseline`, or `npm run check-baseline -- awkward`
+ * for only the files whose names contain `awkward`. A search must fit on one
+ * line, since the command-line tool reads them one per line.
+ */
+
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { openFile, searchRows, SearchMistake, type Format } from "../src/baseline/index";
+
+const ROOT = resolve(process.cwd(), "..");
+const DIR = join(tmpdir(), "bytesift-gate");
+const BIN = join(ROOT, "target", "release");
+const exe = process.platform === "win32" ? ".exe" : "";
+/** Size of each generated file. */
+const GENERATED_MB = "20";
+/** Random searches added to each file's own list. */
+const RANDOM_SEARCHES = 120;
+
+/** A small seeded generator, so every run makes the same files and searches. */
+function random(seed: number) {
+  let s = seed >>> 0;
+  const next = () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const below = (n: number) => Math.floor(next() * n);
+  const pick = <T>(items: readonly T[]): T => items[below(items.length)]!;
+  return { next, below, pick };
+}
+
+type Rng = ReturnType<typeof random>;
+
+/** Searches built from `atoms`, joined by AND, OR and NOT. */
+function combine(rng: Rng, atoms: string[], count: number): string[] {
+  const one = (depth: number): string => {
+    if (depth === 0 || rng.below(3) === 0) {
+      const atom = rng.pick(atoms);
+      return rng.below(4) === 0 ? `NOT ${atom}` : atom;
+    }
+    const parts = Array.from({ length: 2 + rng.below(2) }, () => one(depth - 1));
+    const joined = parts.join(rng.below(2) === 0 ? " AND " : " OR ");
+    return rng.below(4) === 0 ? `NOT (${joined})` : `(${joined})`;
+  };
+  return Array.from({ length: count }, () => one(3));
+}
+
+/** Conditions on the generated files' fields; `msg` is logfmt's message. */
+function generatedAtoms(message: string): string[] {
+  return [
+    "status >= 500", "status == 200", "status != 201", "status IN (404, 502, 503)",
+    'status == "500"', 'status > "x"', 'status CONTAINS "0"', "status EXISTS",
+    'status =~ "^5\\d\\d$"', "latency_ms > 1200", "latency_ms <= 15", "latency_ms > 1.5s",
+    "latency_ms == true", 'level == "ERROR"', 'level != "INFO"', 'level IN ("WARN", "ERROR")',
+    'level == "error"', 'level ICONTAINS "err"', 'level > "INFO"', 'service == "auth"',
+    'service IN ("healthcheck", "probe")', 'service CONTAINS "gate"',
+    'service ICONTAINS "LEDGER"', 'service < "b"', 'path == "/healthz"',
+    'path CONTAINS "/api/v2/"', 'path =~ "^/api/v2/pay"', 'path !~ "health"',
+    `${message} CONTAINS "timeout"`, `${message} == "request completed"`,
+    `${message} =~ "(?i)CONNECTION (reset|refused)"`, '@ts >= "2026-11-28T09:00:00Z"',
+    '@ts < "2026-11-28T08:30:00Z"', 'ts > "2026-11-28T10:00:00Z"', 'ts == "junk"',
+    'ts != "junk"', "ts > 1795850000", 'trace_id CONTAINS "ab"',
+    'trace_id =~ "^[0-9a-f]{4}7"', "nothing EXISTS", "NOT nothing EXISTS", '"timeout"',
+    '"payments"', '"connection reset"', '"bad gateway"', "retry == true", "retry EXISTS",
+  ];
+}
+
+/** Searches every file must refuse, the engine and the baseline alike. */
+const INVALID = [
+  "status >> 500", '""', "x IN ()", "x IN (1,)", 'x =~ "("', '@ts > "yesterday"', "a..b == 1",
+  "level == ERROR", "(a == 1", "a == 1 OR", 'x CONTAINS ""', "latency > 12xs", "== 5",
+  'x =~ "\\p{Greek}"', "cats NOT IN (1)", '"status" == 500', `${"(".repeat(65)}a${")".repeat(65)}`,
+];
+
+/** An awkward JSON line for row `r`. */
+function awkwardJson(r: number, rng: Rng): string {
+  const base = Date.UTC(2026, 10, 28) + r * 1000;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const ts = rng.pick([
+    `"${iso(base)}"`, `"${iso(base).replace("Z", "+03:00")}"`, String(Math.floor(base / 1000)),
+    `"${base}"`, '"not a time"', "null", `"${iso(base + 40 * 86400000)}"`,
+    `"${iso(base).replace("T", " ").replace(".", ",").replace("Z", "")}"`,
+  ]);
+  const level = rng.pick(['"INFO"', '"info"', '"ERROR"', '"error"', "50", '"Warn"', '"weird"']);
+  const n = rng.pick([
+    '"500"', "null", "1200.0001", "16777217", "-0.0", '"abc"', "1e3", "3.4e39", " 42 ",
+    String(rng.below(2000)), String(rng.below(2000)), '"  7 "', "0.1",
+  ]);
+  const text = rng.pick([
+    '"caf\\u00e9"', '"say \\"hi\\""', "500", "true", `"v${r % 300}"`, '"auth"', '"x\\ny"',
+    '"\\ud83d\\ude00 grin"', '"lone \\ud800 half"', '"café"', '"tab\\tand\\\\slash"',
+    '"connection reset"', '"\\u0063onnection reset"',
+  ]);
+  const fields = [
+    `"ts":${ts}`, `"level":${level}`, `"n":${n}`, `"text":${text}`,
+    `"http":{"status":${200 + rng.below(4) * 100},"m":"GET","in":{"x":[1,{"y":2}]}}`,
+    `"flag":${rng.pick(["true", "false", '"true"'])}`,
+  ];
+  if (rng.below(5) === 0) fields.push('"http.status":999');
+  if (rng.below(6) === 0) fields.unshift(`"n":${rng.below(5)}`);
+  if (rng.below(8) === 0) fields.push('"t\\u0065xt":"escaped key"');
+  if (rng.below(9) === 0) fields.splice(1 + rng.below(fields.length - 1), 1);
+  const line = `{${fields.join(", ")}}`;
+  switch (r % 61) {
+    case 0:
+      return line.slice(0, Math.floor(line.length / 2));
+    case 1:
+      return "a plain line, not JSON at all";
+    case 2:
+      return `${line} trailing`;
+    case 3:
+      return `${line}\r`;
+    case 4:
+      return "";
+    default:
+      return line;
+  }
+}
+
+/** An awkward logfmt record for row `r`. */
+function awkwardLogfmt(r: number, rng: Rng): string {
+  const iso = new Date(Date.UTC(2026, 10, 28) + r * 1000).toISOString();
+  const unix = Math.floor(Date.UTC(2026, 10, 28) / 1000) + r;
+  const parts = [rng.pick([`ts=${iso}`, `ts="${iso}"`, "ts=junk", `ts=${unix}`])];
+  parts.push(rng.pick(["level=info", "level=ERROR", 'level="warn"', "lvl=x", "level="]));
+  parts.push(rng.pick([
+    'msg="connection \\"reset\\" by peer"', 'msg="caf\\u00e9 closed"', "msg=timeout",
+    `msg="request ${rng.below(50)} done"`, 'msg="unclosed', "msg=a=b", 'msg=""',
+  ]));
+  if (rng.below(3) === 0) parts.push("debug");
+  if (rng.below(4) === 0) parts.push(`debug=${rng.pick(["true", "false", '"true"'])}`);
+  parts.push(`status=${rng.pick(["200", "404", "500", "503", '"500"', "abc"])}`);
+  if (rng.below(5) === 0) parts.push("status=999");
+  const line = parts.join(rng.pick([" ", "  ", "\t"]));
+  return r % 47 === 0 ? `${line}\r` : r % 53 === 0 ? "" : line;
+}
+
+/** An awkward CSV record for row `r`, after the header `AWKWARD_CSV_HEADER`. */
+const AWKWARD_CSV_HEADER = "ts,level,n,text,flag,ts";
+function awkwardCsv(r: number, rng: Rng): string {
+  const iso = new Date(Date.UTC(2026, 10, 28) + r * 1000).toISOString();
+  const cells = [
+    rng.pick([iso, `"${iso}"`, "junk", ""]),
+    rng.pick(["INFO", "error", '"WARN"', "50"]),
+    rng.pick(["500", '"500"', "1e3", "abc", "", " 12 "]),
+    rng.pick([
+      "plain", '"with, comma"', '"say ""hi"""', '"two\nlines"', '"café"', '""""',
+      '"connection reset"', 'a"b', "auth",
+    ]),
+    rng.pick(["true", "false", '"true"']),
+    "second ts",
+  ];
+  if (rng.below(10) === 0) cells.length = 3;
+  if (rng.below(12) === 0) cells.push("extra");
+  const line = cells.join(",");
+  return r % 41 === 0 ? `${line}\r` : line;
+}
+
+const AWKWARD_JSON_ATOMS = [
+  "n > 1200", "n >= 1200.0001", "n == 1200.0001", "n == 16777217", "n != 16777217", "n == 0",
+  "n == 500", 'n == "500"', "n < -1", "n > 1e38", 'n == "abc"', 'n != "abc"', 'n CONTAINS "5"',
+  "n EXISTS", "n == 42", 'n == "7"', "n == 0.1", 'level == "ERROR"', 'level == "error"',
+  "level == 50", 'level ICONTAINS "warn"', 'level != "INFO"', 'level > "a"', 'text == "café"',
+  'text == "say \\"hi\\""', "text == 500", "text == true", 'text CONTAINS "v1"',
+  'text ICONTAINS "AUTH"', 'text CONTAINS "x\\ny"', 'text CONTAINS "😀"', 'text CONTAINS "\\"',
+  'text =~ "^caf"', 'text =~ "é"', 'text =~ "x.y"', "text EXISTS", '@ts >= "2026-11-28T02:00:00Z"',
+  '@ts < "2026-11-28T00:10:00Z"', '@ts == "2026-11-28T00:00:05Z"', 'ts == "not a time"',
+  'ts != "not a time"', "ts > 1795824200", 'ts > "2026-11-28T03:00:00+03:00"', "ts EXISTS",
+  "http.status == 300", "http.status == 999", "`http.status` EXISTS", 'http.m == "GET"',
+  "http.in.x EXISTS", "http.in EXISTS", "flag == true", 'flag == "true"', "flag != false",
+  '"café"', '"say \\"hi"', '"connection reset"', '"plain line"', '"escaped key"',
+  'text =~ "(?i)^CONNECTION"', "missing EXISTS",
+];
+
+const AWKWARD_LOGFMT_ATOMS = [
+  "debug == true", 'debug == "true"', "debug != true", "debug EXISTS", "NOT debug EXISTS",
+  'msg CONTAINS "reset"', 'msg == "timeout"', 'msg =~ "^caf"', '"\\"reset\\""', '"café"',
+  '"timeout"', "status == 500", "status >= 500", 'status == "abc"', 'level == "warn"',
+  'level ICONTAINS "ERR"', 'level == ""', "level EXISTS", '@ts >= "2026-11-28T00:30:00Z"',
+  'ts == "junk"', 'msg == "a=b"', 'msg == ""', "msg EXISTS", '"unclosed"',
+];
+
+const AWKWARD_CSV_ATOMS = [
+  'text == "with, comma"', 'text == "say \\"hi\\""', 'text CONTAINS "lines"', 'text == "\\""',
+  'text == "café"', 'text == "a\\"b"', '"connection reset"', '"say \\"hi"', 'level == "WARN"',
+  "level == 50", 'level ICONTAINS "err"', "n == 500", "n == 1000", 'n == "abc"', "n == 12",
+  "n EXISTS", 'n == ""', "flag == true", '@ts >= "2026-11-28T03:00:00Z"', 'ts == "junk"',
+  "ts EXISTS", "extra EXISTS", '"extra"', '"second ts"',
+];
+
+/** Rows at the start of each awkward file written plainly, for detection. */
+const TAME_ROWS = 60;
+
+/** A plain record of each format, for the start of an awkward file. */
+const TAME: Partial<Record<Format, (r: number) => string>> = {
+  jsonl: (r) => `{"ts":"${new Date(Date.UTC(2026, 10, 28) + r * 1000).toISOString()}","n":${r}}`,
+  logfmt: (r) =>
+    `ts=${new Date(Date.UTC(2026, 10, 28) + r * 1000).toISOString()} level=info status=200`,
+  csv: (r) => `${new Date(Date.UTC(2026, 10, 28) + r * 1000).toISOString()},INFO,${r},plain,true,x`,
+};
+
+interface TestFile {
+  name: string;
+  path: string;
+  format: Format;
+  searches: string[];
+}
+
+function run(command: string, args: string[]): string {
+  return execFileSync(command, args, { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 30 });
+}
+
+function makeFiles(): TestFile[] {
+  mkdirSync(DIR, { recursive: true });
+  const files: TestFile[] = [];
+  const generated: [Format, string, number][] = [
+    ["jsonl", "message", 31],
+    ["csv", "message", 32],
+    ["logfmt", "msg", 33],
+  ];
+  for (const [format, message, seed] of generated) {
+    const path = join(DIR, `generated.${format}`);
+    run(join(BIN, `bytesift-gen${exe}`), [
+      "--size-mb", GENERATED_MB, "--seed", String(seed), "--format", format, "--out", path,
+    ]);
+    const atoms = generatedAtoms(message);
+    const searches = [...atoms, ...combine(random(seed), atoms, RANDOM_SEARCHES)];
+    files.push({ name: `generated ${format}`, path, format, searches });
+  }
+  const awkward: [Format, string, (r: number, rng: Rng) => string, string[], number][] = [
+    ["jsonl", "", awkwardJson, AWKWARD_JSON_ATOMS, 5 * 4096 + 123],
+    ["logfmt", "", awkwardLogfmt, AWKWARD_LOGFMT_ATOMS, 3 * 4096 + 7],
+    ["csv", `${AWKWARD_CSV_HEADER}\n`, awkwardCsv, AWKWARD_CSV_ATOMS, 3 * 4096 + 11],
+  ];
+  awkward.forEach(([format, header, line, atoms, rows], i) => {
+    const rng = random(1000 + i);
+    const tame = TAME[format]!;
+    // The first rows are plain, so the format is recognised from them.
+    const record = (r: number) => (r < TAME_ROWS ? tame(r) : line(r, rng));
+    const text = header + Array.from({ length: rows }, (_, r) => record(r)).join("\n") + "\n";
+    const path = join(DIR, `awkward.${format}`);
+    writeFileSync(path, text);
+    const searches = [...atoms, ...combine(random(2000 + i), atoms, RANDOM_SEARCHES)];
+    files.push({ name: `awkward ${format}`, path, format, searches });
+  });
+  return files;
+}
+
+/** bytesift's answer to each search: its rows, or `null` if it refused it. */
+function engineAnswers(file: TestFile, searches: string[]): {
+  timestamp: string | null;
+  answers: (number[] | null)[];
+} {
+  const list = join(DIR, "searches.txt");
+  writeFileSync(list, searches.join("\n") + "\n");
+  const lines = run(join(BIN, `bytesift${exe}`), ["rows", file.path, list]).trimEnd().split("\n");
+  const timestamp = lines.shift()!.replace(/^timestamp /, "");
+  const answers = lines.map((line) =>
+    line.startsWith("error ") ? null : line.split(" ").slice(1).map(Number),
+  );
+  return { timestamp: timestamp === "-" ? null : timestamp, answers };
+}
+
+function main(): void {
+  console.log("Building bytesift's command-line tool and sample generator…");
+  execFileSync("cargo", ["build", "--release", "-q", "-p", "bytesift-cli", "-p", "bytesift-gen"], {
+    cwd: ROOT,
+    stdio: "inherit",
+  });
+  const only = process.argv[2] ?? "";
+  const files = makeFiles().filter((f) => f.name.includes(only));
+  let failures = 0;
+  const table: string[] = [];
+  for (const file of files) {
+    const started = performance.now();
+    const searches = [...file.searches, ...INVALID];
+    if (searches.some((s) => s.includes("\n"))) throw new Error("A search spans two lines.");
+    const { timestamp, answers } = engineAnswers(file, searches);
+    const open = openFile(new Uint8Array(readFileSync(file.path)), file.format, timestamp);
+    let agreed = 0;
+    let matched = 0;
+    searches.forEach((search, i) => {
+      let mine: number[] | null;
+      try {
+        mine = searchRows(open, search);
+      } catch (err) {
+        if (!(err instanceof SearchMistake)) throw err;
+        mine = null;
+      }
+      const theirs = answers[i] ?? null;
+      const same =
+        (mine === null && theirs === null) ||
+        (mine !== null && theirs !== null && mine.length === theirs.length &&
+          mine.every((row, k) => row === theirs[k]));
+      if (same) {
+        agreed++;
+        matched += mine?.length ?? 0;
+        return;
+      }
+      failures++;
+      if (failures > 20) return;
+      console.log(`\nDIFFERENT on ${file.name}: ${search}`);
+      if (mine === null || theirs === null) {
+        console.log(`  baseline ${mine === null ? "refused it" : `matched ${mine.length}`}, ` +
+          `bytesift ${theirs === null ? "refused it" : `matched ${theirs.length}`}`);
+        return;
+      }
+      const only = (a: number[], b: number[]) => a.filter((r) => !b.includes(r)).slice(0, 3);
+      console.log(`  baseline matched ${mine.length}, bytesift ${theirs.length}`);
+      const extra = [
+        ["baseline", only(mine, theirs)],
+        ["bytesift", only(theirs, mine)],
+      ] as const;
+      for (const [who, rows] of extra) {
+        for (const row of rows) {
+          const text = new TextDecoder().decode(open.records[row]!.bytes).slice(0, 200);
+          console.log(`  only ${who}: row ${row}: ${JSON.stringify(text)}`);
+        }
+      }
+    });
+    const secs = ((performance.now() - started) / 1000).toFixed(1);
+    table.push(
+      `${file.name.padEnd(18)} ${String(open.records.length).padStart(9)} records  ` +
+        `${agreed}/${searches.length} searches agree  ` +
+        `${String(matched).padStart(10)} rows  ${secs} s`,
+    );
+  }
+  console.log(`\n${table.join("\n")}`);
+  if (failures > 0) {
+    console.log(`\n${failures} searches gave different answers.`);
+    process.exit(1);
+  }
+  console.log("\nEvery search gave the same answer on every file.");
+}
+
+main();
