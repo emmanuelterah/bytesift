@@ -1,51 +1,44 @@
 //! The bytesift engine on the command line, an adapter around `bytesift-core`.
 //!
 //! - `bytesift index <file>`: index a file and report records, time and speed
-//! - `bytesift row <file> <n>`: print record `n` (counting from 0)
+//! - `bytesift row <file> <n>`: print record `n` (counting from 0; a CSV header
+//!   is not a record)
 //! - `bytesift sniff <file>`: print the detected format
 //!
-//! Files are read 4 MB at a time, the same as in the browser, so the two can
-//! be timed against each other.
+//! Files are read 4 MB at a time, as in the browser, so the two can be timed
+//! against each other.
 
-use bytesift_core::{find_records, sniff, NewlineIndexer, SparseIndex};
+use bytesift_core::csv::header_end;
+use bytesift_core::{find_records, sniff, Format, RecordIndexer, RecordRule, SparseIndex};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
-/// Bytes read from the file at a time while indexing.
 const CHUNK_BYTES: usize = 4 * 1024 * 1024;
-/// First read size when fetching a record. Grows if the record is longer.
+/// Grows if the record is longer.
 const FIRST_WINDOW_BYTES: usize = 64 * 1024;
-/// Bytes read to detect the format.
 const SNIFF_BYTES: u64 = 1024 * 1024;
-/// How to call the program, shown when the arguments are wrong.
 const USAGE: &str = "usage:\n  bytesift index <file>\n  bytesift row <file> <n>\n  \
                      bytesift sniff <file>";
 
 /// Everything that can stop a command.
 enum CliError {
-    /// The command line could not be understood.
     Usage(String),
-    /// Reading or writing failed.
     Io {
         /// What was being read or written.
         what: String,
-        /// What went wrong.
         source: io::Error,
     },
-    /// The requested row is past the last record.
     RowOutOfRange {
-        /// The row that was asked for.
         row: u64,
-        /// How many records the file has.
         records: u64,
     },
 }
 
 impl fmt::Display for CliError {
-    /// Writes a one-line description of the error.
+    /// One line, except usage errors, which add the usage text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CliError::Usage(problem) => write!(f, "{problem}\n{USAGE}"),
@@ -61,14 +54,13 @@ impl fmt::Display for CliError {
     }
 }
 
-/// Returns a function that wraps an I/O error with a note on what was happening.
+/// Wraps an I/O error with what was being done.
 fn io_context(what: impl Into<String>) -> impl FnOnce(io::Error) -> CliError {
     let what = what.into();
     move |source| CliError::Io { what, source }
 }
 
-/// Runs the requested command and turns the outcome into an exit code.
-/// Errors are printed to standard error.
+/// Runs the command. Errors go to standard error; usage errors exit with 2.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args
@@ -98,17 +90,52 @@ fn main() -> ExitCode {
     }
 }
 
-/// Opens `path` for reading, naming the file in any error.
+/// The error names the file.
 fn open(path: &str) -> Result<File, CliError> {
     File::open(path).map_err(io_context(format!("could not open {path}")))
 }
 
-/// Indexes the whole file at `path`.
-/// Returns the index and the seconds spent reading and indexing.
-fn build_index(path: &str) -> Result<(SparseIndex, f64), CliError> {
+/// Reads up to the first MB, for format detection.
+fn read_sample(path: &str) -> Result<Vec<u8>, CliError> {
+    let mut sample = Vec::new();
+    open(path)?
+        .take(SNIFF_BYTES)
+        .read_to_end(&mut sample)
+        .map_err(io_context(format!("could not read {path}")))?;
+    Ok(sample)
+}
+
+/// An indexed file and how it was read.
+struct Indexed {
+    /// Covers every record after any CSV header.
+    index: SparseIndex,
+    rule: RecordRule,
+    format: Format,
+    /// Spent reading and indexing.
+    secs: f64,
+}
+
+/// Detects the format, then indexes the whole file, starting after any CSV
+/// header. Fails if a CSV header is longer than 1 MB.
+fn build_index(path: &str) -> Result<Indexed, CliError> {
+    let sample = read_sample(path)?;
+    let format = sniff(&sample);
+    let rule = RecordRule::for_format(format);
+    let start = match format {
+        Format::Csv => {
+            let whole_file = (sample.len() as u64) < SNIFF_BYTES;
+            header_end(&sample, whole_file).ok_or_else(|| CliError::Io {
+                what: format!("could not read the CSV header of {path}"),
+                source: io::Error::other("the header is longer than 1 MB"),
+            })? as u64
+        }
+        Format::Jsonl | Format::Logfmt | Format::Text => 0,
+    };
     let mut file = open(path)?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(io_context(format!("could not read {path}")))?;
     let mut buf = vec![0u8; CHUNK_BYTES];
-    let mut indexer = NewlineIndexer::new(0);
+    let mut indexer = RecordIndexer::new(start, rule);
     let started = Instant::now();
     loop {
         let n = file
@@ -119,17 +146,27 @@ fn build_index(path: &str) -> Result<(SparseIndex, f64), CliError> {
         };
         indexer.push(chunk);
     }
-    Ok((indexer.finish(), started.elapsed().as_secs_f64()))
+    Ok(Indexed {
+        index: indexer.finish(),
+        rule,
+        format,
+        secs: started.elapsed().as_secs_f64(),
+    })
 }
 
-/// Indexes the file at `path` and prints its size, record count, index size,
-/// time taken and speed to standard output.
+/// Prints size, record count, index size, time and speed.
 fn cmd_index(path: &str) -> Result<(), CliError> {
-    let (index, secs) = build_index(path)?;
+    let Indexed {
+        index,
+        format,
+        secs,
+        ..
+    } = build_index(path)?;
     let mib = index.end as f64 / (1024.0 * 1024.0);
     let report = format!(
-        "bytes       {}\nrecords     {}\ncheckpoints {}\nindex heap  {:.1} KB\n\
-         elapsed     {:.3} s\nthroughput  {:.0} MB/s\n",
+        "format      {}\nbytes       {}\nrecords     {}\ncheckpoints {}\n\
+         index heap  {:.1} KB\nelapsed     {:.3} s\nthroughput  {:.0} MB/s\n",
+        format.as_str(),
         index.end,
         index.records,
         index.checkpoints.len(),
@@ -142,10 +179,9 @@ fn cmd_index(path: &str) -> Result<(), CliError> {
         .map_err(io_context("could not write output"))
 }
 
-/// Prints record `row` of the file at `path` to standard output.
-/// Fails if the row does not exist or the file cannot be read.
+/// Prints record `row` exactly as stored; a CSV record may span lines.
 fn cmd_row(path: &str, row: u64) -> Result<(), CliError> {
-    let (index, _) = build_index(path)?;
+    let Indexed { index, rule, .. } = build_index(path)?;
     let (offset, skip) = index.locate(row).ok_or(CliError::RowOutOfRange {
         row,
         records: index.records,
@@ -161,7 +197,7 @@ fn cmd_row(path: &str, row: u64) -> Result<(), CliError> {
             .read_to_end(&mut buf)
             .map_err(io_context(format!("could not read {path}")))?;
         let at_end = offset + buf.len() as u64 >= index.end;
-        if let Some(range) = find_records(&buf, skip, 1, at_end).into_iter().next() {
+        if let Some(range) = find_records(&buf, skip, 1, at_end, rule).into_iter().next() {
             let record = buf.get(range).unwrap_or_default();
             let mut out = io::stdout().lock();
             return out
@@ -170,7 +206,7 @@ fn cmd_row(path: &str, row: u64) -> Result<(), CliError> {
                 .map_err(io_context("could not write output"));
         }
         if at_end {
-            // The index promised this row exists, so the file changed since indexing.
+            // The index says this row exists, so the file changed meanwhile.
             return Err(CliError::Io {
                 what: format!("could not read row {row} of {path}"),
                 source: io::Error::other("the file changed while it was being read"),
@@ -180,14 +216,9 @@ fn cmd_row(path: &str, row: u64) -> Result<(), CliError> {
     }
 }
 
-/// Prints the detected format of the file at `path` to standard output.
+/// Prints the detected format.
 fn cmd_sniff(path: &str) -> Result<(), CliError> {
-    let mut sample = Vec::new();
-    open(path)?
-        .take(SNIFF_BYTES)
-        .read_to_end(&mut sample)
-        .map_err(io_context(format!("could not read {path}")))?;
-    let line = format!("{}\n", sniff(&sample).as_str());
+    let line = format!("{}\n", sniff(&read_sample(path)?).as_str());
     io::stdout()
         .write_all(line.as_bytes())
         .map_err(io_context("could not write output"))

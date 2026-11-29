@@ -1,23 +1,34 @@
 //! Recognising which log format a file is in.
-//!
-//! Each format gets its own record and field rules in M2. For now the engine
-//! only needs to tell the formats apart.
+
+use crate::csv::unquoted_commas;
+use crate::index::{find_records, RecordRule};
 
 /// The log formats bytesift recognises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
-    /// One JSON object per line.
+    /// JSON lines.
     Jsonl,
-    /// One line of `key=value` pairs per record.
+    /// `key=value` pairs, one record per line.
     Logfmt,
     /// Comma-separated values with a header row.
     Csv,
-    /// Anything else. Searchable as plain text only.
+    /// Anything else; searchable as text only.
     Text,
 }
 
 impl Format {
-    /// Returns the format's short name, as used by the web app.
+    /// Parses a name produced by [`as_str`](Self::as_str).
+    pub fn parse(name: &str) -> Option<Format> {
+        match name {
+            "jsonl" => Some(Format::Jsonl),
+            "logfmt" => Some(Format::Logfmt),
+            "csv" => Some(Format::Csv),
+            "text" => Some(Format::Text),
+            _ => None,
+        }
+    }
+
+    /// Short name, as used by the web app.
     pub fn as_str(self) -> &'static str {
         match self {
             Format::Jsonl => "jsonl",
@@ -28,17 +39,16 @@ impl Format {
     }
 }
 
-/// Returns true if `head` starts with the two bytes that mark a gzip file.
+/// True if `head` starts with the gzip marker bytes.
 pub fn is_gzip(head: &[u8]) -> bool {
     head.starts_with(&[0x1f, 0x8b])
 }
 
-/// Guesses the format from the start of a file (about 1 MB is plenty).
+/// Guesses the format from about the first 1 MB of a file.
 ///
-/// Looks at up to 50 non-blank lines, ignoring the last one, which is usually
-/// cut short. Returns JSON lines if at least 90% look like `{…}` objects,
-/// logfmt if 90% have two or more `key=value` pairs, CSV if 90% of rows have as
-/// many commas as the header, and plain text otherwise.
+/// Of up to 50 non-blank lines, the last (usually cut short) is ignored. JSON
+/// lines if 90% look like `{…}`, logfmt if 90% have two or more `key=value`
+/// pairs, CSV if 90% of records have as many fields as the header, else text.
 pub fn sniff(sample: &[u8]) -> Format {
     let lines: Vec<&[u8]> = sample
         .split(|&b| b == b'\n')
@@ -64,32 +74,36 @@ pub fn sniff(sample: &[u8]) -> Format {
         return Format::Logfmt;
     }
 
-    if let Some((header, rows)) = lines.split_first() {
-        let header_commas = comma_count(header);
-        let matching = rows
-            .iter()
-            .filter(|r| comma_count(r) == header_commas)
-            .count();
-        if header_commas > 0 && !rows.is_empty() && matching * 10 >= rows.len() * 9 {
-            return Format::Csv;
-        }
+    if looks_like_csv(sample) {
+        return Format::Csv;
     }
     Format::Text
 }
 
-/// Returns true if `line`, ignoring surrounding spaces, starts with `{` and ends with `}`.
+/// True if the header has two or more fields and 90% of up to 50 following
+/// records have as many. Quoted commas and line breaks don't count; a cut last
+/// record is ignored.
+fn looks_like_csv(sample: &[u8]) -> bool {
+    let records = find_records(sample, 0, 51, false, RecordRule::Csv);
+    let mut fields = records
+        .iter()
+        .map(|r| unquoted_commas(sample.get(r.clone()).unwrap_or_default()));
+    let Some(header_commas) = fields.next() else {
+        return false;
+    };
+    let rows: Vec<usize> = fields.collect();
+    let matching = rows.iter().filter(|&&c| c == header_commas).count();
+    header_commas > 0 && !rows.is_empty() && matching * 10 >= rows.len() * 9
+}
+
+/// Starts with `{` and ends with `}`, ignoring surrounding spaces.
 fn looks_like_json_object(line: &[u8]) -> bool {
     let t = line.trim_ascii();
     t.first() == Some(&b'{') && t.last() == Some(&b'}')
 }
 
-/// Returns how many commas `line` contains.
-fn comma_count(line: &[u8]) -> usize {
-    line.iter().filter(|&&b| b == b',').count()
-}
-
-/// Returns how many space-separated `key=value` pairs `line` has, where the key
-/// is letters, digits, `_`, `.` or `-`.
+/// Space-separated `key=value` pairs in `line`; a key is letters, digits, `_`,
+/// `.` or `-`.
 fn logfmt_pairs(line: &[u8]) -> usize {
     line.split(|&b| b == b' ')
         .filter(|token| match token.iter().position(|&b| b == b'=') {
@@ -122,6 +136,20 @@ mod tests {
             Format::Text
         );
         assert_eq!(sniff(b""), Format::Text);
+    }
+
+    #[test]
+    fn sniffs_csv_with_quoted_commas_and_line_breaks() {
+        let csv = b"ts,level,msg\n1,info,\"a, b\"\n2,warn,\"two\nlines, here\"\n3,info,x\n4,i,y\n";
+        assert_eq!(sniff(csv), Format::Csv);
+    }
+
+    #[test]
+    fn format_names_round_trip() {
+        for f in [Format::Jsonl, Format::Logfmt, Format::Csv, Format::Text] {
+            assert_eq!(Format::parse(f.as_str()), Some(f));
+        }
+        assert_eq!(Format::parse("xml"), None);
     }
 
     #[test]
