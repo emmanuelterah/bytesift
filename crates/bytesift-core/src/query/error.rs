@@ -97,6 +97,10 @@ pub enum Problem {
     NotATime,
     /// `@ts` with an operator that only works on text.
     TimeNeedsComparison(&'static str),
+    /// `@ts` in a file with no timestamp field.
+    NoTimestamp,
+    /// A regular expression, which can't be searched for yet.
+    PatternsNotReady,
 }
 
 impl fmt::Display for Problem {
@@ -176,6 +180,10 @@ impl fmt::Display for Problem {
                     f,
                     "@ts can't use {op}; compare it with a time, such as @ts >= \"…\""
                 )
+            }
+            Problem::NoTimestamp => f.write_str("this file has no timestamp field for @ts"),
+            Problem::PatternsNotReady => {
+                f.write_str("searching with regular expressions isn't ready yet")
             }
         }
     }

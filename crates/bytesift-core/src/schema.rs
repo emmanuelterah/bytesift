@@ -333,6 +333,14 @@ pub fn choose_fields<'a>(
     chosen_specs(&survey_fields(records, format, header))
 }
 
+/// The timestamp field the automatic choice picks, which `@ts` stands for
+/// whichever fields end up kept.
+pub fn timestamp_field(candidates: &[Candidate]) -> Option<&Candidate> {
+    candidates
+        .iter()
+        .find(|c| c.chosen && c.kind == Ok(StoredKind::Time))
+}
+
 /// The chosen candidates as specs: time first, then level, then the rest in
 /// the order they were first seen.
 pub fn chosen_specs(candidates: &[Candidate]) -> Vec<FieldSpec> {

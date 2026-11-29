@@ -4,7 +4,9 @@
 //! A value that is missing, or doesn't read as its column's kind, is marked
 //! missing and stored as zero. Two cases also count as missing, each tallied
 //! in [`ColumnStats`]: a time more than about 24 days from its block's first
-//! time, and text past the 65,536th distinct value of a column.
+//! time, and text past the 65,536th distinct value of a column. Blocks note
+//! which columns had such values, so a search can tell "missing" from
+//! "there but not stored".
 
 use crate::fields::{record_fields, Key, Value};
 use crate::format::Format;
@@ -24,7 +26,11 @@ enum Data {
         block_base: Vec<Option<i64>>,
         offsets: Pages<i32>,
     },
-    Level(Pages<u8>),
+    Level {
+        levels: Pages<u8>,
+        /// How each level was written, indexed by `Level as u8`.
+        spellings: Box<[Spelling; 7]>,
+    },
     SmallInt(Pages<u16>),
     Number(Pages<f32>),
     Category {
@@ -32,6 +38,18 @@ enum Data {
         lookup: HashMap<Box<[u8]>, u16>,
         values: Vec<Box<str>>,
     },
+}
+
+/// How the values stored as one level were written, as decoded text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Spelling {
+    /// No value was stored as this level.
+    #[default]
+    Unseen,
+    /// Every value stored as this level was exactly this text.
+    One(Box<[u8]>),
+    /// Values stored as this level were written in more than one way.
+    Several,
 }
 
 /// A stored value, decoded.
@@ -73,6 +91,28 @@ pub struct ColumnStats {
     pub overflowed: usize,
 }
 
+/// One column's stored values in one block, one per row, for searching. A
+/// row marked missing holds zero.
+#[derive(Debug, Clone, Copy)]
+pub enum BlockValues<'a> {
+    /// Milliseconds after `base`, the block's first time; `base` is `None`
+    /// if no row in the block has a time.
+    Time {
+        /// The block's first time.
+        base: Option<i64>,
+        /// Each row's time, as an offset from `base`.
+        offsets: &'a [i32],
+    },
+    /// [`Level`]s as `u8`.
+    Level(&'a [u8]),
+    /// Whole numbers.
+    SmallInt(&'a [u16]),
+    /// 32-bit floats.
+    Number(&'a [f32]),
+    /// Codes into the column's value list.
+    Category(&'a [u16]),
+}
+
 /// One block of [`BLOCK_RECORDS`] records, summarised.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockSummary {
@@ -84,6 +124,12 @@ pub struct BlockSummary {
     /// Smallest and largest value of each column, for numeric columns with any
     /// values in the block; `None` for other columns.
     pub ranges: Vec<Option<(f64, f64)>>,
+    /// Bit `i` is set if column `i` had a value in this block that it couldn't
+    /// store, so a missing marker there may hide a value.
+    pub unstored: u8,
+    /// Bit `i` is set if column `i`, a 32-bit float column, stored a value in
+    /// this block that it couldn't hold exactly.
+    pub inexact: u8,
 }
 
 /// A column and its missing markers.
@@ -126,7 +172,10 @@ impl ColumnStore {
                         block_base: Vec::new(),
                         offsets: Pages::new(),
                     },
-                    StoredKind::Level => Data::Level(Pages::new()),
+                    StoredKind::Level => Data::Level {
+                        levels: Pages::new(),
+                        spellings: Box::default(),
+                    },
                     StoredKind::SmallInt => Data::SmallInt(Pages::new()),
                     StoredKind::Number => Data::Number(Pages::new()),
                     StoredKind::Category => Data::Category {
@@ -196,16 +245,23 @@ impl ColumnStore {
                 time: None,
                 levels: 0,
                 ranges: vec![None; self.columns.len()],
+                unstored: 0,
+                inexact: 0,
             });
         }
         for (slot, column) in self.columns.iter_mut().enumerate() {
             let value = found.get(slot).copied().flatten();
-            let summary = self.blocks.last_mut();
+            let Some(summary) = self.blocks.last_mut() else {
+                break;
+            };
             let summarise = Some(slot) == self.summary_time || Some(slot) == self.summary_level;
             let stored = column.store(value, block, summary, slot, summarise);
             column.missing.push(!stored);
             if !stored {
                 column.stats.missing += 1;
+                if value.is_some() {
+                    summary.unstored |= 1 << slot;
+                }
             }
         }
         self.rows += 1;
@@ -235,13 +291,64 @@ impl ColumnStore {
                 let base = (*block_base.get(row / BLOCK_RECORDS)?)?;
                 Cell::Time(base + i64::from(offsets.get(row)?))
             }
-            Data::Level(p) => Cell::Level(Level::from_u8(p.get(row)?)?),
+            Data::Level { levels, .. } => Cell::Level(Level::from_u8(levels.get(row)?)?),
             Data::SmallInt(p) => Cell::Number(f64::from(p.get(row)?)),
             Data::Number(p) => Cell::Number(f64::from(p.get(row)?)),
             Data::Category { codes, values, .. } => {
                 Cell::Text(values.get(usize::from(codes.get(row)?))?)
             }
         })
+    }
+
+    /// Column `column`'s values in block `block`, and the block's missing
+    /// markers (see [`Bits::page`]). `None` if either is out of range.
+    pub fn block_values(&self, column: usize, block: usize) -> Option<(BlockValues<'_>, &[u64])> {
+        let c = self.columns.get(column)?;
+        let values = match &c.data {
+            Data::Time {
+                block_base,
+                offsets,
+            } => BlockValues::Time {
+                base: block_base.get(block).copied().flatten(),
+                offsets: offsets.page(block)?,
+            },
+            Data::Level { levels, .. } => BlockValues::Level(levels.page(block)?),
+            Data::SmallInt(p) => BlockValues::SmallInt(p.page(block)?),
+            Data::Number(p) => BlockValues::Number(p.page(block)?),
+            Data::Category { codes, .. } => BlockValues::Category(codes.page(block)?),
+        };
+        Some((values, c.missing.page(block)?))
+    }
+
+    /// The time and level columns that block summaries follow, if any.
+    pub fn summarised(&self) -> (Option<usize>, Option<usize>) {
+        (self.summary_time, self.summary_level)
+    }
+
+    /// How a level column's values were written, by `Level as u8`; `None` if
+    /// `column` isn't a level column.
+    pub fn level_spellings(&self, column: usize) -> Option<&[Spelling; 7]> {
+        match &self.columns.get(column)?.data {
+            Data::Level { spellings, .. } => Some(spellings),
+            _ => None,
+        }
+    }
+
+    /// A text column's distinct values as their decoded bytes, with the code
+    /// each is stored as; `None` if `column` isn't a text column.
+    pub fn category_values(&self, column: usize) -> Option<impl Iterator<Item = (&[u8], u16)>> {
+        match &self.columns.get(column)?.data {
+            Data::Category { lookup, .. } => Some(lookup.iter().map(|(k, &c)| (k.as_ref(), c))),
+            _ => None,
+        }
+    }
+
+    /// How many distinct values a text column holds; 0 for other columns.
+    pub fn category_count(&self, column: usize) -> usize {
+        match self.columns.get(column).map(|c| &c.data) {
+            Some(Data::Category { values, .. }) => values.len(),
+            _ => 0,
+        }
     }
 
     /// One summary per [`BLOCK_RECORDS`] rows; the last may cover fewer.
@@ -264,18 +371,17 @@ impl ColumnStore {
 }
 
 impl Column {
-    /// Appends `value` to this column, updating the block's number ranges, and
-    /// its time range or levels if `summarise`. Returns false, storing zero, if
-    /// there is nothing to store.
+    /// Appends `value` to this column, updating the block's number ranges and
+    /// inexact marks, and its time range or levels if `summarise`. Returns
+    /// false, storing zero, if there is nothing to store.
     fn store(
         &mut self,
         value: Option<Value<'_>>,
         block: usize,
-        summary: Option<&mut BlockSummary>,
+        summary: &mut BlockSummary,
         slot: usize,
         summarise: bool,
     ) -> bool {
-        let Some(summary) = summary else { return false };
         match &mut self.data {
             Data::Time {
                 block_base,
@@ -307,14 +413,23 @@ impl Column {
                 }
                 offset.is_some()
             }
-            Data::Level(levels) => {
-                let level = value.and_then(|v| Level::parse(&v.text_bytes()));
-                let level = match (level, value) {
-                    (Some(l), _) => Some(l),
-                    (None, Some(_)) => Some(Level::Other),
-                    (None, None) => None,
-                };
+            Data::Level { levels, spellings } => {
+                let text = value.map(|v| v.text_bytes());
+                let level = text
+                    .as_ref()
+                    .map(|t| Level::parse(t).unwrap_or(Level::Other));
                 levels.push(level.map_or(0, |l| l as u8));
+                if let (Some(l), Some(text)) = (level, &text) {
+                    if let Some(spelling) = spellings.get_mut(l as usize) {
+                        match spelling {
+                            Spelling::Unseen => *spelling = Spelling::One(text.as_ref().into()),
+                            Spelling::One(seen) if **seen != **text => {
+                                *spelling = Spelling::Several;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if let Some(l) = level.filter(|_| summarise) {
                     summary.levels |= l.bit();
                 }
@@ -346,7 +461,7 @@ impl Column {
                 let n = value.and_then(|v| v.number());
                 numbers.push(n.map_or(0.0, |n| n as f32));
                 if let Some(n) = n {
-                    widen_range(summary, slot, f64::from(n as f32));
+                    note_number(summary, slot, n);
                 }
                 n.is_some()
             }
@@ -388,7 +503,7 @@ impl Column {
             numbers.push(n.map_or(0.0, |n| n as f32));
         }
         if let Some(n) = n {
-            widen_range(summary, slot, f64::from(n as f32));
+            note_number(summary, slot, n);
         }
         self.spec.kind = StoredKind::Number;
         n.is_some()
@@ -401,7 +516,7 @@ impl Column {
                 block_base,
                 offsets,
             } => block_base.capacity() * core::mem::size_of::<Option<i64>>() + offsets.heap_bytes(),
-            Data::Level(p) => p.heap_bytes(),
+            Data::Level { levels, .. } => levels.heap_bytes(),
             Data::SmallInt(p) => p.heap_bytes(),
             Data::Number(p) => p.heap_bytes(),
             Data::Category {
@@ -418,6 +533,16 @@ impl Column {
         };
         data + self.missing.heap_bytes()
     }
+}
+
+/// Records `n`, stored as a 32-bit float in column `slot`: grows the range to
+/// include the stored value, and marks the column inexact if it changed `n`.
+fn note_number(summary: &mut BlockSummary, slot: usize, n: f64) {
+    let stored = f64::from(n as f32);
+    if stored != n {
+        summary.inexact |= 1 << slot;
+    }
+    widen_range(summary, slot, stored);
 }
 
 /// Grows column `slot`'s range in `summary` to include `n`.

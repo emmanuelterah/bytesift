@@ -15,9 +15,12 @@ pub mod logfmt;
 pub mod pages;
 pub mod query;
 pub mod schema;
+pub mod search;
 pub mod time;
 
-pub use columns::{BlockSummary, Cell, ColumnStats, ColumnStore, BLOCK_RECORDS};
+pub use columns::{
+    BlockSummary, BlockValues, Cell, ColumnStats, ColumnStore, Spelling, BLOCK_RECORDS,
+};
 pub use csv::{CsvHeader, Scan};
 pub use fields::{record_fields, Field, FieldError, Key, Kind, Value};
 pub use format::{is_gzip, sniff, Format};
@@ -27,5 +30,5 @@ pub use index::{
 };
 pub use level::Level;
 pub use query::{Query, QueryError};
-pub use schema::{choose_fields, FieldSpec, StoredKind};
+pub use schema::{choose_fields, chosen_specs, FieldSpec, StoredKind};
 pub use time::{format_timestamp, parse_timestamp};
