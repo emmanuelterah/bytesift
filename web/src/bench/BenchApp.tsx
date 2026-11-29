@@ -14,6 +14,9 @@ const CHUNK_CHOICES_MB = [1, 4, 16];
 const RUN_LIMITS = { warmups: [0, 10], runs: [1, 50] } as const;
 
 /** The speed-test page. Results are saved as JSON; nothing is uploaded. */
+
+/** A text field or menu, styled once. */
+const FIELD = "rounded-control border border-hairline bg-raised px-2 py-1";
 export default function BenchApp() {
   const cores = navigator.hardwareConcurrency || 1;
   const [file, setFile] = createSignal<File | null>(null);
@@ -85,17 +88,17 @@ export default function BenchApp() {
     <div class="mx-auto flex max-w-4xl flex-col gap-4 p-6 text-sm">
       <header class="flex items-baseline gap-3">
         <h1 class="text-lg font-semibold">
-          byte<span class="text-sky-400">sift</span> speed test
+          bytesift speed test
         </h1>
-        <a class="ml-auto text-sky-400 hover:underline" href="./">Back to the app</a>
+        <a class="ml-auto text-accent hover:underline" href="./">Back to the app</a>
       </header>
-      <p class="text-zinc-400">
+      <p class="text-ink-2">
         Measures how fast this browser can read a local file. Nothing bytesift does can be
         faster than this. Use a file of 1 GB or more, close other heavy apps, and run each
         browser on the same file. The file is read in place and never uploaded.
       </p>
 
-      <div class="grid grid-cols-2 gap-3 rounded-md border border-zinc-800 bg-zinc-900 p-4">
+      <div class="grid grid-cols-2 gap-3 rounded-panel border border-hairline bg-layer p-4">
         <label class="col-span-2 flex flex-col gap-1">
           File to read
           <input
@@ -104,22 +107,22 @@ export default function BenchApp() {
             onChange={(e) => setFile(e.currentTarget.files?.[0] ?? null)}
           />
           <Show when={file()}>
-            {(f) => <span class="text-zinc-500">{bytes(f().size)}</span>}
+            {(f) => <span class="text-ink-3">{bytes(f().size)}</span>}
           </Show>
         </label>
         <label class="flex flex-col gap-1">
           Warm-up runs ({RUN_LIMITS.warmups[0]}–{RUN_LIMITS.warmups[1]})
-          <input class="rounded bg-zinc-800 px-2 py-1" value={warmups()} disabled={running()}
+          <input class={FIELD} value={warmups()} disabled={running()}
             onInput={(e) => setWarmups(e.currentTarget.value)} inputmode="numeric" />
         </label>
         <label class="flex flex-col gap-1">
           Measured runs ({RUN_LIMITS.runs[0]}–{RUN_LIMITS.runs[1]})
-          <input class="rounded bg-zinc-800 px-2 py-1" value={runs()} disabled={running()}
+          <input class={FIELD} value={runs()} disabled={running()}
             onInput={(e) => setRuns(e.currentTarget.value)} inputmode="numeric" />
         </label>
         <label class="flex flex-col gap-1">
           Read size
-          <select class="rounded bg-zinc-800 px-2 py-1" disabled={running()}
+          <select class={FIELD} disabled={running()}
             onChange={(e) => setChunkMb(Number(e.currentTarget.value))}>
             <For each={CHUNK_CHOICES_MB}>
               {(mb) => <option value={mb} selected={mb === chunkMb()}>{mb} MB</option>}
@@ -131,19 +134,22 @@ export default function BenchApp() {
             onChange={(e) => setStoredCopy(e.currentTarget.checked)} />
           Also time a copy in the browser's private storage
         </label>
-        <p class="col-span-2 text-zinc-500">
+        <p class="col-span-2 text-ink-3">
           Each method is timed with 1 worker{cores > 1 ? ` and with ${cores} workers` : ""}.
         </p>
         <Show when={inputError()}>
-          <p class="col-span-2 text-red-300">{inputError()}</p>
+          <p class="col-span-2 text-error">{inputError()}</p>
         </Show>
         <div class="col-span-2 flex gap-2">
-          <button class="rounded-md bg-sky-600 px-3 py-1.5 font-medium text-white
-            hover:bg-sky-500 disabled:opacity-50" disabled={running()} onClick={() => void start()}>
+          <button class="press rounded-full bg-accent px-4 py-1.5 font-medium text-on-accent
+            hover:bg-accent-hover disabled:opacity-50"
+            disabled={running()}
+            onClick={() => void start()}
+          >
             Run the speed test
           </button>
           <Show when={running()}>
-            <button class="rounded-md border border-zinc-700 px-3 py-1.5 hover:bg-zinc-800"
+            <button class="press rounded-full border border-hairline px-4 py-1.5 hover:bg-raised"
               onClick={() => stopper?.abort()}>
               Stop
             </button>
@@ -153,13 +159,13 @@ export default function BenchApp() {
 
       <Show when={progress()}>
         {(p) => (
-          <p class="text-zinc-400">
+          <p class="text-ink-2">
             Run {p().done} of {p().total} · {p().current}
           </p>
         )}
       </Show>
       <Show when={runError()}>
-        <p class="rounded-md border border-red-900 bg-red-950/40 p-3 text-red-300">
+        <p class="rounded-inner border border-error p-3 text-error">
           The speed test failed: {runError()}
         </p>
       </Show>
@@ -168,7 +174,7 @@ export default function BenchApp() {
         {(r) => (
           <div class="flex flex-col gap-2">
             <table class="w-full border-collapse text-left font-mono text-xs">
-              <thead class="text-zinc-500">
+              <thead class="text-ink-3">
                 <tr>
                   <th class="py-1">Source</th><th>Method</th><th>Workers</th>
                   <th class="text-right">Typical MB/s</th><th class="text-right">Slow-end MB/s</th>
@@ -178,21 +184,21 @@ export default function BenchApp() {
               <tbody>
                 <For each={r().results}>
                   {(row) => (
-                    <tr class="border-t border-zinc-800">
+                    <tr class="border-t border-hairline">
                       <td class="py-1">{row.source}</td><td>{row.method}</td><td>{row.workers}</td>
                       <td class="text-right">{mbps(row.medianMBps)}</td>
                       <td class="text-right">{mbps(row.p95MBps)}</td>
-                      <td class="pl-4 text-zinc-500">{row.note ?? row.status}</td>
+                      <td class="pl-4 text-ink-3">{row.note ?? row.status}</td>
                     </tr>
                   )}
                 </For>
               </tbody>
             </table>
-            <p class="text-zinc-500">
+            <p class="text-ink-3">
               Typical is the median run. Slow end is the run time 95% of runs beat.
             </p>
-            <button class="self-start rounded-md border border-zinc-700 px-3 py-1.5
-              hover:bg-zinc-800" onClick={save}>
+            <button class="press self-start rounded-full border border-hairline px-4 py-1.5
+              hover:bg-raised" onClick={save}>
               Save results as JSON
             </button>
           </div>
