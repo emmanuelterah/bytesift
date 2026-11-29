@@ -19,7 +19,9 @@ parts it needs, when it needs them.
 > answered from the fields kept in memory in milliseconds, and the rest found
 > in the raw text at gigabytes a second, regular expressions included. The
 > search bar runs them on every core, underlines mistakes, and scrolls
-> through the matches; a histogram of matches over time comes next.
+> through the matches, and a histogram shows them over time; dragging across
+> it searches that time range. What's left of this milestone is checking
+> every answer against a plain TypeScript version.
 > I've written up the full design in `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
@@ -124,9 +126,9 @@ and Safari 16.4 or later, and only uses features all four support.
    measured scrolling smoothly in Chrome and Edge. Firefox and Safari are
    still to be measured on real machines.
 3. **Searching** (in progress). Reading searches, answering them from memory,
-   quick text search with regular expressions, and the search bar with
-   result sets are done. Still to come: a histogram of matches over time, and
-   checking every answer against a plain TypeScript version.
+   quick text search with regular expressions, the search bar with result
+   sets, and the histogram are done. Still to come: checking every answer
+   against a plain TypeScript version.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
    test, saved indexes, and automated tests in all three browser engines.
 

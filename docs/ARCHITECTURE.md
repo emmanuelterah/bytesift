@@ -149,8 +149,8 @@ bytesift/
 │  │   ├─ src/columns.rs     kept fields and block summaries (M2)
 │  │   ├─ src/pages.rs       arrays that grow a page at a time (M2)
 │  │   ├─ src/format.rs      recognising the file format (M1)
-│  │   ├─ src/query/         reading and running searches (M3)
-│  │   └─ src/histogram.rs   counts over time (M3)
+│  │   ├─ src/query/         reading searches (M3)
+│  │   └─ src/search/        running searches, and counts over time (M3)
 │  ├─ bytesift-wasm/     connects the engine to the browser
 │  ├─ bytesift-cli/      the same engine as a command-line tool
 │  └─ bytesift-gen/      makes realistic sample logs
@@ -612,8 +612,8 @@ could turn other bytes into the word. Only the records that pass are read
 properly and checked, the cheapest parts of each AND and OR first. Tests
 check that the shortcut never turns away a matching record.
 
-Each shard sends back its set of matching lines, how many there were, and how
-many fell into each time bucket for the histogram.
+Each shard sends back how many lines matched, and keeps the matching lines
+themselves for paging and the histogram.
 
 Each shard keeps its own matches, one bit per row, and the coordinator works
 out, for any position in the results, which shard and which line it is, by
@@ -665,6 +665,32 @@ Tests compare memory's answers with every record for thousands of searches,
 on generated files and on a file made to be awkward in every way the store
 can be. `bytesift-cli search <file> "<search>" --check-all` does the same
 for any file.
+
+### The histogram
+
+The histogram counts lines, or a search's matches, over time, from the kept
+timestamp field: the one `@ts` stands for. Each shard counts its own rows
+from memory, skipping blocks whose time range falls outside the histogram,
+and the coordinator adds the counts up. Error and fatal lines are counted
+apart and drawn in red on top.
+
+The coordinator first finds the file's earliest and latest time from the
+block summaries, then picks the narrowest round bar width (1 second, 5
+seconds, a minute, 15 minutes, an hour, a day and so on) that covers them in
+at most 120 bars. Bar edges then fall on whole seconds, minutes or hours, and
+the axis stays the same when a search is shown, so bars can be compared.
+
+Dragging across the bars adds a range to the search, such as
+`@ts >= "2026-11-28T09:10:00.000Z" AND @ts < "2026-11-28T10:25:00.000Z"`.
+What was in the search box goes in brackets, so an OR in it can't swallow
+the range. A second drag replaces the range rather than adding another, and
+"Clear time range" takes it away. A range on a search is a narrower search,
+so it only checks the earlier matches, usually settling them from memory.
+
+The histogram needs the timestamp field kept in memory. If it isn't, because
+the file has none or it was left out in the field picker, the histogram
+says so instead of reading the file. Lines without a time are counted and
+shown as a number beside it.
 
 ### Searching the raw text
 
@@ -725,7 +751,8 @@ coordinator is the only thing that talks to shards. Each request carries a
 number, and the reply carries the same number back.
 
 `web/src/protocol/messages.ts` holds the messages that exist so far. The full
-set I'm working towards is below; the search messages are already built.
+set I'm working towards is below; the search and histogram messages are
+already built.
 
 From the page to the coordinator:
 
@@ -735,7 +762,7 @@ type UiRequest =
   | { id: number; type: "setFields"; kept: number[] }   // indexes into the opened file's candidates
   | { id: number; type: "search"; text: string }           // a newer search replaces an older one
   | { id: number; type: "rows"; from: number; count: number; search?: number }
-  | { id: number; type: "histogram"; search: number | null; buckets: number }
+  | { id: number; type: "histogram"; buckets: number; search?: number }
   | { id: number; type: "record"; row: number }            // one full record, for the details panel
   | { id: number; type: "close" };
 ```
@@ -756,7 +783,8 @@ type UiEvent =
   | { type: "searchDone"; run: number; result: SearchResult }  // matches, settled, read, time
   | { type: "searchFailed"; run: number; message: string }
   | { type: "rows"; id: number; from: number; rows: RowView[] }  // RowView = { row, text, truncated }
-  | { type: "histogram"; id: number; bucketMs: number; counts: Uint32Array; errors: Uint32Array }
+  | { type: "histogram"; id: number; histogram: HistogramView | null; unavailable?: string }
+    // HistogramView = { start, width, counts, errors, untimed }
   | { type: "telemetry"; wasmBytes: number; shards: number; cacheHits: number };
 ```
 
@@ -772,7 +800,9 @@ type ShardRequest =
   | { type: "stopSearch"; keep: number[] }
   | { type: "rows"; reqId: number; localFrom: number; count: number; search?: number }
   | { type: "storeFields" }   // the second pass, sent once indexing is done
-  | { type: "histogram"; search: number | null; t0: number; bucketMs: number; buckets: number };
+  | { type: "timeRange"; reqId: number; timestamp: string; header: string | null }
+  | { type: "histogram"; reqId: number; timestamp: string; header: string | null;
+      search?: number; start: number; width: number; count: number };
 
 type ShardEvent =
   | { type: "indexed"; shard: number; records: number; quotes: number }
@@ -784,7 +814,8 @@ type ShardEvent =
       checked: number; bytesRead: number }
   | { type: "searchFailed"; shard: number; run: number; message: string }
   | { type: "rows"; reqId: number; rows: ShardRow[]; localRows: number[] }
-  | { type: "histogram"; counts: Uint32Array; errors: Uint32Array };
+  | { type: "timeRange"; reqId: number; range: number[] }   // [first, last], or empty
+  | { type: "histogram"; reqId: number; values: number[] };   // counts, errors, untimed
 ```
 
 A few habits keep this fast and predictable. Showing a page of lines costs one
@@ -828,7 +859,7 @@ able to jump straight to a time (M3) or a line number.
 | --- | --- |
 | Search bar | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from the log view. A mistake is underlined under the exact word, with the reason below. A line below says how a search is going, or what it found, how much memory settled and how much was read |
 | Stats bar | File size, line count, indexing speed, memory used, and the network-request counter |
-| Histogram (M3) | Lines over time, with errors shown on top. Drag across it to search a time range |
+| Histogram | Lines over time, or a search's matches, with errors in red on top. Hover over a bar for its counts; drag across bars to search that time range |
 | Log view | The scrolling list of lines, with line numbers and a coloured bar per log level. After a search, only the matches, each with its line number in the file |
 | Record details | The selected record in full, with its real line breaks, and its kept fields. In M3, a tree or table where clicking a value adds it to the search |
 | Field picker | Every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Pick up to eight |
