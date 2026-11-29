@@ -13,6 +13,9 @@
 //! - `bytesift search <file> <search> [--check-all]`: answer a search, from the
 //!   kept fields where they can; with `--check-all`, also check every record
 //!   and confirm the answers agree
+//! - `bytesift rows <file> <searches>`: answer each search in the file
+//!   `searches`, one per line, and print every matching row, for comparing
+//!   with the TypeScript baseline
 //!
 //! Files are read 4 MB at a time, as in the browser, so the two can be timed
 //! against each other.
@@ -37,7 +40,8 @@ const SNIFF_BYTES: u64 = 1024 * 1024;
 const USAGE: &str = "usage:\n  bytesift index <file>\n  bytesift row <file> <n>\n  \
                      bytesift fields <file> <n>\n  bytesift columns <file> [n]\n  \
                      bytesift sniff <file>\n  bytesift check <search>\n  \
-                     bytesift search <file> <search> [--check-all]";
+                     bytesift search <file> <search> [--check-all]\n  \
+                     bytesift rows <file> <searches>";
 /// Longer values are cut, so each field stays on one line.
 const SHOWN_VALUE_CHARS: usize = 100;
 
@@ -135,6 +139,7 @@ fn main() -> ExitCode {
         ["check", search] => cmd_check(search),
         ["search", path, search] => cmd_search(path, search, false),
         ["search", path, search, "--check-all"] => cmd_search(path, search, true),
+        ["rows", path, searches] => cmd_rows(path, searches),
         _ => Err(CliError::Usage("unknown command".to_string())),
     };
     match result {
@@ -605,6 +610,62 @@ fn cmd_search(path: &str, search: &str, check_all: bool) -> Result<(), CliError>
     for row in matched.rows().take(SHOWN_MATCHES) {
         let record = read_record(path, &indexed, row as u64)?;
         out.push_str(&show_match(row, &record));
+        out.push('\n');
+    }
+    io::stdout()
+        .write_all(out.as_bytes())
+        .map_err(io_context("could not write output"))
+}
+
+/// Answers each line of the file `searches` in the file at `path`, opened
+/// once. Prints `timestamp <name>` (`-` if none), then for each search either
+/// `<count>` and every matching row, space-separated, or `error <message>`.
+fn cmd_rows(path: &str, searches: &str) -> Result<(), CliError> {
+    let list = std::fs::read_to_string(searches)
+        .map_err(io_context(format!("could not read {searches}")))?;
+    let indexed = build_index(path, true)?;
+    let Some(store) = &indexed.store else {
+        return Ok(());
+    };
+    let schema = Schema {
+        format: indexed.format,
+        header: indexed.header.as_ref(),
+        timestamp: indexed.timestamp.as_deref(),
+    };
+    let mut out = format!(
+        "timestamp {}\n",
+        indexed.timestamp.as_deref().unwrap_or("-")
+    );
+    for search in list.lines() {
+        let planned = Query::parse(search).and_then(|query| match query {
+            Some(q) => search::plan(&q, &schema).map(Some),
+            None => Ok(None),
+        });
+        let plan = match planned {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                out.push_str("error the search is blank\n");
+                continue;
+            }
+            Err(e) => {
+                out.push_str(&format!("error {e}\n"));
+                continue;
+            }
+        };
+        let answer = search::answer(&plan, store);
+        let mut matched = answer.yes.clone();
+        if answer.maybe.count() > 0 {
+            let (checked, _) = check_records(path, &indexed, &plan, &answer, &answer.maybe, false)?;
+            checked
+                .matched
+                .into_iter()
+                .for_each(|row| matched.insert(row));
+        }
+        out.push_str(&matched.count().to_string());
+        for row in matched.rows() {
+            out.push(' ');
+            out.push_str(&row.to_string());
+        }
         out.push('\n');
     }
     io::stdout()
