@@ -5,7 +5,7 @@
 //! backslash escapes; `key=` has an empty value and a lone `key` is a flag.
 //! Anything else between pairs is skipped. Only an unclosed quote is an error.
 
-use crate::fields::{quoted_end, Field, FieldError, Key, Kind, Problem, Value};
+use crate::fields::{quoted_end, Field, FieldError, Key, Kind, Name, Problem, Value};
 
 /// The pairs of one logfmt record, in order. After an error, nothing more.
 #[derive(Debug, Clone)]
@@ -56,7 +56,7 @@ impl<'a> Iterator for LogfmtFields<'a> {
             self.done = true;
             return None;
         }
-        let key = Key::Name(String::from_utf8_lossy(key));
+        let key = Key::Name(Name::new(key, false));
         if self.buf.get(self.pos) != Some(&b'=') {
             let value = Value {
                 raw: b"",
@@ -66,7 +66,7 @@ impl<'a> Iterator for LogfmtFields<'a> {
         }
         self.pos += 1;
         let value = if self.buf.get(self.pos) == Some(&b'"') {
-            let Some(end) = quoted_end(self.buf, self.pos) else {
+            let Some((end, escaped)) = quoted_end(self.buf, self.pos) else {
                 self.done = true;
                 return Some(Err(FieldError {
                     at: self.pos,
@@ -77,7 +77,7 @@ impl<'a> Iterator for LogfmtFields<'a> {
             self.pos = end;
             Value {
                 raw,
-                kind: Kind::Escaped,
+                kind: if escaped { Kind::Escaped } else { Kind::Quoted },
             }
         } else {
             Value {
@@ -100,7 +100,11 @@ mod tests {
                 let Key::Name(name) = f.key else {
                     panic!("logfmt keys are names")
                 };
-                (name.into_owned(), f.value.kind, f.value.text().into_owned())
+                (
+                    name.text().into_owned(),
+                    f.value.kind,
+                    f.value.text().into_owned(),
+                )
             })
             .collect()
     }

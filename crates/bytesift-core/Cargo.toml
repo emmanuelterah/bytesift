@@ -12,6 +12,8 @@ memchr.workspace = true
 [dev-dependencies]
 # The reference JSON parser the field reader is checked against. Tests only.
 serde_json.workspace = true
+# Realistic sample logs for the column tests. Tests only.
+bytesift-gen.workspace = true
 
 [lints]
 workspace = true

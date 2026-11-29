@@ -5,15 +5,18 @@
 //!   is not a record)
 //! - `bytesift fields <file> <n>`: print record `n`'s fields, with any number or
 //!   time each one reads as
+//! - `bytesift columns <file> [n]`: choose fields to keep, store them, and
+//!   report memory and speed; with `n`, print record `n`'s stored values
 //! - `bytesift sniff <file>`: print the detected format
 //!
 //! Files are read 4 MB at a time, as in the browser, so the two can be timed
 //! against each other.
 
 use bytesift_core::csv::header_end;
+use bytesift_core::schema::choose_fields_in_sample;
 use bytesift_core::{
-    find_records, format_timestamp, record_fields, sniff, CsvHeader, FieldError, Format, Key, Kind,
-    RecordIndexer, RecordRule, SparseIndex,
+    find_records, format_timestamp, record_fields, sniff, ColumnStore, CsvHeader, FieldError,
+    Format, Key, Kind, RecordIndexer, RecordRule, SparseIndex,
 };
 use std::fmt;
 use std::fs::File;
@@ -26,7 +29,8 @@ const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const FIRST_WINDOW_BYTES: usize = 64 * 1024;
 const SNIFF_BYTES: u64 = 1024 * 1024;
 const USAGE: &str = "usage:\n  bytesift index <file>\n  bytesift row <file> <n>\n  \
-                     bytesift fields <file> <n>\n  bytesift sniff <file>";
+                     bytesift fields <file> <n>\n  bytesift columns <file> [n]\n  \
+                     bytesift sniff <file>";
 /// Longer values are cut, so each field stays on one line.
 const SHOWN_VALUE_CHARS: usize = 100;
 
@@ -92,6 +96,11 @@ fn main() -> ExitCode {
             .parse::<u64>()
             .map_err(|_| CliError::Usage(format!("row number must be 0 or more, got {n}")))
             .and_then(|row| cmd_fields(path, row)),
+        ["columns", path] => cmd_columns(path, None),
+        ["columns", path, n] => n
+            .parse::<u64>()
+            .map_err(|_| CliError::Usage(format!("row number must be 0 or more, got {n}")))
+            .and_then(|row| cmd_columns(path, Some(row))),
         ["sniff", path] => cmd_sniff(path),
         _ => Err(CliError::Usage("unknown command".to_string())),
     };
@@ -131,13 +140,16 @@ struct Indexed {
     format: Format,
     /// For CSV files.
     header: Option<CsvHeader>,
+    /// The kept fields, when asked for.
+    store: Option<ColumnStore>,
     /// Spent reading and indexing.
     secs: f64,
 }
 
 /// Detects the format, then indexes the whole file, starting after any CSV
-/// header. Fails if a CSV header is longer than 1 MB.
-fn build_index(path: &str) -> Result<Indexed, CliError> {
+/// header, and stores the chosen fields if `keep_fields`. Fails if a CSV header
+/// is longer than 1 MB.
+fn build_index(path: &str, keep_fields: bool) -> Result<Indexed, CliError> {
     let sample = read_sample(path)?;
     let format = sniff(&sample);
     let rule = RecordRule::for_format(format);
@@ -161,6 +173,12 @@ fn build_index(path: &str) -> Result<Indexed, CliError> {
     let mut file = open(path)?;
     file.seek(SeekFrom::Start(start))
         .map_err(io_context(format!("could not read {path}")))?;
+    let mut store = keep_fields.then(|| {
+        let records = sample.get(start as usize..).unwrap_or_default();
+        let whole = (sample.len() as u64) < SNIFF_BYTES;
+        let fields = choose_fields_in_sample(records, whole, format, header.as_ref());
+        ColumnStore::new(&fields, format)
+    });
     let mut buf = vec![0u8; CHUNK_BYTES];
     let mut indexer = RecordIndexer::new(start, rule);
     let started = Instant::now();
@@ -171,10 +189,18 @@ fn build_index(path: &str) -> Result<Indexed, CliError> {
         let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
             break;
         };
-        indexer.push(chunk);
+        match &mut store {
+            Some(s) => indexer.push_visiting(chunk, &mut |r| s.push(r)),
+            None => indexer.push(chunk),
+        }
     }
+    let index = match &mut store {
+        Some(s) => indexer.finish_visiting(&mut |r| s.push(r)),
+        None => indexer.finish(),
+    };
     Ok(Indexed {
-        index: indexer.finish(),
+        index,
+        store,
         rule,
         format,
         header,
@@ -189,7 +215,7 @@ fn cmd_index(path: &str) -> Result<(), CliError> {
         format,
         secs,
         ..
-    } = build_index(path)?;
+    } = build_index(path, false)?;
     let mib = index.end as f64 / (1024.0 * 1024.0);
     let report = format!(
         "format      {}\nbytes       {}\nrecords     {}\ncheckpoints {}\n\
@@ -209,7 +235,7 @@ fn cmd_index(path: &str) -> Result<(), CliError> {
 
 /// Prints record `row` exactly as stored; a CSV record may span lines.
 fn cmd_row(path: &str, row: u64) -> Result<(), CliError> {
-    let record = read_record(path, &build_index(path)?, row)?;
+    let record = read_record(path, &build_index(path, false)?, row)?;
     let mut out = io::stdout().lock();
     out.write_all(&record)
         .and_then(|()| out.write_all(b"\n"))
@@ -220,7 +246,7 @@ fn cmd_row(path: &str, row: u64) -> Result<(), CliError> {
 /// number or time it reads as. Fails after printing the readable fields if
 /// the record is malformed.
 fn cmd_fields(path: &str, row: u64) -> Result<(), CliError> {
-    let indexed = build_index(path)?;
+    let indexed = build_index(path, false)?;
     let record = read_record(path, &indexed, row)?;
     let mut lines = String::new();
     let mut failure = None;
@@ -247,7 +273,7 @@ fn cmd_fields(path: &str, row: u64) -> Result<(), CliError> {
             _ => String::new(),
         };
         let kind = match value.kind {
-            Kind::Escaped | Kind::Doubled | Kind::Bare => "text",
+            Kind::Quoted | Kind::Escaped | Kind::Doubled | Kind::Bare => "text",
             Kind::Number => "number",
             Kind::Bool => "bool",
             Kind::Null => "null",
@@ -264,6 +290,58 @@ fn cmd_fields(path: &str, row: u64) -> Result<(), CliError> {
         .write_all(lines.as_bytes())
         .map_err(io_context("could not write output"))?;
     failure.map_or(Ok(()), Err)
+}
+
+/// Without `row`: the kept fields, how each is stored, how many records lack
+/// it, memory, and speed. With `row`: that record's stored values, one per
+/// line, `-` where missing.
+fn cmd_columns(path: &str, row: Option<u64>) -> Result<(), CliError> {
+    let Indexed {
+        index, store, secs, ..
+    } = build_index(path, true)?;
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let mut out = String::new();
+    match row {
+        Some(row) => {
+            if row >= index.records {
+                return Err(CliError::RowOutOfRange {
+                    row,
+                    records: index.records,
+                });
+            }
+            for (column, spec) in store.fields().enumerate() {
+                let cell = store.cell(row as usize, column);
+                let value =
+                    cell.map_or_else(|| "-".to_string(), |c| c.to_string().replace('\n', " ↵ "));
+                out.push_str(&format!("{:<14} {}\n", spec.name, value));
+            }
+        }
+        None => {
+            for (spec, stats) in store.fields().zip(store.stats()) {
+                out.push_str(&format!(
+                    "{:<14} {:<12} missing {}\n",
+                    spec.name,
+                    spec.kind.as_str(),
+                    stats.missing
+                ));
+            }
+            let mib = index.end as f64 / (1024.0 * 1024.0);
+            out.push_str(&format!(
+                "records     {}\nfield heap  {:.1} MB ({:.1} bytes per record)\n\
+                 elapsed     {:.3} s\nthroughput  {:.0} MB/s\n",
+                index.records,
+                store.heap_bytes() as f64 / 1048576.0,
+                store.heap_bytes() as f64 / (index.records.max(1) as f64),
+                secs,
+                mib / secs.max(1e-9),
+            ));
+        }
+    }
+    io::stdout()
+        .write_all(out.as_bytes())
+        .map_err(io_context("could not write output"))
 }
 
 /// Reads record `row`, growing the read until the record fits.

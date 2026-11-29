@@ -16,6 +16,11 @@ use memchr::{memchr2_iter, memchr_iter};
 /// A start is saved for every this many records.
 pub const CHECKPOINT_EVERY: u64 = 64;
 
+/// The most of one record a visitor is shown. A record split across chunks is
+/// copied to be shown whole, so this caps the copy for a crafted file with no
+/// line breaks.
+pub const MAX_VISIT_BYTES: usize = 1 << 20;
+
 /// Where records end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordRule {
@@ -85,6 +90,8 @@ pub struct RecordIndexer {
     quotes: u64,
     records: u64,
     checkpoints: Vec<u64>,
+    /// The part of the current record seen in earlier chunks, when visiting.
+    carry: Vec<u8>,
 }
 
 impl RecordIndexer {
@@ -101,6 +108,7 @@ impl RecordIndexer {
             quotes: 0,
             records: 0,
             checkpoints: Vec::new(),
+            carry: Vec::new(),
         }
     }
 
@@ -117,26 +125,38 @@ impl RecordIndexer {
 
     /// Indexes the next chunk of the range.
     pub fn push(&mut self, chunk: &[u8]) {
+        self.push_inner::<false>(chunk, &mut |_| {});
+    }
+
+    /// Like [`push`](Self::push), also calling `visit` with every record that
+    /// ends in `chunk`, in row order, exactly as [`find_records`] would return
+    /// it. A record longer than [`MAX_VISIT_BYTES`] is shown cut to that.
+    pub fn push_visiting(&mut self, chunk: &[u8], visit: &mut impl FnMut(&[u8])) {
+        self.push_inner::<true>(chunk, visit);
+    }
+
+    /// `VISIT` is a constant, so plain indexing compiles without the visiting.
+    fn push_inner<const VISIT: bool>(&mut self, chunk: &[u8], visit: &mut impl FnMut(&[u8])) {
         match self.rule {
-            RecordRule::Lines => self.push_lines(chunk),
-            RecordRule::Csv => self.push_csv(chunk),
+            RecordRule::Lines => self.push_lines::<VISIT>(chunk, visit),
+            RecordRule::Csv => self.push_csv::<VISIT>(chunk, visit),
         }
         self.next_chunk_at += chunk.len() as u64;
     }
 
     /// Every line break ends a record.
-    fn push_lines(&mut self, chunk: &[u8]) {
+    fn push_lines<const VISIT: bool>(&mut self, chunk: &[u8], visit: &mut impl FnMut(&[u8])) {
         let mut segment_start = 0;
         for newline in memchr_iter(b'\n', chunk) {
-            self.end_record_at(chunk, segment_start, newline);
+            self.end_record_at::<VISIT>(chunk, segment_start, newline, visit);
             segment_start = newline + 1;
         }
-        self.note_tail(chunk, segment_start);
+        self.note_tail::<VISIT>(chunk, segment_start);
     }
 
     /// Every `"` flips the quote state; an escaped `""` flips twice, so it needs
     /// no special case.
-    fn push_csv(&mut self, chunk: &[u8]) {
+    fn push_csv<const VISIT: bool>(&mut self, chunk: &[u8], visit: &mut impl FnMut(&[u8])) {
         let mut segment_start = 0;
         for hit in memchr2_iter(b'"', b'\n', chunk) {
             if chunk.get(hit) == Some(&b'"') {
@@ -144,32 +164,55 @@ impl RecordIndexer {
                 self.quotes += 1;
                 self.record_is_blank = false;
             } else if !self.in_quote {
-                self.end_record_at(chunk, segment_start, hit);
+                self.end_record_at::<VISIT>(chunk, segment_start, hit, visit);
                 segment_start = hit + 1;
             }
         }
-        self.note_tail(chunk, segment_start);
+        self.note_tail::<VISIT>(chunk, segment_start);
     }
 
     /// Ends the record at the line break `newline`, counting it unless blank.
     /// Its part in `chunk` began at `segment_start`.
-    fn end_record_at(&mut self, chunk: &[u8], segment_start: usize, newline: usize) {
+    fn end_record_at<const VISIT: bool>(
+        &mut self,
+        chunk: &[u8],
+        segment_start: usize,
+        newline: usize,
+        visit: &mut impl FnMut(&[u8]),
+    ) {
         let segment = chunk.get(segment_start..newline).unwrap_or_default();
         if self.record_is_blank && !is_blank(segment) {
             self.record_is_blank = false;
         }
         if !self.record_is_blank {
             self.complete_record();
+            if VISIT {
+                let record = if self.record_start >= self.next_chunk_at {
+                    segment
+                } else {
+                    append_capped(&mut self.carry, segment);
+                    &self.carry
+                };
+                let end = trim_cr(0..record.len(), record).end;
+                visit(record.get(..end).unwrap_or_default());
+            }
+        }
+        if VISIT {
+            self.carry.clear();
         }
         self.record_start = self.next_chunk_at + newline as u64 + 1;
         self.record_is_blank = true;
     }
 
-    /// Notes whether the unfinished record at the end of `chunk` has content.
-    fn note_tail(&mut self, chunk: &[u8], segment_start: usize) {
+    /// Notes whether the unfinished record at the end of `chunk` has content,
+    /// and keeps it for the visitor.
+    fn note_tail<const VISIT: bool>(&mut self, chunk: &[u8], segment_start: usize) {
         let tail = chunk.get(segment_start..).unwrap_or_default();
         if self.record_is_blank && !is_blank(tail) {
             self.record_is_blank = false;
+        }
+        if VISIT {
+            append_capped(&mut self.carry, tail);
         }
     }
 
@@ -193,9 +236,17 @@ impl RecordIndexer {
 
     /// Completes the index, counting a last record with no line break or with a
     /// quoted value that never closes. Frees unused reserved memory.
-    pub fn finish(mut self) -> SparseIndex {
+    pub fn finish(self) -> SparseIndex {
+        self.finish_visiting(&mut |_| {})
+    }
+
+    /// Like [`finish`](Self::finish), showing `visit` the last record if it
+    /// had no line break.
+    pub fn finish_visiting(mut self, visit: &mut impl FnMut(&[u8])) -> SparseIndex {
         if !self.record_is_blank {
             self.complete_record();
+            let end = trim_cr(0..self.carry.len(), &self.carry).end;
+            visit(self.carry.get(..end).unwrap_or_default());
         }
         self.checkpoints.shrink_to_fit();
         SparseIndex {
@@ -206,6 +257,12 @@ impl RecordIndexer {
             quotes: self.quotes,
         }
     }
+}
+
+/// Appends as much of `bytes` as fits under [`MAX_VISIT_BYTES`].
+fn append_capped(carry: &mut Vec<u8>, bytes: &[u8]) {
+    let room = MAX_VISIT_BYTES.saturating_sub(carry.len());
+    carry.extend_from_slice(bytes.get(..room.min(bytes.len())).unwrap_or_default());
 }
 
 /// Empty or only `\r`.
@@ -361,6 +418,40 @@ mod tests {
         }
         assert_eq!(reference.records, 1000);
         assert_eq!(reference.checkpoints.len(), 16); // ceil(1000 / 64)
+    }
+
+    #[test]
+    fn visiting_shows_what_find_records_finds_at_any_chunk_size() {
+        let mut data = lines(300);
+        data.extend_from_slice(b"\r\n\n  spaced \r\nlast\r");
+        for rule in [RecordRule::Lines, RecordRule::Csv] {
+            let want: Vec<Vec<u8>> = find_records(&data, 0, usize::MAX, true, rule)
+                .into_iter()
+                .map(|r| data[r].to_vec())
+                .collect();
+            for size in [1, 2, 7, 64, 4096] {
+                let mut seen = Vec::new();
+                let mut ix = RecordIndexer::new(0, rule);
+                for c in data.chunks(size) {
+                    ix.push_visiting(c, &mut |r| seen.push(r.to_vec()));
+                }
+                let index = ix.finish_visiting(&mut |r| seen.push(r.to_vec()));
+                assert_eq!(seen, want, "{rule:?} chunk {size}");
+                assert_eq!(index.records as usize, want.len());
+            }
+        }
+    }
+
+    #[test]
+    fn visiting_caps_one_huge_record() {
+        let data = vec![b'x'; MAX_VISIT_BYTES + 10];
+        let mut longest = 0;
+        let mut ix = RecordIndexer::new(0, RecordRule::Lines);
+        for c in data.chunks(4096) {
+            ix.push_visiting(c, &mut |r| longest = longest.max(r.len()));
+        }
+        ix.finish_visiting(&mut |r| longest = longest.max(r.len()));
+        assert_eq!(longest, MAX_VISIT_BYTES);
     }
 
     #[test]

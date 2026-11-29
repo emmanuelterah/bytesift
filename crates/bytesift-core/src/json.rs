@@ -5,8 +5,7 @@
 //! Skipped values are not checked: `{"a":[1,}` reads as one field, `a`, whose
 //! raw value is malformed. Duplicate keys are all returned, in order.
 
-use crate::fields::{quoted_end as string_end, Field, FieldError, Key, Kind, Problem, Value};
-use std::borrow::Cow;
+use crate::fields::{quoted_end as string_end, Field, FieldError, Key, Kind, Name, Problem, Value};
 
 /// The fields of one JSON object, in order. After an error, nothing more.
 #[derive(Debug, Clone)]
@@ -71,7 +70,7 @@ impl<'a> JsonFields<'a> {
         if self.peek() != Some(b'"') {
             return self.fail(Problem::ExpectedKey);
         }
-        let Some(key_end) = string_end(self.buf, self.pos) else {
+        let Some((key_end, key_escaped)) = string_end(self.buf, self.pos) else {
             return self.fail(Problem::UnclosedQuote);
         };
         let raw_key = self.buf.get(self.pos + 1..key_end - 1).unwrap_or_default();
@@ -87,7 +86,7 @@ impl<'a> JsonFields<'a> {
             Err(problem) => return self.fail(problem),
         };
         self.state = State::AfterValue;
-        let key = Key::Name(decode_key(raw_key));
+        let key = Key::Name(Name::new(raw_key, key_escaped));
         Some(Ok(Field { key, value }))
     }
 
@@ -95,10 +94,10 @@ impl<'a> JsonFields<'a> {
     fn read_value(&mut self) -> Result<Value<'a>, Problem> {
         let start = self.pos;
         let (end, kind) = match self.peek() {
-            Some(b'"') => (
-                string_end(self.buf, start).ok_or(Problem::UnclosedQuote)?,
-                Kind::Escaped,
-            ),
+            Some(b'"') => match string_end(self.buf, start).ok_or(Problem::UnclosedQuote)? {
+                (end, true) => (end, Kind::Escaped),
+                (end, false) => (end, Kind::Quoted),
+            },
             Some(b'{') => (
                 nested_end(self.buf, start).ok_or(Problem::UnclosedBracket)?,
                 Kind::Object,
@@ -115,7 +114,7 @@ impl<'a> JsonFields<'a> {
         };
         self.pos = end;
         let raw = match kind {
-            Kind::Escaped => self.buf.get(start + 1..end - 1),
+            Kind::Escaped | Kind::Quoted => self.buf.get(start + 1..end - 1),
             _ => self.buf.get(start..end),
         };
         Ok(Value {
@@ -163,11 +162,6 @@ impl<'a> Iterator for JsonFields<'a> {
     }
 }
 
-/// Keys rarely hold escapes, so most borrow.
-fn decode_key(raw: &[u8]) -> Cow<'_, str> {
-    crate::fields::decode_escaped(raw)
-}
-
 /// The offset just past the bracket closing the one at `start`. Brackets
 /// inside strings don't count.
 fn nested_end(buf: &[u8], start: usize) -> Option<usize> {
@@ -176,7 +170,7 @@ fn nested_end(buf: &[u8], start: usize) -> Option<usize> {
     while let Some(&byte) = buf.get(at) {
         match byte {
             b'"' => {
-                at = string_end(buf, at)?;
+                at = string_end(buf, at)?.0;
                 continue;
             }
             b'{' | b'[' => depth += 1,
@@ -223,7 +217,11 @@ mod tests {
                     let Key::Name(name) = f.key else {
                         panic!("JSON keys are names")
                     };
-                    (name.into_owned(), f.value.kind, f.value.text().into_owned())
+                    (
+                        name.text().into_owned(),
+                        f.value.kind,
+                        f.value.text().into_owned(),
+                    )
                 })
             })
             .collect()

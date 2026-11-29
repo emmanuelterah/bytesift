@@ -5,6 +5,7 @@
  * boundaries, runs one shard per slice and routes row requests.
  */
 import {
+  chooseFields,
   csvHeaderEnd,
   findRecords,
   firstRecordStart,
@@ -16,9 +17,11 @@ import {
 import { compileEngine, startEngine } from "./wasm";
 import {
   MAX_ROWS_PER_REQUEST,
+  type FieldSpec,
   type Format,
   type OpenedInfo,
   type RowView,
+  type ShardRow,
   type ShardEvent,
   type ShardRequest,
   type UiEvent,
@@ -45,7 +48,7 @@ class SupersededError extends Error {
 
 /** A row request awaiting a shard's reply. */
 interface PendingRows {
-  resolve: (rows: { text: string; truncated: boolean }[]) => void;
+  resolve: (rows: ShardRow[]) => void;
   reject: (error: Error) => void;
 }
 
@@ -69,6 +72,9 @@ interface IndexedShard {
   indexBytes: number;
   wasmBytes: number;
   quotes: number;
+  fieldBytes: number;
+  missing: number[];
+  storedKinds: number[];
 }
 
 /**
@@ -138,8 +144,10 @@ async function open(original: File): Promise<OpenedInfo> {
 
   const sample = new Uint8Array(await file.slice(0, SNIFF_BYTES).arrayBuffer());
   const format = sniffFormat(sample) as Format;
-  const { dataStart, header } =
-    format === "csv" ? csvHeader(sample, sample.length >= file.size) : { dataStart: 0 };
+  const whole = sample.length >= file.size;
+  const { dataStart, header, headerRecord } =
+    format === "csv" ? csvHeader(sample, whole) : { dataStart: 0 };
+  const fields = chooseFieldsFor(sample.subarray(dataStart), whole, format, headerRecord);
   const wantedShards =
     file.size < SINGLE_SHARD_BELOW_BYTES
       ? 1
@@ -149,7 +157,8 @@ async function open(original: File): Promise<OpenedInfo> {
 
   const started = performance.now();
   const averageBytes = averageRecordBytes(sample);
-  const index = (todo: Slice[]) => indexSlices(mine, module, file, todo, averageBytes, format);
+  const index = (todo: Slice[]) =>
+    indexSlices(mine, module, file, todo, { averageBytes, format, fields });
   let done = await index(slices);
   stillCurrent();
   let repairedBoundaries = 0;
@@ -178,24 +187,53 @@ async function open(original: File): Promise<OpenedInfo> {
     shards: mine.shards.length,
     repairedBoundaries,
     indexMs,
+    fields: fields.map((field, i) => ({
+      ...field,
+      // Widening only ever raises the code (small number 2 to number 3).
+      kind: Math.max(field.kind, ...done.map((d) => d.storedKinds[i] ?? field.kind)),
+      missing: done.reduce((sum, d) => sum + (d.missing[i] ?? 0), 0),
+    })),
+    fieldBytes: done.reduce((sum, d) => sum + d.fieldBytes, 0),
     indexBytes: done.reduce((sum, d) => sum + d.indexBytes, 0),
     wasmBytes: done.reduce((sum, d) => sum + d.wasmBytes, 0),
   };
 }
 
+/** The fields worth keeping, chosen from the records in `records`. */
+function chooseFieldsFor(
+  records: Uint8Array,
+  whole: boolean,
+  format: Format,
+  headerRecord: Uint8Array | undefined,
+): FieldSpec[] {
+  const choice = chooseFields(records, whole, format, headerRecord ?? new Uint8Array());
+  try {
+    return Array.from({ length: choice.len() }, (_, i) => ({
+      name: choice.name(i),
+      kind: choice.kind(i),
+      column: choice.column(i),
+    }));
+  } finally {
+    choice.free();
+  }
+}
+
 /**
- * Returns where the first record after the header starts, and the header text.
- * Throws if the header doesn't end within `sample`.
+ * Returns where the first record after the header starts, and the header as
+ * text and as bytes. Throws if the header doesn't end within `sample`.
  */
-function csvHeader(sample: Uint8Array, wholeFile: boolean): { dataStart: number; header: string } {
+function csvHeader(
+  sample: Uint8Array,
+  wholeFile: boolean,
+): { dataStart: number; header: string; headerRecord: Uint8Array } {
   const end = csvHeaderEnd(sample, wholeFile);
   if (end < 0) {
     throw new Error("The CSV header row is longer than 1 MB, so the file can't be read as CSV.");
   }
   const headerBytes = sample.subarray(0, end);
   const span = findRecords(headerBytes, 0, 1, true, "csv");
-  const header = new TextDecoder().decode(headerBytes.subarray(span[0] ?? 0, span[1] ?? 0));
-  return { dataStart: end, header };
+  const headerRecord = headerBytes.subarray(span[0] ?? 0, span[1] ?? 0);
+  return { dataStart: end, header: new TextDecoder().decode(headerRecord), headerRecord };
 }
 
 /** 256 if `sample` has no line break. */
@@ -314,8 +352,7 @@ function indexSlices(
   module: WebAssembly.Module,
   file: File,
   slices: Slice[],
-  averageBytes: number,
-  format: Format,
+  how: { averageBytes: number; format: Format; fields: FieldSpec[] },
 ): Promise<IndexedShard[]> {
   const bytesDone = new Array<number>(slices.length).fill(0);
   const bytesTotal = slices.reduce((sum, [start, end]) => sum + end - start, 0);
@@ -360,6 +397,9 @@ function indexSlices(
                 indexBytes: message.indexBytes,
                 wasmBytes: message.wasmBytes,
                 quotes: message.quotes,
+                fieldBytes: message.fieldBytes,
+                missing: message.missing,
+                storedKinds: message.storedKinds,
               });
             } else if (message.type === "rows") {
               shard.pending.get(message.reqId)?.resolve(message.rows);
@@ -381,10 +421,11 @@ function indexSlices(
             shard: i,
             module,
             file,
-            format,
+            format: how.format,
+            fields: how.fields,
             start,
             end,
-            averageRecordBytes: averageBytes,
+            averageRecordBytes: how.averageBytes,
           };
           worker.postMessage(init);
         }),
@@ -448,7 +489,7 @@ function shardHolding(current: Session, row: number): ShardHandle {
 
 /** One message for the whole batch. */
 function askShard(shard: ShardHandle, localFrom: number, count: number) {
-  return new Promise<{ text: string; truncated: boolean }[]>((resolve, reject) => {
+  return new Promise<ShardRow[]>((resolve, reject) => {
     const reqId = nextShardRequestId++;
     shard.pending.set(reqId, { resolve, reject });
     const request: ShardRequest = { type: "rows", reqId, localFrom, count };

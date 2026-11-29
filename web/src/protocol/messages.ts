@@ -7,14 +7,32 @@
 /** The formats the engine recognises. */
 export type Format = "jsonl" | "logfmt" | "csv" | "text";
 
-/** One record, ready to display. */
-export interface RowView {
-  /** In the whole file, from 0. */
-  row: number;
+/** One record as a shard returns it. */
+export interface ShardRow {
   /** Cut to {@link ROW_TEXT_LIMIT} characters. */
   text: string;
   /** `text` is shorter than the record. */
   truncated: boolean;
+  /** The stored fields, in {@link OpenedInfo.fields} order; null where missing. */
+  fields: (string | null)[];
+}
+
+/** One record, ready to display. */
+export interface RowView extends ShardRow {
+  /** In the whole file, from 0. */
+  row: number;
+}
+
+/** How a kept field is stored; the order matches the engine's codes 0 to 4. */
+export const STORED_KINDS = ["time", "level", "small number", "number", "text"] as const;
+
+/** A field kept in memory, as chosen when the file opened. */
+export interface FieldSpec {
+  name: string;
+  /** Index into {@link STORED_KINDS}. */
+  kind: number;
+  /** CSV column, or -1 for a named key. */
+  column: number;
 }
 
 export const ROW_TEXT_LIMIT = 16 * 1024;
@@ -40,6 +58,13 @@ export interface OpenedInfo {
   format: Format;
   /** Only for CSV; not counted as a record. */
   header?: string;
+  /**
+   * Fields kept in memory, with how many records lack each. A small-number
+   * field that met a bigger value is reported as a number.
+   */
+  fields: (FieldSpec & { missing: number })[];
+  /** Heap bytes of every shard's stored fields. */
+  fieldBytes: number;
   rows: number;
   shards: number;
   /**
@@ -79,6 +104,8 @@ export type ShardRequest =
       module: WebAssembly.Module;
       file: File;
       format: Format;
+      /** Fields to store while indexing. */
+      fields: FieldSpec[];
       /** Always a record start. */
       start: number;
       end: number;
@@ -100,6 +127,11 @@ export type ShardEvent =
       wasmBytes: number;
       /** CSV only, else 0; shows whether the next shard starts inside quotes. */
       quotes: number;
+      fieldBytes: number;
+      /** Per field, in order. */
+      missing: number[];
+      /** Per field, in order: the kind each ended up stored as. */
+      storedKinds: number[];
     }
-  | { type: "rows"; reqId: number; rows: { text: string; truncated: boolean }[] }
+  | { type: "rows"; reqId: number; rows: ShardRow[] }
   | { type: "error"; shard: number; reqId?: number; message: string };

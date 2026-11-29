@@ -108,7 +108,9 @@ mod oracle {
                 };
                 assert_eq!(name, k, "case {case}: {record}");
                 match (field.value.kind, v) {
-                    (Kind::Escaped, Json::String(s)) => assert_eq!(&field.value.text(), s),
+                    (Kind::Escaped | Kind::Quoted, Json::String(s)) => {
+                        assert_eq!(&field.value.text(), s)
+                    }
                     (Kind::Number, Json::Number(n)) => {
                         assert_eq!(field.value.number(), n.as_f64(), "case {case}: {record}")
                     }

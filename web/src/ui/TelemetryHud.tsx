@@ -1,12 +1,16 @@
 import { For } from "solid-js";
 import { engine } from "../engine";
+import { STORED_KINDS } from "../protocol/messages";
 import { bytes, count } from "./format";
 import { requestsSinceLoad } from "./networkAudit";
 
-/** One labelled figure. `tone` colours the value. */
-function Badge(props: { label: string; value: string; tone?: "good" | "warn" }) {
+/** One labelled figure. `tone` colours the value; `detail` shows on hover. */
+function Badge(props: { label: string; value: string; tone?: "good" | "warn"; detail?: string }) {
   return (
-    <div class="flex flex-col rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5">
+    <div
+      class="flex flex-col rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5"
+      title={props.detail}
+    >
       <span class="text-[11px] uppercase tracking-wide text-zinc-500">{props.label}</span>
       <span
         class="font-mono text-sm"
@@ -23,7 +27,7 @@ function Badge(props: { label: string; value: string; tone?: "good" | "warn" }) 
 
 /** Figures about the open file, and the request count: green at 0, else amber. */
 export default function TelemetryHud() {
-  const figures = () => {
+  const figures = (): { label: string; value: string; detail?: string }[] => {
     const file = engine.info();
     if (!file) return [];
     const mbPerSec = file.size / 1048576 / Math.max(file.indexMs / 1000, 1e-3);
@@ -39,12 +43,24 @@ export default function TelemetryHud() {
       { label: "Index time", value: `${file.indexMs.toFixed(0)} ms` },
       { label: "Ingest", value: `${mbPerSec.toFixed(0)} MB/s` },
       { label: "Index heap", value: bytes(file.indexBytes) },
+      {
+        label: "Stored fields",
+        value: `${file.fields.length} · ${bytes(file.fieldBytes)}`,
+        detail: file.fields
+          .map((f) => {
+            const missing = f.missing ? `, ${count(f.missing)} missing` : "";
+            return `${f.name} (${STORED_KINDS[f.kind] ?? "?"}${missing})`;
+          })
+          .join("\n"),
+      },
       { label: "WASM memory", value: bytes(file.wasmBytes) },
     ];
   };
   return (
     <div class="flex flex-wrap gap-2">
-      <For each={figures()}>{(f) => <Badge label={f.label} value={f.value} />}</For>
+      <For each={figures()}>
+        {(f) => <Badge label={f.label} value={f.value} detail={f.detail} />}
+      </For>
       <Badge
         label="Network since load"
         value={`${requestsSinceLoad()} requests`}

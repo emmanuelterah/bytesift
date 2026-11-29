@@ -22,10 +22,64 @@ pub struct Field<'a> {
 /// How a field is named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key<'a> {
-    /// JSON and logfmt keys, decoded.
-    Name(Cow<'a, str>),
+    /// JSON and logfmt keys.
+    Name(Name<'a>),
     /// CSV columns, from 0; names come from [`CsvHeader`](crate::csv::CsvHeader).
     Column(usize),
+}
+
+/// A key as written in the record, decoded only on request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Name<'a> {
+    raw: &'a [u8],
+    /// Holds backslash escapes.
+    escaped: bool,
+}
+
+impl<'a> Name<'a> {
+    /// A key as found between its quotes (or bare, for logfmt).
+    pub fn new(raw: &'a [u8], escaped: bool) -> Self {
+        Self { raw, escaped }
+    }
+
+    /// Escapes decoded, invalid UTF-8 replaced with `�`.
+    pub fn text(&self) -> Cow<'a, str> {
+        if self.escaped {
+            decode_escaped(self.raw)
+        } else {
+            String::from_utf8_lossy(self.raw)
+        }
+    }
+
+    /// Compares without decoding unless the key has escapes.
+    pub fn is(&self, name: &str) -> bool {
+        if self.escaped {
+            self.text() == name
+        } else {
+            self.raw == name.as_bytes()
+        }
+    }
+}
+
+impl fmt::Display for Name<'_> {
+    /// The decoded key.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+impl PartialEq<str> for Name<'_> {
+    /// See [`Name::is`].
+    fn eq(&self, other: &str) -> bool {
+        self.is(other)
+    }
+}
+
+impl PartialEq<String> for Name<'_> {
+    /// See [`Name::is`].
+    fn eq(&self, other: &String) -> bool {
+        self.is(other)
+    }
 }
 
 /// A field's value, still encoded as it is in the record.
@@ -40,7 +94,10 @@ pub struct Value<'a> {
 /// What a value's bytes are, which decides how they decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Quoted, with backslash escapes: JSON strings, quoted logfmt values.
+    /// Quoted with no backslash escapes: most JSON strings and quoted logfmt
+    /// values, which need no decoding.
+    Quoted,
+    /// Quoted, with backslash escapes.
     Escaped,
     /// A quoted CSV value, where `""` stands for `"`.
     Doubled,
@@ -66,9 +123,23 @@ impl<'a> Value<'a> {
     pub fn text(&self) -> Cow<'a, str> {
         match self.kind {
             Kind::Escaped => decode_escaped(self.raw),
+            Kind::Quoted => String::from_utf8_lossy(self.raw),
             Kind::Doubled => decode_doubled(self.raw),
             Kind::Flag => Cow::Borrowed("true"),
             _ => String::from_utf8_lossy(self.raw),
+        }
+    }
+
+    /// The value's text as bytes, decoded but not checked for UTF-8. Borrows
+    /// unless there are escapes, so comparing and hashing it is cheap.
+    pub fn text_bytes(&self) -> Cow<'a, [u8]> {
+        match self.kind {
+            Kind::Escaped => Cow::Owned(decode_escaped(self.raw).into_owned().into_bytes()),
+            Kind::Doubled if self.raw.windows(2).any(|w| w == b"\"\"") => {
+                Cow::Owned(decode_doubled(self.raw).into_owned().into_bytes())
+            }
+            Kind::Flag => Cow::Borrowed(b"true"),
+            _ => Cow::Borrowed(self.raw),
         }
     }
 
@@ -92,8 +163,8 @@ impl<'a> Value<'a> {
     /// The value as milliseconds since 1970, in any form [`time`] understands.
     pub fn timestamp(&self) -> Option<i64> {
         match self.kind {
-            Kind::Number | Kind::Bare => time::parse_timestamp(self.raw),
-            Kind::Escaped | Kind::Doubled => time::parse_timestamp(self.text().as_bytes()),
+            Kind::Number | Kind::Bare | Kind::Quoted => time::parse_timestamp(self.raw),
+            Kind::Escaped | Kind::Doubled => time::parse_timestamp(&self.text_bytes()),
             _ => None,
         }
     }
@@ -251,14 +322,16 @@ fn hex4(digits: Option<&[u8]>) -> Option<u32> {
 }
 
 /// The offset just past the closing quote of the string opening at `start`,
-/// where a backslash escapes the byte after it.
-pub(crate) fn quoted_end(buf: &[u8], start: usize) -> Option<usize> {
+/// where a backslash escapes the byte after it, and whether any did.
+pub(crate) fn quoted_end(buf: &[u8], start: usize) -> Option<(usize, bool)> {
     let mut at = start + 1;
+    let mut escaped = false;
     loop {
         let found = at + memchr::memchr2(b'"', b'\\', buf.get(at..)?)?;
         if buf.get(found) == Some(&b'"') {
-            return Some(found + 1);
+            return Some((found + 1, escaped));
         }
+        escaped = true;
         at = found + 2;
     }
 }

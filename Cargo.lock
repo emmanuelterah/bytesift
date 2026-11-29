@@ -19,6 +19,7 @@ dependencies = [
 name = "bytesift-core"
 version = "0.1.0"
 dependencies = [
+ "bytesift-gen",
  "memchr",
  "serde_json",
 ]

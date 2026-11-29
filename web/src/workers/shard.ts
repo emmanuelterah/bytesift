@@ -10,6 +10,7 @@ import {
   ROW_TEXT_LIMIT,
   type Format,
   type ShardEvent,
+  type ShardRow,
   type ShardRequest,
 } from "../protocol/messages";
 
@@ -45,7 +46,8 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
     if (request.type === "init") {
       await indexRange(request);
     } else {
-      send({ type: "rows", reqId: request.reqId, rows: await readRows(request) });
+      const rows = await readRows(request);
+      send({ type: "rows", reqId: request.reqId, rows: withFields(rows, request.localFrom) });
     }
   } catch (err) {
     send({
@@ -68,7 +70,15 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
 async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Promise<void> {
   const engine = await startEngine(request.module);
   const estimatedRecords = Math.ceil((request.end - request.start) / request.averageRecordBytes);
-  const index = new Shard(request.start, estimatedRecords, request.format);
+  const fields = request.fields;
+  const index = new Shard(
+    request.start,
+    estimatedRecords,
+    request.format,
+    fields.map((f) => f.name),
+    Uint8Array.from(fields.map((f) => f.kind)),
+    Int32Array.from(fields.map((f) => f.column)),
+  );
   state = {
     id: request.shard,
     index,
@@ -108,6 +118,9 @@ async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Pro
     indexBytes: index.indexBytes(),
     wasmBytes: engine.memory.buffer.byteLength,
     quotes: index.quoteCount(),
+    fieldBytes: index.fieldBytes(),
+    missing: Array.from(index.missingCounts()),
+    storedKinds: Array.from(index.storedKinds()),
   });
 }
 
@@ -180,6 +193,16 @@ async function stepPast(
     inQuote = found === -2;
   }
   return [end, 0];
+}
+
+/** Adds each row's stored fields, read in one engine call. */
+function withFields(rows: Omit<ShardRow, "fields">[], localFrom: number): ShardRow[] {
+  const cells = state?.index.cells(localFrom, rows.length) ?? [];
+  const width = rows.length > 0 ? cells.length / rows.length : 0;
+  return rows.map((row, i) => ({
+    ...row,
+    fields: cells.slice(i * width, (i + 1) * width) as (string | null)[],
+  }));
 }
 
 /**

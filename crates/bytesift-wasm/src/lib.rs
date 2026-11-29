@@ -4,38 +4,74 @@
 //! Byte offsets cross into JavaScript as `f64`, exact up to 2^53 (8 PiB).
 //! Formats are passed by name; an unknown name throws.
 
-use bytesift_core::{self as core, csv, Format, RecordIndexer, RecordRule, Scan, SparseIndex};
+use bytesift_core::schema::choose_fields_in_sample;
+use bytesift_core::{
+    self as core, csv, ColumnStore, CsvHeader, FieldSpec, Format, RecordIndexer, RecordRule, Scan,
+    SparseIndex, StoredKind,
+};
 use wasm_bindgen::prelude::*;
 
-/// One shard worker's index: being built, then finished.
+/// One shard worker's index and stored fields: being built, then finished.
 #[wasm_bindgen]
 pub struct Shard {
     indexer: Option<RecordIndexer>,
     index: Option<SparseIndex>,
+    /// `None` when no fields are kept.
+    store: Option<ColumnStore>,
 }
 
 #[wasm_bindgen]
 impl Shard {
-    /// Starts an index at record start `start`. `estimated_records` reserves
+    /// Starts an index at record start `start`, keeping the fields described by
+    /// `names`, `kinds` (see [`FieldChoice::kind`]) and `columns` (-1 for named
+    /// keys), which must be the same length. `estimated_records` reserves
     /// memory up front (0 if unknown).
     #[wasm_bindgen(constructor)]
-    pub fn new(start: f64, estimated_records: f64, format: &str) -> Result<Shard, JsError> {
+    pub fn new(
+        start: f64,
+        estimated_records: f64,
+        format: &str,
+        names: Vec<String>,
+        kinds: Vec<u8>,
+        columns: Vec<i32>,
+    ) -> Result<Shard, JsError> {
+        let format_parsed = Format::parse(format)
+            .ok_or_else(|| JsError::new(&format!("unknown log format: {format}")))?;
+        if names.len() != kinds.len() || names.len() != columns.len() {
+            return Err(JsError::new(
+                "field names, kinds and columns differ in length",
+            ));
+        }
+        let mut specs = Vec::with_capacity(names.len());
+        for ((name, kind), column) in names.into_iter().zip(kinds).zip(columns) {
+            let kind = StoredKind::from_u8(kind)
+                .ok_or_else(|| JsError::new(&format!("unknown field kind {kind}")))?;
+            let column = usize::try_from(column).ok();
+            specs.push(FieldSpec { name, column, kind });
+        }
+        let store = (!specs.is_empty()).then(|| ColumnStore::new(&specs, format_parsed));
         Ok(Shard {
             indexer: Some(RecordIndexer::with_estimated_records(
                 start as u64,
-                rule_for(format)?,
+                RecordRule::for_format(format_parsed),
                 estimated_records as u64,
             )),
             index: None,
+            store,
         })
     }
 
-    /// Indexes the next chunk. Throws once finished.
+    /// Indexes the next chunk and stores its records' fields. Throws once
+    /// finished.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), JsError> {
-        self.indexer
+        let indexer = self
+            .indexer
             .as_mut()
-            .ok_or_else(|| JsError::new("this shard's index is already finished"))?
-            .push(chunk);
+            .ok_or_else(|| JsError::new("this shard's index is already finished"))?;
+        match &mut self.store {
+            Some(store) => indexer.push_visiting(chunk, &mut |record| store.push(record)),
+            None => indexer.push(chunk),
+        }
         Ok(())
     }
 
@@ -45,8 +81,56 @@ impl Shard {
             .indexer
             .take()
             .ok_or_else(|| JsError::new("this shard's index is already finished"))?;
-        self.index = Some(indexer.finish());
+        self.index = Some(match &mut self.store {
+            Some(store) => indexer.finish_visiting(&mut |record| store.push(record)),
+            None => indexer.finish(),
+        });
         Ok(())
+    }
+
+    /// The stored fields of `count` rows from shard-local `from`, row by row:
+    /// one string per kept field, or null where it is missing.
+    pub fn cells(&self, from: f64, count: f64) -> Vec<JsValue> {
+        let Some(store) = &self.store else {
+            return Vec::new();
+        };
+        let columns = store.fields().count();
+        let from = from as usize;
+        let end = from.saturating_add(count as usize).min(store.rows());
+        let mut out = Vec::with_capacity(end.saturating_sub(from) * columns);
+        for row in from..end {
+            for column in 0..columns {
+                out.push(
+                    store
+                        .cell(row, column)
+                        .map_or(JsValue::NULL, |c| c.to_string().into()),
+                );
+            }
+        }
+        out
+    }
+
+    /// Heap bytes of the stored fields, 0 if none are kept.
+    #[wasm_bindgen(js_name = fieldBytes)]
+    pub fn field_bytes(&self) -> f64 {
+        self.store.as_ref().map_or(0.0, |s| s.heap_bytes() as f64)
+    }
+
+    /// Records missing each kept field, in field order.
+    #[wasm_bindgen(js_name = missingCounts)]
+    pub fn missing_counts(&self) -> Vec<f64> {
+        self.store.as_ref().map_or_else(Vec::new, |s| {
+            s.stats().map(|st| st.missing as f64).collect()
+        })
+    }
+
+    /// The kinds the fields ended up stored as, which can differ from those
+    /// asked for: a small-number field widens when a value doesn't fit.
+    #[wasm_bindgen(js_name = storedKinds)]
+    pub fn stored_kinds(&self) -> Vec<u8> {
+        self.store
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.fields().map(|f| f.kind as u8).collect())
     }
 
     /// Records so far, or in total once finished.
@@ -83,6 +167,64 @@ impl Shard {
             .as_ref()
             .map_or(0.0, |index| index.heap_bytes() as f64)
     }
+}
+
+/// The fields chosen for a file. See `schema::choose_fields`.
+#[wasm_bindgen]
+pub struct FieldChoice {
+    specs: Vec<FieldSpec>,
+}
+
+#[wasm_bindgen]
+impl FieldChoice {
+    /// How many fields were chosen.
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    /// True if no field qualified.
+    #[wasm_bindgen(js_name = isEmpty)]
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    /// Field `i`'s name; empty past the end.
+    pub fn name(&self, i: usize) -> String {
+        self.specs
+            .get(i)
+            .map_or_else(String::new, |s| s.name.clone())
+    }
+
+    /// Field `i`'s storage: 0 time, 1 level, 2 small number, 3 number, 4 text;
+    /// 255 past the end.
+    pub fn kind(&self, i: usize) -> u8 {
+        self.specs.get(i).map_or(255, |s| s.kind as u8)
+    }
+
+    /// Field `i`'s CSV column, or -1 for a named key or past the end.
+    pub fn column(&self, i: usize) -> i32 {
+        self.specs
+            .get(i)
+            .and_then(|s| s.column)
+            .and_then(|c| i32::try_from(c).ok())
+            .unwrap_or(-1)
+    }
+}
+
+/// `schema::choose_fields_in_sample`. `header` is a CSV file's header record,
+/// or empty.
+#[wasm_bindgen(js_name = chooseFields)]
+pub fn choose_fields(
+    sample: &[u8],
+    whole: bool,
+    format: &str,
+    header: &[u8],
+) -> Result<FieldChoice, JsError> {
+    let format = Format::parse(format)
+        .ok_or_else(|| JsError::new(&format!("unknown log format: {format}")))?;
+    let header = (!header.is_empty()).then(|| CsvHeader::parse(header));
+    let specs = choose_fields_in_sample(sample, whole, format, header.as_ref());
+    Ok(FieldChoice { specs })
 }
 
 /// Errors with the name if it isn't a known format.
