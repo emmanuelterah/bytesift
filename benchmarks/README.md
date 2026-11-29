@@ -98,8 +98,8 @@ same, so its results can't stand in for Safari's.
 
 Milestone 2 ends when a 2 GB file scrolls smoothly. The scroll test checks
 that in the real log view, with the real file, so it measures what you would
-feel rather than a stand-in. It's **Run scroll test** in the app's **File details**
-panel, available once a file's fields have been read.
+feel rather than a stand-in. It's **Run scroll test** on the app's **File**
+page, available once a file's fields have been read.
 
 It takes about 16 seconds and touches nothing but the view:
 
@@ -141,8 +141,9 @@ budgeted is explained in §5 of `docs/ARCHITECTURE.md`.
 2. Build and serve the app (`npm run wasm && npm run build && npm run
    preview` in `web/`), open it, and open the file.
 3. Wait until the line above the rows no longer says "Reading the kept
-   fields", then open **File details**, press **Run scroll test** and leave
-   the mouse alone until it finishes. Keep the window at the size you normally
+   fields", then open the **File** page, press **Run scroll test** and
+   leave the mouse alone until it finishes; it switches to the Lines page
+   itself. Keep the window at the size you normally
    use; a taller window draws more rows.
 4. Save the results and move the file into `results/`. Repeat in each
    browser.

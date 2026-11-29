@@ -103,6 +103,8 @@ below say how each one plays out.
 | [ADR-017](adr/017-security-policy-in-the-page.md) | Writing the security policy into the page itself, so the browser enforces privacy on any host |
 | [ADR-018](adr/018-browser-minimums.md) | Supporting Chrome and Edge 108, Firefox 114 and Safari 16.4, the first versions with every feature used |
 | [ADR-019](adr/019-graphite-and-porcelain.md) | One design system in two appearances, with colour kept for meaning and the log in a bundled typeface |
+| [ADR-020](adr/020-a-page-for-each-part.md) | A page each for the lines, the timeline and the file, so no part is squeezed on a small window |
+| [ADR-021](adr/021-finishing-pass.md) | Headline figures on the timeline, a search field that colours and completes, a welcome screen and a mark |
 
 ---
 
@@ -118,7 +120,7 @@ compiled to WebAssembly (the format browsers use to run compiled code).
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │ The page (SolidJS)                                                   │
-│ Top bar, search field, timeline, log table, record inspector         │
+│ Top bar, page control, search field; the Lines, Timeline, File pages │
 └──────────────────────────────────┬───────────────────────────────────┘
                                    │  requests and replies
 ┌──────────────────────────────────▼───────────────────────────────────┐
@@ -242,8 +244,8 @@ order.
    requests for rows between pieces of the file, so scrolling keeps working.
    A record split between two pieces is put back together from a small
    carry-over buffer, capped at 1 MB so a file with no line breaks can't use
-   unbounded memory. The log table's toolbar shows progress, and File details
-   the fields and their memory. Rows fetched before the fields were ready are
+   unbounded memory. The Lines page shows progress, and the File page the
+   fields and their memory. Rows fetched before the fields were ready are
    fetched again.
 
 Reading fields costs about twenty times as much per byte as finding where
@@ -473,7 +475,7 @@ far more records than usual pass 150 MB, and then only by a little: about
 156 MB for 1 GB of compact CSV with seven fields. Dropping fields on my own
 would make searches on them slower without saying why, and the field picker
 already lets anyone who cares about memory drop the fields they don't need.
-File details shows what the kept fields cost, so the trade is in plain view.
+The File page shows what the kept fields cost, so the trade is in plain view.
 
 Storing fields is the slow part. On one core, reading every record's fields
 runs at 390 MB/s natively for JSON lines and 230 MB/s for CSV, whose records
@@ -784,6 +786,12 @@ the time axis stays the same when a search is shown, so bars line up.
 
 The chart is drawn to be read, not just seen:
 
+- **The answer comes first.** Three figures sit above the chart: how many
+  lines or matches, and what share of the file; the busiest bar, with its
+  count and share; and the share of errors, in red when there are any.
+  They say in a glance what the bars show in detail (ADR-021).
+- **Bars are a soft body with a firm top.** The top edge carries the count,
+  so neighbouring bars of nearly the same height still read apart.
 - **Counts have a scale.** Three gridlines mark zero, half and the top, at a
   round number: 1, 2, 2.5 or 5 times a power of ten, written as `12.5k`.
 - **Time has a scale.** Ticks fall on round times, about one per 90 pixels,
@@ -803,6 +811,11 @@ When a search finishes, the bars change from the file's counts to the
 matches' in one spring-eased movement of about a third of a second: the
 matches settle out of the file's shape. It's the screen's one defining
 moment; under reduced motion it's an instant change.
+
+On its own page the chart takes all the height the window gives it: the
+error lane gets about a fifth, the bars the rest, with gridlines every fifth
+or quarter of the scale when there's room, always at whole numbers. While a
+search is shown, Show the matching lines goes to the Lines page.
 
 Dragging across the bars, or pressing Enter on one, adds a range to the
 search, such as
@@ -930,31 +943,40 @@ the system's setting unless one is chosen in the top bar; colour kept for
 meaning; the system's own font for the interface, and IBM Plex Mono, bundled
 with the app, for log text.
 
+An open file has three pages, Lines, Timeline and File, chosen in the top
+bar (ADR-020), so no part has to share the window with another. The search
+field sits above Lines and Timeline, since one search drives both. Each page
+stays in place while hidden, so coming back finds the same scroll position,
+selection and open record. The address's hash names the page, such as
+`#timeline`, so the browser's Back button moves between them; changing it
+loads nothing.
+
 ```text
 ┌──────────────────────────────────────────────────────────────────────────┐
-│ bytesift │ file name, rows, size, format   privacy  File details  Open   │
+│ bytesift │ file name      ( Lines │ Timeline │ File )      privacy  Open │
 ├──────────────────────────────────────────────────────────────────────────┤
 │ ( search field                         4,812 matches in 9 ms   Search )  │
 │   what it cost to find                                                   │
-│ ┌ Timeline ── legend ─────────────────────── what's under the pointer ─┐ │
-│ │ counts with gridlines, then the error lane, then round times         │ │
-│ └──────────────────────────────────────────────────────────────────────┘ │
-│ ┌ 4,812 matches of 698,921 lines ────────────────────── Choose fields ─┐ │
-│ │ Row  time  level  kept fields…  record            │ inspector        │ │
+│ ┌ The page chosen above, filling the rest of the window ───────────────┐ │
+│ │ Lines: the log table, with the record inspector beside it            │ │
+│ │ Timeline: the chart, as tall as the window allows                    │ │
+│ │ File: facts, costs, kept fields and the speed tests                  │ │
 │ └──────────────────────────────────────────────────────────────────────┘ │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
 | Part | What it does |
 | --- | --- |
-| Top bar | The open file in one line, the privacy line ("Nothing has left this tab", or how many requests have), File details, the appearance, the speed test page, and Open log file |
-| File details | A panel with everything bytesift knows about the file and what it costs: size, format, rows, workers, indexing time and speed, memory, the kept fields, the request count, and Run scroll test |
-| Search field | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from anywhere. A mistake is underlined under the exact word, with the reason below. The field shows the matches and the time; the line below says what it cost to find them |
-| Timeline | Lines or matches over time, with errors in their own lane (§6.7). Hover, or use the arrow keys, to read a bar; drag, or press Enter, to search its time |
-| Log table | The scrolling rows: a level bar, the row number, a column for each kept field, then the record as written. After a search, only the matches, each with its row number in the file |
+| Welcome screen | With no file open: the mark, one line on what bytesift does, Open log file, and three facts that the app makes true. Holding a file over any part of the page covers it with a drop target |
+| Top bar | The mark and name, the open file's name, the page control, the privacy line ("Nothing has left this tab", or how many requests have), the appearance, and Open log file |
+| Page control | Lines, Timeline and File, as a segmented control whose highlight slides to the chosen page. The arrow keys move between pages |
+| File page | Everything bytesift knows about the file and what it costs (size, format, rows, workers, indexing time and speed, memory, the request count), the kept fields with Choose fields, and the scroll test and speed test |
+| Search field | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from anywhere. Field names, keywords, operators and values are each set in their own tone as they're typed. While a field name is being typed, a list offers the kept and found fields that fit: the arrows choose, Tab completes, Escape closes. A mistake is underlined under the exact word, with the reason below. The field shows the matches and the time; the line below says what it cost to find them |
+| Timeline page | Lines or matches over time, with errors in their own lane, filling the page (§6.7). Hover, or use the arrow keys, to read a bar; drag, or press Enter, to search its time; Show the matching lines goes to Lines |
+| Lines page | The log table: the scrolling rows: a level bar, the row number, a column for each kept field, then the record as written. After a search, only the matches, each with its row number in the file |
 | Record inspector | Beside the rows: the selected record in full, with its real line breaks, and its kept fields |
 | Field picker | Choose fields: every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Keep up to eight |
-| Scroll test | Started from File details; measures scrolling on the open file (`benchmarks/README.md` §3) |
+| Scroll test | Started from the File page; switches to Lines and measures scrolling there (`benchmarks/README.md` §3) |
 | File list (M4) | The files open together, each with its format, line count and colour, and why one couldn't be placed by time |
 | Counts panel (M4) | A field's most common values among the current matches, with counts. Click a value to add it to the search |
 | Speed test panel (M4) | Runs the benchmarks in your own browser |
@@ -967,8 +989,9 @@ height are what let the view scroll through millions of records without
 measuring any of them. A line break inside a CSV value shows as ↵.
 
 Kept fields come first, as columns sized in characters of the log font:
-times as `HH:MM:SS.mmm`, levels as a word, numbers right-aligned, text cut to
-fit. The record follows as written, so nothing is hidden or reformatted.
+times as `HH:MM:SS.mmm`, levels as a word, numbers right-aligned. A text
+column is as wide as nine in ten of its values, measured once from the first
+rows to arrive, between 6 and 28 characters; longer values are cut to fit. The record follows as written, so nothing is hidden or reformatted.
 
 To read a record in full, click it and press Enter, or double-click it. The
 inspector opens beside the rows, with the record as written, line breaks and
@@ -978,7 +1001,8 @@ inspector.
 
 The bar at the left of each row, and the level column, show the record's
 level. Only trouble gets a colour: amber for warnings, red for errors and
-rose for fatal; trace, debug and info stay neutral greys. Each level is also
+rose for fatal; trace, debug and info stay quiet greys, so the rare lines
+stand out from the common ones. Each level is also
 written as a word, so colour is never the only difference. Both come from
 the stored level field, so they appear once the fields have been read, and
 not at all for files without a level.
@@ -1010,12 +1034,21 @@ updates only the few dozen rows on screen, and the timeline redraws only when
 its data changes.
 
 Columns made each row several times busier, so each row's cells are written
-by one update that changes only what differs, rather than one per cell, and
-each row is laid out on its own (CSS containment), so changing one can't make
-the browser lay out the rest. On the two-core test machine, scrolling the 2 GB
-file costs bytesift 0.9 ms a frame at the 95th percentile in Chromium, where
-the old screen, without columns, cost 2.6 ms. Headless WebKit, which paints
-text in software, missed 9 frames scrolling steadily, against 105 before.
+by one update per row, into text nodes it keeps, and only where something
+changed. Each row is laid out on its own (CSS containment), so changing one
+can't make the browser lay out the rest. And the scrollbar works out its
+position from the view's height, kept from the last resize, rather than
+reading the track's size, which made the browser lay out the page on every
+scroll step.
+
+Timed in the page, 400 one-line steps in Chromium with 27 rows on screen, a
+step takes about 0.2 ms, against about 0.8 ms for the screen before columns
+with 26 rows. On the two-core test machine the scroll test's own per-frame
+figure swings by several times from run to run, because the page competes
+with the two workers fetching rows for the same cores, so I use it to look
+for missed frames, and the in-page timing to compare versions. Headless
+WebKit, which paints text in software, missed 9 frames scrolling steadily,
+against 105 before.
 
 Motion is limited to what someone caused: a press, a panel arriving, and the
 timeline's change when a search finishes. It uses only movement and fading,
