@@ -5,12 +5,18 @@
 //! browser. `bytesift-wasm` and `bytesift-cli` are the adapters.
 
 pub mod csv;
+pub mod fields;
 pub mod format;
 pub mod index;
+pub mod json;
+pub mod logfmt;
+pub mod time;
 
-pub use csv::Scan;
+pub use csv::{CsvHeader, Scan};
+pub use fields::{record_fields, Field, FieldError, Key, Kind, Value};
 pub use format::{is_gzip, sniff, Format};
 pub use index::{
     find_records, first_record_start, next_record_start, RecordIndexer, RecordRule, SparseIndex,
     CHECKPOINT_EVERY,
 };
+pub use time::{format_timestamp, parse_timestamp};

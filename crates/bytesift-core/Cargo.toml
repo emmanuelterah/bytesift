@@ -10,6 +10,8 @@ license.workspace = true
 memchr.workspace = true
 
 [dev-dependencies]
+# The reference JSON parser the field reader is checked against. Tests only.
+serde_json.workspace = true
 
 [lints]
 workspace = true

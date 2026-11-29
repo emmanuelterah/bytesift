@@ -17,6 +17,7 @@ license = "MIT"
 bytesift-core = { path = "crates/bytesift-core" }
 bytesift-gen = { path = "crates/bytesift-gen" }
 memchr = "2.7"
+serde_json = "1"
 
 # Rules from CONTRIBUTING.md that the compiler and Clippy can enforce.
 [workspace.lints.rust]

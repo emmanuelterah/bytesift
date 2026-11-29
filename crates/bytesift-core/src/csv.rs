@@ -6,6 +6,7 @@
 //! counts, and corrects a wrong one with [`next_record_start`]. In valid CSV a
 //! guess is wrong only when its window holds no telling quote.
 
+use crate::fields::{Field, Key, Kind, Value};
 use crate::index::is_blank;
 use memchr::{memchr, memchr2_iter};
 
@@ -99,6 +100,97 @@ pub fn header_end(buf: &[u8], at_end: bool) -> Option<usize> {
             }
             Scan::NotFound { .. } => return (at_end && !is_blank(rest)).then_some(buf.len()),
         }
+    }
+}
+
+/// The fields of one CSV record, by column. Never fails: a stray quote just
+/// makes the rest of its field part of one value, as it does for records.
+#[derive(Debug, Clone)]
+pub struct CsvFields<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    column: usize,
+    done: bool,
+}
+
+impl<'a> CsvFields<'a> {
+    /// Fields of `record`, which starts outside quotes.
+    pub fn new(record: &'a [u8]) -> Self {
+        Self {
+            buf: record,
+            pos: 0,
+            column: 0,
+            done: false,
+        }
+    }
+}
+
+impl<'a> Iterator for CsvFields<'a> {
+    type Item = Field<'a>;
+
+    /// The next column's field. An empty record has one empty field.
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let rest = self.buf.get(self.pos..).unwrap_or_default();
+        let mut in_quote = false;
+        let mut len = rest.len();
+        for hit in memchr2_iter(b'"', b',', rest) {
+            if rest.get(hit) == Some(&b'"') {
+                in_quote = !in_quote;
+            } else if !in_quote {
+                len = hit;
+                break;
+            }
+        }
+        let field = rest.get(..len).unwrap_or_default();
+        self.done = len == rest.len();
+        self.pos += len + 1;
+        let value = match field {
+            [b'"', inner @ .., b'"'] => Value {
+                raw: inner,
+                kind: Kind::Doubled,
+            },
+            _ => Value {
+                raw: field,
+                kind: Kind::Bare,
+            },
+        };
+        let key = Key::Column(self.column);
+        self.column += 1;
+        Some(Field { key, value })
+    }
+}
+
+/// Column names, read from a header record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvHeader {
+    names: Vec<String>,
+}
+
+impl CsvHeader {
+    /// Reads the names in `header`, the file's first record.
+    pub fn parse(header: &[u8]) -> Self {
+        let names = CsvFields::new(header)
+            .map(|f| f.value.text().into_owned())
+            .collect();
+        Self { names }
+    }
+
+    /// `None` for a column past the header's last.
+    pub fn name(&self, column: usize) -> Option<&str> {
+        self.names.get(column).map(String::as_str)
+    }
+
+    /// The first column with this name.
+    pub fn column(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| n == name)
+    }
+
+    /// Every name, in column order.
+    pub fn names(&self) -> &[String] {
+        &self.names
     }
 }
 
@@ -233,6 +325,45 @@ mod tests {
             Scan::NotFound { in_quote: true }
         );
         assert_eq!(next_record_start(b"c\"\nd", true), Scan::Found(3));
+    }
+
+    fn columns(record: &str) -> Vec<(usize, Kind, String)> {
+        CsvFields::new(record.as_bytes())
+            .map(|f| {
+                let Key::Column(c) = f.key else {
+                    panic!("CSV keys are columns")
+                };
+                (c, f.value.kind, f.value.text().into_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fields_split_on_commas_outside_quotes() {
+        let got = columns("a,\"b,c\",\"say \"\"hi\"\"\",,\"line\nbreak\",\"\"");
+        let want = [
+            (0, Kind::Bare, "a"),
+            (1, Kind::Doubled, "b,c"),
+            (2, Kind::Doubled, "say \"hi\""),
+            (3, Kind::Bare, ""),
+            (4, Kind::Doubled, "line\nbreak"),
+            (5, Kind::Doubled, ""),
+        ];
+        let want: Vec<_> = want
+            .iter()
+            .map(|(c, k, t)| (*c, *k, t.to_string()))
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(columns("").len(), 1);
+        assert_eq!(columns("x,").len(), 2);
+    }
+
+    #[test]
+    fn header_names_columns() {
+        let header = CsvHeader::parse(b"ts,\"level\",msg");
+        assert_eq!(header.name(1), Some("level"));
+        assert_eq!(header.column("msg"), Some(2));
+        assert_eq!(header.name(3), None);
     }
 
     #[test]
