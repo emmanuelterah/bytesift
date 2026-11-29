@@ -580,6 +580,10 @@ only makes an answer faster, and tests check that it never changes one.
 - Text on its own, like `"timeout"`, matches if it appears in the record as
   written, or in the decoded text of a top-level key or value, so `"café"`
   finds `"caf\u00e9"`.
+- Regular expressions match the field's text as bytes, in ASCII mode: `\d`,
+  `\w`, `\s` and `(?i)` cover ASCII only, like `ICONTAINS`, and `.` is any
+  single byte except a line break. Literal letters such as `é` match as
+  written.
 
 ### How a search runs
 
@@ -591,13 +595,22 @@ mean the same thing are recognised as the same. Next, every condition that
 only involves stored fields is answered from memory, using the block
 summaries to skip whole blocks. That alone often settles the search.
 
-Whatever is left needs the raw text. Before parsing any record, bytesift works
-out which words *must* appear in a matching record and does a very fast check
-for them. Most records fail this check and are skipped without further work.
-(Records containing escaped characters such as `\u0041` skip this shortcut,
-since the word might be written in escaped form.) Only the records that pass
-are read properly and checked against the remaining conditions, cheapest
-checks first.
+Whatever is left needs the raw text, and only the parts of the file holding
+those records are read. The sparse index saves where every 64th record
+starts, and memory's answer holds 64 rows per word, so each word says whether
+one stretch of the file is needed. Stretches less than 64 KB apart are read
+together, up to 16 MB at a time. A search settled from memory reads nothing.
+
+Before reading any record's fields, bytesift works out which words *must*
+appear in a matching record and does a very fast check for them. The words
+come from text on its own, `CONTAINS`, `ICONTAINS`, `==` with text that reads
+as neither a number nor a time, and the names of the fields a condition
+needs, which JSON and logfmt write in every record that has them. Most
+records fail this check and are skipped without further work. Records
+containing a backslash (or, in CSV, `""`) skip this shortcut, since decoding
+could turn other bytes into the word. Only the records that pass are read
+properly and checked, the cheapest parts of each AND and OR first. Tests
+check that the shortcut never turns away a matching record.
 
 Each shard sends back its set of matching lines, how many there were, and how
 many fell into each time bucket for the histogram.
@@ -647,8 +660,44 @@ shards, each answers its own part at the same time.
 Tests compare memory's answers with every record for thousands of searches,
 on generated files and on a file made to be awkward in every way the store
 can be. `bytesift-cli search <file> "<search>" --check-all` does the same
-for any file. Regular expressions can't be searched for yet; they come with
-searching the raw text.
+for any file.
+
+### Searching the raw text
+
+For regular expressions, bytesift uses the `regex` crate, which matches in
+linear time whatever the pattern, so a crafted pattern can't hang a tab. I
+compared it with `regex-lite` on a million generated log lines. `regex-lite`
+adds only 41 KB to the browser engine, gzipped, against 255 KB, but it was
+over 100 times slower on unanchored patterns: 3 µs a line for `time.?out`,
+or 36 seconds for 12 million lines, against 34 ns. I build `regex` with only
+its literal search and lazy DFA, and without Unicode tables, which saves
+112 KB gzipped against the full crate. Without the lazy DFA it was over 100
+times slower on some patterns, such as `[0-9a-f]{16}x`; as built, it stays
+within about 25% of the full crate's speed. Each pattern may
+compile to at most 512 KB, with a matching cache of at most 256 KB, and a
+search may have at most 16 patterns, so memory stays bounded across shards.
+
+On a two-core test machine, with the file already in the operating system's
+cache, checking all 2.9 million records of the 500 MB file:
+
+| Search | Time |
+| --- | --- |
+| `"connection reset"` | 0.11 s |
+| `"reset" OR "refused" OR "timeout"` | 0.16 s |
+| `trace_id == "77cbc4a133c2d0f6"` | 0.14 s |
+| `trace_id =~ "^ab"` | 0.66 s |
+
+Before the quick check, the first search took 0.79 s on one core. The
+regular expression is slower because every record names `trace_id`, so the
+check lets everything through, and each record's fields have to be read.
+When memory narrows a search first, only the stretches with records left to
+check are read. `@ts < "2026-11-28T08:30:00Z" AND trace_id =~ "^ab"` reads
+42 MB of the 500 MB. Rows scattered through the whole file still touch most
+stretches: `status >= 500 AND trace_id CONTAINS "a1"` checks 29,185 records
+but reads 466 MB, because only every 64th record's position is saved.
+
+`bytesift-cli search` checks records on every core, each thread reading its
+own share of the stretches, the way shards will in the browser.
 
 ## How the parts talk to each other
 

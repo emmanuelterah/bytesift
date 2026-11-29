@@ -16,8 +16,9 @@ parts it needs, when it needs them.
 > 2 GB file can be scrolled after about a second, and every frame lands on
 > time in Chrome and Edge. I'm now on the third milestone, searching:
 > searches can be read and checked, with mistakes pointed out word by word,
-> and answered from the fields kept in memory in milliseconds. For now they
-> run from the command line; fast text search and the search bar come next.
+> answered from the fields kept in memory in milliseconds, and the rest found
+> in the raw text at gigabytes a second, regular expressions included. For
+> now they run from the command line; the search bar comes next.
 > I've written up the full design in `docs/ARCHITECTURE.md`.
 
 ## How it works, briefly
@@ -120,10 +121,10 @@ and Safari 16.4 or later, and only uses features all four support.
    colours, the field picker, reading records in full, and a 2 GB file
    measured scrolling smoothly in Chrome and Edge. Firefox and Safari are
    still to be measured on real machines.
-3. **Searching** (in progress). Reading searches and answering them from
-   memory are done. Still to come: quick text search across all cores,
-   regular expressions, result sets and the search bar, and a histogram of
-   matches over time.
+3. **Searching** (in progress). Reading searches, answering them from memory,
+   and quick text search with regular expressions are done. Still to come:
+   searching in the browser's shards with the search bar, result sets, and a
+   histogram of matches over time.
 4. **Polish and proof.** A sample outage to investigate, an in-browser speed
    test, saved indexes, and automated tests in all three browser engines.
 
