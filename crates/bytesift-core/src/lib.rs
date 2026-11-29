@@ -1,4 +1,4 @@
-//! The bytesift engine: recognising log formats and finding records.
+//! The bytesift engine: recognising log formats, finding records, and searching.
 //!
 //! The core of a ports-and-adapters design. It works only on bytes it is handed
 //! (no files, clock or network), so it runs the same natively and in the
@@ -13,6 +13,7 @@ pub mod json;
 pub mod level;
 pub mod logfmt;
 pub mod pages;
+pub mod query;
 pub mod schema;
 pub mod time;
 
@@ -25,5 +26,6 @@ pub use index::{
     CHECKPOINT_EVERY,
 };
 pub use level::Level;
+pub use query::{Query, QueryError};
 pub use schema::{choose_fields, FieldSpec, StoredKind};
 pub use time::{format_timestamp, parse_timestamp};
