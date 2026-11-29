@@ -24,123 +24,124 @@ interface ScrollReport {
   measurement: ScrollMeasurement;
 }
 
+/** A quiet button: text only until hovered. */
+const GHOST = "press h-8 rounded-full px-3.5 text-ink-2 hover:bg-raised hover:text-ink";
+
 /** How often the progress line may change, so the panel costs no frames. */
 const PROGRESS_EVERY_MS = 250;
 
+const [open, setOpen] = createSignal(false);
+const [progress, setProgress] = createSignal("");
+const [report, setReport] = createSignal<ScrollReport | null>(null);
+const [problem, setProblem] = createSignal<string | null>(null);
+const [running, setRunning] = createSignal(false);
+let stop: AbortController | null = null;
+
+/** The test can start: the kept fields are ready, the view is on screen, none is running. */
+export const scrollTestReady = () =>
+  engine.fields().status === "ready" && scrollControl() !== null && !running();
+
 /**
- * The scroll-test button and its panel. The test needs the kept fields to be
- * ready, so it measures the view as people use it, level colours included.
+ * Scrolls the open file automatically for about 16 seconds and measures how
+ * smooth it is; the panel shows progress, then the results. The test needs
+ * the kept fields to be ready, so it measures the view as people use it,
+ * level colours included.
  */
-export default function ScrollTest() {
-  const [open, setOpen] = createSignal(false);
-  const [progress, setProgress] = createSignal("");
-  const [report, setReport] = createSignal<ScrollReport | null>(null);
-  const [problem, setProblem] = createSignal<string | null>(null);
-  const [running, setRunning] = createSignal(false);
-  let stop: AbortController | null = null;
+export async function runScrollTest(): Promise<void> {
+  const view = scrollControl();
+  const info = engine.info();
+  const state = engine.fields();
+  if (!view || !info || state.status !== "ready") return;
+  setOpen(true);
+  setReport(null);
+  setProblem(null);
+  stop = new AbortController();
+  setRunning(true);
+  let lastShown = 0;
+  try {
+    const measurement = await measureScrolling(
+      view,
+      (phase, done) => {
+        const now = performance.now();
+        if (now - lastShown < PROGRESS_EVERY_MS) return;
+        lastShown = now;
+        setProgress(`Measuring ${phase}… ${Math.round(done * 100)}%`);
+      },
+      stop.signal,
+    );
+    const heap = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
+    const device = navigator as Navigator & { deviceMemory?: number };
+    setReport({
+      schema: "bytesift.scroll-test/1",
+      recordedAt: new Date().toISOString(),
+      commit: __BYTESIFT_COMMIT__,
+      environment: {
+        userAgent: navigator.userAgent,
+        logicalCores: navigator.hardwareConcurrency || 0,
+        deviceMemoryGB: device.deviceMemory,
+        screen: {
+          width: screen.width,
+          height: screen.height,
+          pixelRatio: window.devicePixelRatio,
+        },
+      },
+      file: {
+        bytes: info.size,
+        format: info.format,
+        rows: info.rows,
+        shards: info.shards,
+        keptFields: keptFields().length,
+      },
+      opening: { indexMs: Math.round(info.indexMs), fieldsMs: Math.round(state.ready.fieldsMs) },
+      memory: {
+        fieldBytes: state.ready.fieldBytes,
+        wasmBytes: state.ready.wasmBytes,
+        jsHeapBytes: heap?.usedJSHeapSize,
+      },
+      measurement,
+    });
+  } catch (err) {
+    if (err instanceof StoppedError) setOpen(false);
+    else setProblem(err instanceof Error ? err.message : String(err));
+  } finally {
+    stop = null;
+    setRunning(false);
+  }
+}
 
-  const ready = () => engine.fields().status === "ready" && scrollControl() !== null;
-
-  const run = async () => {
-    const view = scrollControl();
-    const info = engine.info();
-    const state = engine.fields();
-    if (!view || !info || state.status !== "ready") return;
-    setOpen(true);
-    setReport(null);
-    setProblem(null);
-    stop = new AbortController();
-    setRunning(true);
-    let lastShown = 0;
-    try {
-      const measurement = await measureScrolling(
-        view,
-        (phase, done) => {
-          const now = performance.now();
-          if (now - lastShown < PROGRESS_EVERY_MS) return;
-          lastShown = now;
-          setProgress(`Measuring ${phase}… ${Math.round(done * 100)}%`);
-        },
-        stop.signal,
-      );
-      const heap = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
-      const device = navigator as Navigator & { deviceMemory?: number };
-      setReport({
-        schema: "bytesift.scroll-test/1",
-        recordedAt: new Date().toISOString(),
-        commit: __BYTESIFT_COMMIT__,
-        environment: {
-          userAgent: navigator.userAgent,
-          logicalCores: navigator.hardwareConcurrency || 0,
-          deviceMemoryGB: device.deviceMemory,
-          screen: {
-            width: screen.width,
-            height: screen.height,
-            pixelRatio: window.devicePixelRatio,
-          },
-        },
-        file: {
-          bytes: info.size,
-          format: info.format,
-          rows: info.rows,
-          shards: info.shards,
-          keptFields: keptFields().length,
-        },
-        opening: { indexMs: Math.round(info.indexMs), fieldsMs: Math.round(state.ready.fieldsMs) },
-        memory: {
-          fieldBytes: state.ready.fieldBytes,
-          wasmBytes: state.ready.wasmBytes,
-          jsHeapBytes: heap?.usedJSHeapSize,
-        },
-        measurement,
-      });
-    } catch (err) {
-      if (err instanceof StoppedError) setOpen(false);
-      else setProblem(err instanceof Error ? err.message : String(err));
-    } finally {
-      stop = null;
-      setRunning(false);
-    }
-  };
-
+/** The scroll test's panel: progress while it runs, then the results. */
+export default function ScrollTestPanel() {
   return (
-    <>
-      <button
-        class="rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300
-          hover:border-sky-600 hover:text-sky-300 disabled:opacity-40"
-        disabled={!ready() || running()}
-        onClick={() => void run()}
-        title="Scroll this file automatically for about 16 seconds and measure how smooth it is"
+    <Show when={open()}>
+      <aside
+        class="glass arrive fixed right-6 bottom-6 z-40 w-[28rem] rounded-panel p-4
+          text-[12.5px] text-ink-2"
+        aria-live="polite"
       >
-        Scroll test
-      </button>
-      <Show when={open()}>
-        <aside
-          class="fixed right-4 bottom-4 z-30 w-[26rem] rounded-md border border-zinc-700
-            bg-zinc-900 p-3 text-xs text-zinc-300 shadow-xl"
-          aria-live="polite"
-        >
-          <Show
-            when={report()}
-            fallback={
-              <div class="flex items-center gap-3">
-                <span class="flex-1">{problem() ?? (progress() || "Starting…")}</span>
-                <Show
-                  when={!problem()}
-                  fallback={<button onClick={() => setOpen(false)}>Close</button>}
-                >
-                  <button class="text-zinc-400 hover:text-zinc-100" onClick={() => stop?.abort()}>
-                    Stop
+        <Show
+          when={report()}
+          fallback={
+            <div class="flex items-center gap-3">
+              <span class="flex-1">{problem() ?? (progress() || "Starting…")}</span>
+              <Show
+                when={!problem()}
+                fallback={
+                  <button class={GHOST} onClick={() => setOpen(false)}>
+                    Close
                   </button>
-                </Show>
-              </div>
-            }
-          >
-            {(r) => <Results report={r()} onClose={() => setOpen(false)} />}
-          </Show>
-        </aside>
-      </Show>
-    </>
+                }
+              >
+                <button class={GHOST} onClick={() => stop?.abort()}>
+                  Stop test
+                </button>
+              </Show>
+            </div>
+          }
+        >
+          {(r) => <Results report={r()} onClose={() => setOpen(false)} />}
+        </Show>
+      </aside>
+    </Show>
   );
 }
 
@@ -155,18 +156,18 @@ function Results(props: { report: ScrollReport; onClose: () => void }) {
   return (
     <div class="flex flex-col gap-2">
       <p
-        class="font-medium"
+        class="font-medium text-ink"
         classList={{
-          "text-emerald-400": m().verdict.smooth,
-          "text-amber-400": !m().verdict.smooth,
+          "text-accent": m().verdict.smooth,
+          "text-warn": !m().verdict.smooth,
         }}
       >
         {m().verdict.smooth ? "Smooth" : "Not smooth enough"}: frames counted slow above{" "}
         {m().smoothLimitMs} ms (display {m().frameIntervalMs} ms)
       </p>
-      <For each={m().verdict.failures}>{(f) => <p class="text-amber-300">{f}</p>}</For>
+      <For each={m().verdict.failures}>{(f) => <p class="text-warn">{f}</p>}</For>
       <table class="w-full text-right tabular-nums">
-        <thead class="text-zinc-500">
+        <thead class="text-ink-3">
           <tr>
             <th class="text-left font-normal">Scrolling</th>
             <th class="font-normal">frames</th>
@@ -199,7 +200,7 @@ function Results(props: { report: ScrollReport; onClose: () => void }) {
         {m().jumps.fillP95Ms} ms at worst for 95%
         {m().jumps.unfilled ? `; ${m().jumps.unfilled} took longer than a jump` : ""}.
       </p>
-      <p class="text-zinc-500">
+      <p class="text-ink-3">
         {bytes(props.report.file.bytes)}, {count(props.report.file.rows)} rows; opened in{" "}
         {(props.report.opening.indexMs / 1000).toFixed(1)} s, fields in{" "}
         {(props.report.opening.fieldsMs / 1000).toFixed(1)} s; engine memory{" "}
@@ -210,11 +211,12 @@ function Results(props: { report: ScrollReport; onClose: () => void }) {
         .
       </p>
       <div class="flex justify-end gap-2">
-        <button class="px-2 py-1 text-zinc-400 hover:text-zinc-100" onClick={props.onClose}>
+        <button class={GHOST} onClick={props.onClose}>
           Close
         </button>
         <button
-          class="rounded-md bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-500"
+          class="press h-8 rounded-full bg-accent px-3.5 font-medium text-on-accent
+            hover:bg-accent-hover"
           onClick={() => saveReport("scroll", props.report)}
         >
           Save results as JSON

@@ -1,117 +1,171 @@
 import { createSignal, Match, Switch } from "solid-js";
 import { engine, openFile } from "./engine";
-import LogGrid from "./ui/LogGrid";
-import TelemetryHud from "./ui/TelemetryHud";
 import { bytes } from "./ui/format";
+import { FileIcon } from "./ui/icons";
+import LogGrid from "./ui/LogGrid";
+import TopBar from "./ui/TopBar";
 
 /** Offered in the picker; other files can still be dropped. */
 const ACCEPTED_TYPES = ".jsonl,.ndjson,.json,.log,.txt,.csv,.gz,.logfmt";
 
-/** The whole app. A file can be dropped anywhere on the page. */
+/**
+ * The whole app: the top bar, then one of four states. A file can be dropped
+ * anywhere on the page.
+ */
 export default function App() {
   const [dragging, setDragging] = createSignal(false);
+  const [openingName, setOpeningName] = createSignal("");
   let picker!: HTMLInputElement;
+
+  const open = (file: File) => {
+    setOpeningName(file.name);
+    void openFile(file);
+  };
+  const choose = () => picker.click();
 
   const onDrop = (event: DragEvent) => {
     event.preventDefault();
     setDragging(false);
     const file = event.dataTransfer?.files?.[0];
-    if (file) void openFile(file);
-  };
-
-  /** 0 to 100, or 0 while the total is unknown. */
-  const percent = () => {
-    const p = engine.progress();
-    return p.bytesTotal ? Math.min(100, (100 * p.bytesDone) / p.bytesTotal) : 0;
-  };
-
-  const progressText = () => {
-    const p = engine.progress();
-    const action = engine.phase() === "decompress" ? "Unpacking to local storage" : "Indexing";
-    const total = p.bytesTotal ? ` of ${bytes(p.bytesTotal)}` : "";
-    return `${action} · ${bytes(p.bytesDone)}${total} · ${p.mbPerSec.toFixed(0)} MB/s`;
+    if (file) open(file);
   };
 
   return (
     <div
-      class="flex h-full flex-col gap-3 p-4"
+      class="flex h-full flex-col"
       onDragOver={(event) => {
         event.preventDefault();
         setDragging(true);
       }}
-      onDragLeave={() => setDragging(false)}
+      onDragLeave={(event) => {
+        // Leaving a child element isn't leaving the page.
+        if (event.relatedTarget === null) setDragging(false);
+      }}
       onDrop={onDrop}
     >
-      <header class="flex items-center gap-4">
-        <h1 class="text-lg font-semibold tracking-tight">
-          byte<span class="text-sky-400">sift</span>
-        </h1>
-        <span class="text-sm text-zinc-500">
-          Local-first log analysis. Nothing leaves this tab.
+      <TopBar onOpen={choose} />
+      <input
+        ref={picker}
+        type="file"
+        class="hidden"
+        accept={ACCEPTED_TYPES}
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          if (file) open(file);
+          event.currentTarget.value = "";
+        }}
+      />
+      <main class="flex min-h-0 flex-1 flex-col px-6 pt-4 pb-6">
+        <Switch>
+          <Match when={engine.phase() === "ready"}>
+            <LogGrid />
+          </Match>
+          <Match when={engine.phase() === "decompress" || engine.phase() === "index"}>
+            <Opening name={openingName()} />
+          </Match>
+          <Match when={engine.phase() === "error"}>
+            <Failed message={engine.error() ?? ""} onOpen={choose} />
+          </Match>
+          <Match when={engine.phase() === "idle"}>
+            <Welcome dragging={dragging()} onOpen={choose} />
+          </Match>
+        </Switch>
+      </main>
+    </div>
+  );
+}
+
+/** The empty screen: one invitation, and the promise that nothing is uploaded. */
+function Welcome(props: { dragging: boolean; onOpen: () => void }) {
+  return (
+    <div
+      class="flex flex-1 items-center justify-center rounded-panel border transition-colors
+        duration-[var(--dur-small)]"
+      classList={{
+        "border-accent bg-accent-soft": props.dragging,
+        "border-hairline bg-layer": !props.dragging,
+      }}
+    >
+      <div class="arrive flex max-w-md flex-col items-center px-6 text-center">
+        <span
+          class="mb-5 flex size-12 items-center justify-center rounded-full bg-raised
+            text-ink-2"
+        >
+          <FileIcon class="size-5" />
         </span>
-        <a class="ml-auto text-sm text-zinc-400 hover:text-sky-400" href="./bench.html">
-          Speed test
-        </a>
+        <h2 class="text-xl font-semibold tracking-tight text-ink">
+          {props.dragging ? "Drop to open" : "Open a log file to begin"}
+        </h2>
+        <p class="mt-2 text-[13px] leading-relaxed text-ink-2">
+          Drop a JSON lines, logfmt or CSV file anywhere on this page, gzipped or not. It's
+          read from your disk in place; nothing is uploaded.
+        </p>
         <button
-          class="rounded-md bg-sky-600 px-3 py-1.5 text-sm font-medium text-white
-            hover:bg-sky-500"
-          onClick={() => picker.click()}
+          class="press mt-6 h-9 rounded-full bg-accent px-5 text-[13px] font-medium
+            text-on-accent hover:bg-accent-hover"
+          onClick={() => props.onOpen()}
         >
           Open log file
         </button>
-        <input
-          ref={picker}
-          type="file"
-          class="hidden"
-          accept={ACCEPTED_TYPES}
-          onChange={(event) => {
-            const file = event.currentTarget.files?.[0];
-            if (file) void openFile(file);
-            event.currentTarget.value = "";
-          }}
-        />
-      </header>
+      </div>
+    </div>
+  );
+}
 
-      <TelemetryHud />
-
-      <Switch>
-        <Match when={engine.phase() === "decompress" || engine.phase() === "index"}>
-          <div class="rounded-md border border-zinc-800 bg-zinc-900 p-4">
-            <div class="mb-2 text-sm text-zinc-400">{progressText()}</div>
-            <div class="h-1.5 overflow-hidden rounded bg-zinc-800">
-              <div
-                class="h-full bg-sky-500 transition-[width]"
-                style={{ width: `${percent()}%` }}
-              />
-            </div>
-          </div>
-        </Match>
-        <Match when={engine.phase() === "error"}>
-          <div class="rounded-md border border-red-900 bg-red-950/40 p-4 text-sm text-red-300">
-            {engine.error()}
-          </div>
-        </Match>
-        <Match when={engine.phase() === "ready"}>
-          <LogGrid />
-        </Match>
-        <Match when={engine.phase() === "idle"}>
+/** Progress while a file is unpacked and indexed. */
+function Opening(props: { name: string }) {
+  const share = () => {
+    const p = engine.progress();
+    return p.bytesTotal ? Math.min(1, p.bytesDone / p.bytesTotal) : 0;
+  };
+  const words = () => {
+    const p = engine.progress();
+    const unpacking = engine.phase() === "decompress";
+    const done = bytes(p.bytesDone);
+    const of = p.bytesTotal ? ` of ${bytes(p.bytesTotal)}` : "";
+    const speed = p.mbPerSec > 0 ? ` at ${p.mbPerSec.toFixed(0)} MB/s` : "";
+    return unpacking
+      ? `Unpacking into this browser's storage: ${done}${speed}`
+      : `Indexing ${done}${of}${speed}`;
+  };
+  return (
+    <div
+      class="flex flex-1 items-center justify-center rounded-panel border border-hairline
+        bg-layer"
+    >
+      <div class="arrive w-full max-w-md px-6" role="status">
+        <p class="truncate text-[15px] font-medium text-ink">{props.name}</p>
+        <p class="mt-1 text-[12.5px] text-ink-2">{words()}</p>
+        <div class="mt-4 h-1.5 overflow-hidden rounded-full bg-hairline">
           <div
-            class="flex flex-1 items-center justify-center rounded-md border-2 border-dashed
-              text-zinc-500"
-            classList={{
-              "border-sky-500 text-sky-300": dragging(),
-              "border-zinc-800": !dragging(),
-            }}
-          >
-            <div class="text-center">
-              <p class="text-base">Drop a .jsonl, logfmt, .csv or .gz log file here</p>
-              <p class="mt-1 text-sm text-zinc-600">
-                It is read from your disk in place. No upload, no server.
-              </p>
-            </div>
-          </div>
-        </Match>
-      </Switch>
+            class="h-full w-full origin-left rounded-full bg-accent transition-transform
+              duration-[var(--dur-small)] ease-out"
+            style={{ transform: `scaleX(${share()})` }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Why a file couldn't be opened, and the way out. */
+function Failed(props: { message: string; onOpen: () => void }) {
+  return (
+    <div
+      class="flex flex-1 items-center justify-center rounded-panel border border-hairline
+        bg-layer"
+    >
+      <div class="arrive flex max-w-md flex-col items-center px-6 text-center" role="alert">
+        <h2 class="text-xl font-semibold tracking-tight text-ink">This file couldn't be opened</h2>
+        <p class="mt-2 text-[13px] leading-relaxed text-error">{props.message}</p>
+        <button
+          class="press mt-6 h-9 rounded-full bg-accent px-5 text-[13px] font-medium
+            text-on-accent hover:bg-accent-hover"
+          onClick={() => props.onOpen()}
+        >
+          Open another file
+        </button>
+      </div>
     </div>
   );
 }
