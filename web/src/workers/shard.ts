@@ -1,33 +1,34 @@
 /// <reference lib="webworker" />
 /**
- * A shard worker: indexes one slice of the file and reads lines from it.
- * Each shard runs its own engine and shares no memory with other workers.
- * This is an adapter: reading bytes is done here, deciding where records are
- * is done by the engine.
+ * A shard worker: indexes one slice of the file and reads records from it,
+ * with its own engine and no shared memory. An adapter: it reads bytes, and
+ * the engine decides where records are.
  */
-import { Shard, findRecords } from "../wasm/pkg/bytesift_wasm.js";
+import { Shard, findRecords, nextRecordStart } from "../wasm/pkg/bytesift_wasm.js";
 import { startEngine } from "./wasm";
-import { ROW_TEXT_LIMIT, type ShardEvent, type ShardRequest } from "../protocol/messages";
+import {
+  ROW_TEXT_LIMIT,
+  type Format,
+  type ShardEvent,
+  type ShardRequest,
+} from "../protocol/messages";
 
-/** Smallest read when fetching lines. */
 const MIN_WINDOW_BYTES = 64 * 1024;
 /**
- * Largest read when fetching lines. Stops one enormous line (a crafted file,
- * or one with no line breaks) from using unbounded memory. Lines longer than
- * this are shown cut short.
+ * Caps memory for an enormous record (a crafted file, or one with no line
+ * breaks); longer records are shown cut short.
  */
 const MAX_WINDOW_BYTES = 16 * 1024 * 1024;
-/** Most bytes decoded per line: up to 4 bytes per character in UTF-8. */
+/** UTF-8 uses up to 4 bytes per character. */
 const MAX_DECODED_BYTES = ROW_TEXT_LIMIT * 4;
-/** How often indexing progress is reported, in milliseconds. */
 const PROGRESS_EVERY_MS = 100;
 
-/** This shard's state once `init` has arrived. */
+/** Set once `init` arrives. */
 interface ShardState {
   id: number;
   index: Shard;
   file: File;
-  /** Byte just past the end of this shard's range. */
+  format: Format;
   end: number;
   averageRecordBytes: number;
 }
@@ -35,13 +36,9 @@ interface ShardState {
 let state: ShardState | null = null;
 const decoder = new TextDecoder("utf-8", { fatal: false });
 
-/** Sends `message` to the coordinator. */
 const send = (message: ShardEvent) => postMessage(message);
 
-/**
- * Handles one request from the coordinator. Any failure is reported back as an
- * `error` message carrying the request's id, so the coordinator never waits forever.
- */
+/** A failure is reported with the request's id, so nothing waits forever. */
 onmessage = async (event: MessageEvent<ShardRequest>) => {
   const request = event.data;
   try {
@@ -61,23 +58,22 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
 };
 
 /**
- * Starts the engine and indexes this shard's whole range as one stream.
- * Reports progress while reading and an `indexed` summary at the end. Throws if
- * the bytes received don't match the range, which means the file changed.
+ * Indexes the whole range as one stream. Throws if the bytes received don't
+ * match the range, which means the file changed.
  *
- * A stream was measured faster than reading fixed 4 MB slices in Chrome and
- * Edge (see benchmarks/results). The browser picks the piece sizes: about
- * 64 KB in Chrome and Firefox and 512 KB in Safari's engine, so memory in
- * flight stays small.
+ * A stream measured faster than fixed 4 MB slices in Chrome and Edge (see
+ * benchmarks/results). Its pieces are about 64 KB in Chrome and Firefox and
+ * 512 KB in Safari's engine, so little memory is in flight.
  */
 async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Promise<void> {
   const engine = await startEngine(request.module);
   const estimatedRecords = Math.ceil((request.end - request.start) / request.averageRecordBytes);
-  const index = new Shard(request.start, estimatedRecords);
+  const index = new Shard(request.start, estimatedRecords, request.format);
   state = {
     id: request.shard,
     index,
     file: request.file,
+    format: request.format,
     end: request.end,
     averageRecordBytes: request.averageRecordBytes,
   };
@@ -111,26 +107,25 @@ async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Pro
     records: index.recordCount(),
     indexBytes: index.indexBytes(),
     wasmBytes: engine.memory.buffer.byteLength,
+    quotes: index.quoteCount(),
   });
 }
 
 /**
- * Reads `count` consecutive lines starting at shard-local line `localFrom`.
- *
- * Lines are stored back to back, so one read from the nearest saved position
- * and one engine call cover the whole batch. The read is sized from the average
- * line length and doubles only if the lines turn out longer. Returns fewer
- * lines if the shard ends first.
+ * Reads `count` records from shard-local `localFrom` with one read and one
+ * engine call. The read is sized from the average record length and doubles,
+ * up to 16 MB, only if records are longer. Returns fewer if the shard ends or
+ * the batch doesn't fit in 16 MB; the caller then asks for the rest.
  */
 async function readRows(
   request: Extract<ShardRequest, { type: "rows" }>,
 ): Promise<{ text: string; truncated: boolean }[]> {
   if (!state) throw new Error("This shard has not been given a file yet.");
-  const { index, file, end, averageRecordBytes } = state;
+  const { index, file, format, end, averageRecordBytes } = state;
   const location = index.locate(request.localFrom);
   if (location.length < 2) return [];
-  const offset = location[0]!;
-  const skip = location[1]!;
+  let offset = location[0]!;
+  let skip = location[1]!;
 
   const wanted = Math.ceil((skip + request.count) * averageRecordBytes * 1.25);
   let windowBytes = Math.min(Math.max(wanted, MIN_WINDOW_BYTES), MAX_WINDOW_BYTES);
@@ -139,19 +134,57 @@ async function readRows(
     const bytes = new Uint8Array(await file.slice(offset, stop).arrayBuffer());
     const reachedEnd = stop >= end;
     const atLimit = windowBytes >= MAX_WINDOW_BYTES;
-    // At the size limit, accept a cut-off last line rather than read more.
-    const spans = findRecords(bytes, skip, request.count, reachedEnd || atLimit);
-    if (spans.length / 2 >= request.count || reachedEnd || atLimit) {
+    // At the size limit, accept a cut-off last record rather than read more.
+    const spans = findRecords(bytes, skip, request.count, reachedEnd || atLimit, format);
+    const enough = spans.length / 2 >= request.count;
+    if (enough || reachedEnd || (atLimit && spans.length > 0)) {
       return decodeRows(bytes, spans, !reachedEnd);
     }
-    windowBytes = Math.min(windowBytes * 2, MAX_WINDOW_BYTES);
+    if (atLimit) {
+      // The records to skip fill the whole read.
+      [offset, skip] = await stepPast(bytes, offset, skip, end);
+    } else {
+      windowBytes = Math.min(windowBytes * 2, MAX_WINDOW_BYTES);
+    }
   }
 }
 
 /**
- * Turns `[start, end, …]` positions in `bytes` into display text.
- * A line is marked truncated if it is longer than the display limit, or if it
- * runs to the end of `bytes` while more of the file follows (`moreAfter`).
+ * Steps over records to skip that fill the read `bytes` made at `offset`, or
+ * scans for the end of one record longer than it. Returns the new offset and
+ * the records still to skip, never passing `end`.
+ */
+async function stepPast(
+  bytes: Uint8Array,
+  offset: number,
+  skip: number,
+  end: number,
+): Promise<[number, number]> {
+  const { file, format } = state!;
+  const whole = findRecords(bytes, 0, skip, false, format);
+  const count = whole.length / 2;
+  if (count > 0) {
+    // The record's own line break is the first one at or after its end.
+    const after = bytes.indexOf(10, whole[whole.length - 1]!) + 1;
+    return [offset + after, skip - count];
+  }
+  // Carries the quote state from one read to the next.
+  let inQuote = false;
+  for (let at = offset; at < end; at += MAX_WINDOW_BYTES) {
+    const part =
+      at === offset
+        ? bytes
+        : new Uint8Array(await file.slice(at, Math.min(at + MAX_WINDOW_BYTES, end)).arrayBuffer());
+    const found = nextRecordStart(part, inQuote, format);
+    if (found >= 0) return [at + found, skip - 1];
+    inQuote = found === -2;
+  }
+  return [end, 0];
+}
+
+/**
+ * Decodes `[start, end, …]` spans. A record is truncated if over the display
+ * limit, or if it reaches the end of `bytes` and `moreAfter`.
  */
 function decodeRows(
   bytes: Uint8Array,

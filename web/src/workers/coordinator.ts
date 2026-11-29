@@ -1,11 +1,18 @@
 /// <reference lib="webworker" />
 /**
- * The coordinator worker: owns the open file, unpacks gzip files into the
- * browser's private storage, detects the format, splits the file into slices
- * on record boundaries, starts one shard per slice and routes line requests.
- * It is the only part that sees the whole file.
+ * The coordinator worker, the only part that sees the whole file: unpacks gzip
+ * into private storage, detects the format, splits the file on record
+ * boundaries, runs one shard per slice and routes row requests.
  */
-import { firstRecordStart, isGzip, sniffFormat } from "../wasm/pkg/bytesift_wasm.js";
+import {
+  csvHeaderEnd,
+  findRecords,
+  firstRecordStart,
+  guessCsvRecordStart,
+  isGzip,
+  nextRecordStart,
+  sniffFormat,
+} from "../wasm/pkg/bytesift_wasm.js";
 import { compileEngine, startEngine } from "./wasm";
 import {
   MAX_ROWS_PER_REQUEST,
@@ -18,69 +25,77 @@ import {
   type UiRequest,
 } from "../protocol/messages";
 
-/** Most shard workers per file. */
 const MAX_SHARDS = 8;
-/** Files smaller than this use one shard: starting more costs more than it saves. */
+/** Below this, starting more shards costs more than it saves. */
 const SINGLE_SHARD_BELOW_BYTES = 32 * 1024 * 1024;
-/** Bytes read from the start of the file to detect its format. */
 const SNIFF_BYTES = 1024 * 1024;
-/** Bytes read at a time when moving a slice boundary onto a record start. */
 const SNAP_WINDOW_BYTES = 64 * 1024;
-/** How often progress is reported to the page, in milliseconds. */
 const PROGRESS_EVERY_MS = 250;
-/** Longest wait for another tab to finish unpacking the same file. */
+/** For another tab to finish unpacking the same file. */
 const UNPACK_LOCK_TIMEOUT_MS = 10 * 60 * 1000;
-/** Version of the stored-copy format. Bump it to make old copies invalid. */
+/** Bump to make old stored copies invalid. */
 const STORED_COPY_VERSION = 1;
 
-/** Raised when a newer `open` replaces the one in progress. */
+/** A newer `open` replaced this one. */
 class SupersededError extends Error {
   constructor() {
     super("A newer file was opened.");
   }
 }
 
-/** A row request waiting for a shard's reply. */
+/** A row request awaiting a shard's reply. */
 interface PendingRows {
   resolve: (rows: { text: string; truncated: boolean }[]) => void;
   reject: (error: Error) => void;
 }
 
-/** One shard worker and the slice it owns. */
+/** A shard worker and its slice. */
 interface ShardHandle {
   worker: Worker;
+  slice: Slice;
   records: number;
-  /** Line number, in the whole file, of this shard's first line. */
+  /** Whole-file row number of this shard's first record. */
   firstRow: number;
-  /** Row requests sent to this shard and not yet answered, by request id. */
+  /** Unanswered row requests, by id. */
   pending: Map<number, PendingRows>;
 }
 
+/** `[start, end)` in bytes. */
+type Slice = [number, number];
+
+/** A shard that finished indexing. */
+interface IndexedShard {
+  shard: ShardHandle;
+  indexBytes: number;
+  wasmBytes: number;
+  quotes: number;
+}
+
 /**
- * Everything belonging to one opened file. Each `open` gets a fresh session, so
- * work left over from an older file can never touch the current one.
+ * One opened file. Each `open` gets a fresh session, so work left over from an
+ * older file can never touch the current one.
  */
 interface Session {
+  /** In file order, set once indexing is done. */
   shards: ShardHandle[];
-  /** False until every shard has finished indexing. */
+  /** Every running worker, so closing can stop them all at any point. */
+  workers: Set<Worker>;
   ready: boolean;
 }
 
 let session: Session | null = null;
 let nextShardRequestId = 1;
-/** Compiled once when the worker starts, and shared with every shard. */
+/** Compiled once and shared with every shard. */
 const enginePromise = compileEngine().then(async (module) => {
-  await startEngine(module); // The coordinator's own copy: detection, boundaries.
+  await startEngine(module); // For detection and boundaries.
   return module;
 });
 
-/** Sends `message` to the page. */
 const send = (message: UiEvent) => postMessage(message);
 
 /**
- * Handles one request from the page and always replies, with a result or an
- * error carrying the request's id. Requests run concurrently. Opens are kept
- * apart by sessions, and a superseded open replies with `superseded: true`.
+ * Always replies, with a result or an error carrying the request's id.
+ * Requests run concurrently; a superseded open replies `superseded: true`.
  */
 onmessage = async (event: MessageEvent<UiRequest>) => {
   const request = event.data;
@@ -103,16 +118,13 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
   }
 };
 
-// ---------------------------------------------------------------- opening
-
 /**
- * Opens `original`: unpacks it if gzipped, detects the format, splits it and
- * indexes every slice in parallel. Replaces any previously open file.
- * Throws {@link SupersededError} if another file is opened before this finishes.
+ * Opens `original`, replacing any open file, and indexes it in parallel.
+ * Throws {@link SupersededError} if another file is opened first.
  */
 async function open(original: File): Promise<OpenedInfo> {
   closeSession();
-  const mine: Session = { shards: [], ready: false };
+  const mine: Session = { shards: [], workers: new Set(), ready: false };
   session = mine;
   const stillCurrent = () => {
     if (session !== mine) throw new SupersededError();
@@ -126,20 +138,30 @@ async function open(original: File): Promise<OpenedInfo> {
 
   const sample = new Uint8Array(await file.slice(0, SNIFF_BYTES).arrayBuffer());
   const format = sniffFormat(sample) as Format;
-  // CSV values may contain line breaks, so CSV is split safely only once the CSV
-  // reader exists (M2). Until then a CSV file gets one shard.
+  const { dataStart, header } =
+    format === "csv" ? csvHeader(sample, sample.length >= file.size) : { dataStart: 0 };
   const wantedShards =
-    format === "csv" || file.size < SINGLE_SHARD_BELOW_BYTES
+    file.size < SINGLE_SHARD_BELOW_BYTES
       ? 1
       : Math.min(navigator.hardwareConcurrency || 4, MAX_SHARDS);
-  const slices = await planSlices(file, wantedShards);
+  const slices = await planSlices(file, dataStart, wantedShards, format);
   stillCurrent();
 
   const started = performance.now();
-  const results = await indexSlices(mine, module, file, slices, averageRecordBytes(sample));
+  const averageBytes = averageRecordBytes(sample);
+  const index = (todo: Slice[]) => indexSlices(mine, module, file, todo, averageBytes, format);
+  let done = await index(slices);
   stillCurrent();
+  let repairedBoundaries = 0;
+  if (format === "csv") {
+    const repaired = await repairCsvSlices(mine, file, done, index);
+    stillCurrent();
+    done = repaired.done;
+    repairedBoundaries = repaired.moved;
+  }
   const indexMs = performance.now() - started;
 
+  mine.shards = done.map((d) => d.shard);
   let firstRow = 0;
   for (const shard of mine.shards) {
     shard.firstRow = firstRow;
@@ -151,15 +173,32 @@ async function open(original: File): Promise<OpenedInfo> {
     size: file.size,
     compressedSize: gzipped ? original.size : undefined,
     format,
+    header,
     rows: firstRow,
     shards: mine.shards.length,
+    repairedBoundaries,
     indexMs,
-    indexBytes: results.reduce((sum, r) => sum + r.indexBytes, 0),
-    wasmBytes: results.reduce((sum, r) => sum + r.wasmBytes, 0),
+    indexBytes: done.reduce((sum, d) => sum + d.indexBytes, 0),
+    wasmBytes: done.reduce((sum, d) => sum + d.wasmBytes, 0),
   };
 }
 
-/** Returns the average line length in `sample`, or 256 if it has no line break. */
+/**
+ * Returns where the first record after the header starts, and the header text.
+ * Throws if the header doesn't end within `sample`.
+ */
+function csvHeader(sample: Uint8Array, wholeFile: boolean): { dataStart: number; header: string } {
+  const end = csvHeaderEnd(sample, wholeFile);
+  if (end < 0) {
+    throw new Error("The CSV header row is longer than 1 MB, so the file can't be read as CSV.");
+  }
+  const headerBytes = sample.subarray(0, end);
+  const span = findRecords(headerBytes, 0, 1, true, "csv");
+  const header = new TextDecoder().decode(headerBytes.subarray(span[0] ?? 0, span[1] ?? 0));
+  return { dataStart: end, header };
+}
+
+/** 256 if `sample` has no line break. */
 function averageRecordBytes(sample: Uint8Array): number {
   let newlines = 0;
   for (const byte of sample) if (byte === 10) newlines++;
@@ -167,14 +206,20 @@ function averageRecordBytes(sample: Uint8Array): number {
 }
 
 /**
- * Splits `[0, file.size)` into about `count` slices of equal size, moving each
- * boundary forward to the next record start. Returns `[start, end]` pairs that
- * cover the whole file without overlap.
+ * Splits `[dataStart, file.size)` into about `count` equal slices, each cut
+ * moved forward to a record start (guessed, for CSV).
  */
-async function planSlices(file: File, count: number): Promise<[number, number][]> {
-  const starts = [0];
+async function planSlices(
+  file: File,
+  dataStart: number,
+  count: number,
+  format: Format,
+): Promise<Slice[]> {
+  const starts = [dataStart];
+  const span = file.size - dataStart;
   for (let k = 1; k < count; k++) {
-    const snapped = await nextRecordStart(file, Math.floor((file.size * k) / count));
+    const proposed = dataStart + Math.floor((span * k) / count);
+    const snapped = await snapToRecordStart(file, proposed, format);
     const previous = starts[starts.length - 1]!;
     if (snapped !== null && snapped > previous && snapped < file.size) starts.push(snapped);
   }
@@ -182,32 +227,98 @@ async function planSlices(file: File, count: number): Promise<[number, number][]
 }
 
 /**
- * Returns the first record start at or after byte `proposed`, or null if no
- * line break follows it. Reads 64 KB at a time until one is found.
+ * The first record start at or after `proposed`, or null if no line break
+ * follows. For CSV it is a guess that {@link repairCsvSlices} checks.
  */
-async function nextRecordStart(file: File, proposed: number): Promise<number | null> {
-  // Start one byte early, so a boundary that already follows a line break stays.
+async function snapToRecordStart(
+  file: File,
+  proposed: number,
+  format: Format,
+): Promise<number | null> {
+  // One byte early, so a boundary already following a line break stays.
   for (let from = proposed - 1; from < file.size; from += SNAP_WINDOW_BYTES) {
     const window = new Uint8Array(await file.slice(from, from + SNAP_WINDOW_BYTES).arrayBuffer());
-    const offset = firstRecordStart(window, false);
+    const offset = format === "csv" ? guessCsvRecordStart(window) : firstRecordStart(window, false);
     if (offset >= 0) return from + offset;
   }
   return null;
 }
 
 /**
- * Starts one shard per slice in `target`, has each index its slice, and reports
- * combined progress. Resolves with each shard's memory figures once all are
- * done. Rejects as soon as any shard fails.
+ * Checks every CSV shard start and fixes the wrong ones.
+ *
+ * A start is right exactly when an even number of `"` bytes comes before it,
+ * which the shards' own quote counts tell at no extra reading. A wrong start
+ * moves to the next real record start, and only shards whose ranges changed
+ * are indexed again. Returns the final shards and how many starts moved.
+ */
+async function repairCsvSlices(
+  target: Session,
+  file: File,
+  done: IndexedShard[],
+  index: (slices: Slice[]) => Promise<IndexedShard[]>,
+): Promise<{ done: IndexedShard[]; moved: number }> {
+  const starts = [done[0]!.shard.slice[0]];
+  let quotesBefore = done[0]!.quotes;
+  let moved = 0;
+  for (const { shard, quotes } of done.slice(1)) {
+    const planned = shard.slice[0];
+    const start =
+      quotesBefore % 2 === 0 ? planned : await scanToCsvRecordStart(file, planned, true);
+    if (start !== planned) moved++;
+    quotesBefore += quotes;
+    if (start !== null && start > starts[starts.length - 1]! && start < file.size) {
+      starts.push(start);
+    }
+  }
+  if (moved === 0) return { done, moved };
+
+  const slices: Slice[] = starts.map((start, i) => [start, starts[i + 1] ?? file.size]);
+  const kept = new Map(done.map((d) => [d.shard.slice.join(), d]));
+  for (const d of done) {
+    if (!slices.some((slice) => slice.join() === d.shard.slice.join())) stopShard(target, d.shard);
+  }
+  const redone = await index(slices.filter((slice) => !kept.has(slice.join())));
+  const bySlice = new Map(redone.map((d) => [d.shard.slice.join(), d]));
+  return {
+    done: slices.map((slice) => (kept.get(slice.join()) ?? bySlice.get(slice.join()))!),
+    moved,
+  };
+}
+
+/**
+ * The first CSV record start at or after `from`, or null if the file ends
+ * first. Carries the quote state from one 64 KB read to the next.
+ */
+async function scanToCsvRecordStart(
+  file: File,
+  from: number,
+  inQuote: boolean,
+): Promise<number | null> {
+  let quoted = inQuote;
+  for (let at = from; at < file.size; at += SNAP_WINDOW_BYTES) {
+    const window = new Uint8Array(await file.slice(at, at + SNAP_WINDOW_BYTES).arrayBuffer());
+    const found = nextRecordStart(window, quoted, "csv");
+    if (found >= 0) return at + found;
+    quoted = found === -2;
+  }
+  return null;
+}
+
+/**
+ * Indexes each slice in its own shard, reporting combined progress. Resolves
+ * with the shards in slice order; rejects as soon as any fails.
  */
 function indexSlices(
   target: Session,
   module: WebAssembly.Module,
   file: File,
-  slices: [number, number][],
+  slices: Slice[],
   averageBytes: number,
-): Promise<{ indexBytes: number; wasmBytes: number }[]> {
+  format: Format,
+): Promise<IndexedShard[]> {
   const bytesDone = new Array<number>(slices.length).fill(0);
+  const bytesTotal = slices.reduce((sum, [start, end]) => sum + end - start, 0);
   const started = performance.now();
   let lastReport = 0;
   const reportProgress = () => {
@@ -220,18 +331,18 @@ function indexSlices(
       type: "progress",
       phase: "index",
       bytesDone: done,
-      bytesTotal: file.size,
+      bytesTotal,
       mbPerSec: done / 1048576 / seconds,
     });
   };
 
   return Promise.all(
     slices.map(
-      ([start, end], i) =>
-        new Promise<{ indexBytes: number; wasmBytes: number }>((resolve, reject) => {
+      (slice, i) =>
+        new Promise<IndexedShard>((resolve, reject) => {
           const worker = new Worker(new URL("./shard.ts", import.meta.url), { type: "module" });
-          const shard: ShardHandle = { worker, records: 0, firstRow: 0, pending: new Map() };
-          target.shards[i] = shard;
+          target.workers.add(worker);
+          const shard: ShardHandle = { worker, slice, records: 0, firstRow: 0, pending: new Map() };
           const failAll = (error: Error) => {
             for (const waiting of shard.pending.values()) waiting.reject(error);
             shard.pending.clear();
@@ -244,7 +355,12 @@ function indexSlices(
               reportProgress();
             } else if (message.type === "indexed") {
               shard.records = message.records;
-              resolve({ indexBytes: message.indexBytes, wasmBytes: message.wasmBytes });
+              resolve({
+                shard,
+                indexBytes: message.indexBytes,
+                wasmBytes: message.wasmBytes,
+                quotes: message.quotes,
+              });
             } else if (message.type === "rows") {
               shard.pending.get(message.reqId)?.resolve(message.rows);
               shard.pending.delete(message.reqId);
@@ -259,11 +375,13 @@ function indexSlices(
             event.preventDefault();
             failAll(new Error(`Shard ${i + 1} stopped unexpectedly: ${event.message}`));
           };
+          const [start, end] = slice;
           const init: ShardRequest = {
             type: "init",
             shard: i,
             module,
             file,
+            format,
             start,
             end,
             averageRecordBytes: averageBytes,
@@ -274,22 +392,26 @@ function indexSlices(
   );
 }
 
-/** Stops every shard of the open file and fails their waiting requests. */
+/** For a shard no longer needed. */
+function stopShard(target: Session, shard: ShardHandle): void {
+  shard.worker.terminate();
+  target.workers.delete(shard.worker);
+}
+
+/** Stops every shard and fails their waiting requests. */
 function closeSession(): void {
   if (!session) return;
+  for (const worker of session.workers) worker.terminate();
   for (const shard of session.shards) {
-    shard.worker.terminate();
     for (const waiting of shard.pending.values()) waiting.reject(new SupersededError());
   }
   session = null;
 }
 
-// ---------------------------------------------------------------- reading lines
-
 /**
- * Returns up to `count` lines (capped at 200) starting at line `from` of the
- * whole file. A range that crosses into the next shard is fetched as one batch
- * per shard. Returns an empty list if no file is ready.
+ * Up to `count` records (at most 200) from whole-file row `from`, or none if no
+ * file is ready. Each shard's part is one batch, or a few for records so long
+ * that a batch would pass the 16 MB read limit.
  */
 async function readRows(from: number, count: number): Promise<RowView[]> {
   const current = session;
@@ -306,13 +428,13 @@ async function readRows(from: number, count: number): Promise<RowView[]> {
     const batch = Math.min(wanted - rows.length, shard.records - local);
     const got = await askShard(shard, local, batch);
     got.forEach((r, k) => rows.push({ row: row + k, ...r }));
-    if (got.length < batch) break; // The shard could not supply more.
-    row += batch;
+    if (got.length === 0) break;
+    row += got.length;
   }
   return rows;
 }
 
-/** Returns the shard in `current` whose slice holds whole-file line `row`. */
+/** Binary search over the shards' first rows. */
 function shardHolding(current: Session, row: number): ShardHandle {
   let low = 0;
   let high = current.shards.length - 1;
@@ -324,7 +446,7 @@ function shardHolding(current: Session, row: number): ShardHandle {
   return current.shards[low]!;
 }
 
-/** Asks `shard` for `count` lines from its line `localFrom`, in one message. */
+/** One message for the whole batch. */
 function askShard(shard: ShardHandle, localFrom: number, count: number) {
   return new Promise<{ text: string; truncated: boolean }[]>((resolve, reject) => {
     const reqId = nextShardRequestId++;
@@ -334,20 +456,23 @@ function askShard(shard: ShardHandle, localFrom: number, count: number) {
   });
 }
 
-// ---------------------------------------------------------------- gzip
-
 /**
- * Returns an unpacked copy of the gzip file `gz`, kept in the browser's private
- * storage and reused if a valid copy already exists.
+ * Returns an unpacked copy of `gz` in private storage, reusing a valid one.
  *
- * Writes follow ACID rules: one writer at a time across tabs (a named lock with
- * a time limit), data flushed before a "complete" marker is written, and a
- * stored copy used only if its marker matches its real size and format version.
- * A failed unpack removes its partial copy. `stillCurrent` throws if a newer
- * file has been opened, which stops the unpack early.
+ * ACID: one writer across tabs (a named lock with a time limit), data flushed
+ * before a "complete" marker is written, and a copy used only if its marker
+ * matches its size and format version. A failed unpack removes its partial
+ * copy. `stillCurrent` throws to stop early when a newer file is opened.
  */
 async function unpackToStorage(gz: File, stillCurrent: () => void): Promise<File> {
-  const root = await navigator.storage.getDirectory();
+  const root = await navigator.storage.getDirectory().catch((err: unknown) => {
+    // Private browsing and some embedded browsers refuse storage outright.
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `This browser won't give bytesift private storage, which it needs to unpack ` +
+        `${gz.name}. Unpack the file yourself and open the result. (${reason})`,
+    );
+  });
   const key = `unpacked-${gz.size}-${gz.lastModified}-${gz.name.replace(/[^\w.-]/g, "_")}`;
   const markerName = `${key}.complete`;
 
@@ -382,11 +507,7 @@ async function unpackToStorage(gz: File, stillCurrent: () => void): Promise<File
   }
 }
 
-/**
- * Returns the stored copy named `key` if its marker exists and agrees with it
- * (same size, same format version). Otherwise returns null, so the caller
- * rebuilds it.
- */
+/** The copy named `key` if its marker agrees on size and version, else null. */
 async function validStoredCopy(
   root: FileSystemDirectoryHandle,
   key: string,
@@ -398,15 +519,14 @@ async function validStoredCopy(
     const copy = await (await root.getFileHandle(key)).getFile();
     return version === STORED_COPY_VERSION && copy.size === size ? copy : null;
   } catch {
-    // A missing or unreadable marker or copy simply means there is no valid copy.
+    // A missing or unreadable marker or copy means there is no valid copy.
     return null;
   }
 }
 
 /**
- * Unpacks `gz` into a stored file named `key`, flushes it, then writes the
- * marker. Must run while holding the lock for `key`. Checks free space first.
- * On failure, removes the partial copy and its marker, then rethrows.
+ * Unpacks `gz` into `key`, flushes, then writes the marker. Must hold the lock
+ * for `key`. On failure, removes the partial copy and rethrows.
  */
 async function unpack(
   gz: File,
@@ -425,7 +545,7 @@ async function unpack(
     );
   }
 
-  // Remove any old marker first, so a crash mid-write never leaves one behind.
+  // First, so a crash mid-write never leaves a marker behind.
   await root.removeEntry(markerName).catch(() => {
     /* No old marker: nothing to remove. */
   });
@@ -465,8 +585,7 @@ async function unpack(
   }
   access.close();
 
-  // Written with the same sync access handle API as the data, which every
-  // target browser supports inside workers.
+  // A sync access handle, as for the data: every target browser has it.
   const markerHandle = await root.getFileHandle(markerName, { create: true });
   const markerAccess = await markerHandle.createSyncAccessHandle();
   try {
