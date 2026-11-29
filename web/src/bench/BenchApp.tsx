@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { bytes } from "../ui/format";
+import { saveReport } from "../ui/saveReport";
 import {
   runBenchmark,
   StoppedError,
@@ -72,19 +73,9 @@ export default function BenchApp() {
     }
   };
 
-  /** Through the browser's download, never the network. */
   const save = () => {
     const current = report();
-    if (!current) return;
-    const blob = new Blob([JSON.stringify(current, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    const browser = browserName(current.environment.userAgent);
-    link.href = url;
-    link.download = `read-${browser}-${current.recordedAt.slice(0, 10)}.json`;
-    link.click();
-    // Let the download start before the address is released.
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    if (current) saveReport("read", current);
   };
 
   const running = () => progress() !== null;
@@ -209,13 +200,4 @@ export default function BenchApp() {
       </Show>
     </div>
   );
-}
-
-/** For file names. Edge and Chrome also say Safari, so order matters. */
-function browserName(userAgent: string): string {
-  if (/Firefox\//.test(userAgent)) return "firefox";
-  if (/Edg\//.test(userAgent)) return "edge";
-  if (/Chrome\//.test(userAgent)) return "chrome";
-  if (/Safari\//.test(userAgent)) return "safari";
-  return "other";
 }

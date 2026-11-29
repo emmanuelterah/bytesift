@@ -2,7 +2,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
-  For,
+  Index,
   on,
   onCleanup,
   onMount,
@@ -14,6 +14,8 @@ import FieldPicker from "./FieldPicker";
 import { count, oneLine } from "./format";
 import { levelClass } from "./levels";
 import RecordDetail from "./RecordDetail";
+import { registerScrollControl } from "./scrollControl";
+import ScrollTest from "./ScrollTest";
 
 /**
  * Must match `h-[22px]` and `leading-[22px]`. Fixed sizes are CSS classes:
@@ -138,6 +140,14 @@ export default function LogGrid() {
     const observer = new ResizeObserver(() => setHeight(viewport.clientHeight));
     observer.observe(viewport);
     onCleanup(() => observer.disconnect());
+    registerScrollControl({
+      scrollTo: (row) => setTopRow(clamp(row)),
+      topRow,
+      totalRows,
+      visibleRows,
+      waiting: () => shownRows().filter((item) => !item.view).length,
+    });
+    onCleanup(() => registerScrollControl(null));
   });
 
   const onWheel = (event: WheelEvent) => {
@@ -244,6 +254,7 @@ export default function LogGrid() {
           Click a row, then Enter to see it in full; double-click works too.
         </span>
         <span class="ml-auto" />
+        <ScrollTest />
         <FieldPicker />
       </div>
       <Show when={loadError()}>
@@ -281,36 +292,43 @@ export default function LogGrid() {
             onKeyDown={onKey}
             aria-label={`Log lines, ${count(totalRows())} in total`}
           >
-            <For each={shownRows()}>
+            {/* Index keeps one element per on-screen slot and only updates what's
+                inside, so scrolling never rebuilds rows. */}
+            <Index each={shownRows()}>
               {(item, i) => (
                 <div
                   class="absolute right-0 left-0 flex h-[22px] cursor-default whitespace-pre
                   leading-[22px] hover:bg-zinc-800/60"
-                  classList={{ "bg-sky-900/50 hover:bg-sky-900/60": selected() === item.row }}
-                  style={{ top: `${i() * ROW_HEIGHT}px` }}
+                  classList={{ "bg-sky-900/50 hover:bg-sky-900/60": selected() === item().row }}
+                  // A slot's position never changes. Set directly: a constant style
+                  // becomes a style="" attribute, which the security policy blocks.
+                  ref={(el) => (el.style.top = `${i * ROW_HEIGHT}px`)}
                   onClick={() => {
-                    setSelected(item.row);
+                    setSelected(item().row);
                     viewport.focus();
                   }}
                   onDblClick={() => {
-                    setSelected(item.row);
+                    setSelected(item().row);
                     setDetailOpen(true);
                   }}
                 >
                   <span
                     class={`w-1 shrink-0 ${levelClass(
-                      levelAt() >= 0 ? item.view?.fields[levelAt()] : undefined,
+                      levelAt() >= 0 ? item().view?.fields[levelAt()] : undefined,
                     )}`}
                   />
                   <span class="w-24 shrink-0 select-none pr-3 text-right text-zinc-600">
-                    {item.row + 1}
+                    {item().row + 1}
                   </span>
-                  <span class="truncate text-zinc-300" classList={{ "text-zinc-700": !item.view }}>
-                    {item.view ? oneLine(item.view.text) : "…"}
+                  <span
+                    class="truncate text-zinc-300"
+                    classList={{ "text-zinc-700": !item().view }}
+                  >
+                    {item().view ? oneLine(item().view!.text) : "…"}
                   </span>
                 </div>
               )}
-            </For>
+            </Index>
           </div>
           <div
             ref={track}
