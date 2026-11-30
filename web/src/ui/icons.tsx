@@ -46,14 +46,6 @@ export const MoonIcon = (props: { class?: string }) => (
   </Icon>
 );
 
-/** A half-filled circle, for following the system's appearance. */
-export const AutoIcon = (props: { class?: string }) => (
-  <Icon class={props.class}>
-    <circle cx="8" cy="8" r="5.75" />
-    <path d="M8 2.25v11.5A5.75 5.75 0 0 0 8 2.25Z" fill="currentColor" stroke="none" />
-  </Icon>
-);
-
 /** A cross, for closing. */
 export const CloseIcon = (props: { class?: string }) => (
   <Icon class={props.class}>

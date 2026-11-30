@@ -2,7 +2,8 @@
 
 /*
  * bytesift's design tokens (ADR-019). Two appearances, graphite and porcelain,
- * follow the system setting unless `data-theme` on <html> says otherwise.
+ * chosen by `data-theme` on <html>. Before the script sets it, the system's
+ * preference is followed, so the first frame doesn't flash.
  * Colour is kept for meaning: matches and the main action in jade, warnings
  * and errors in their own colours, everything else neutral.
  */

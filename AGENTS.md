@@ -91,7 +91,7 @@ cargo run --release -p bytesift-gen -- --size-mb 100 --seed 42 --out sample.json
 - For anything that touches the web app: open a generated sample in
   `npm run preview` (not `npm run dev`, which doesn't apply the security
   policy). Lines must load at the top, the middle and the end. The browser
-  console must have no errors. The top bar must still say "Nothing has left this tab".
+  console must have no errors. The top bar must show no request warning.
 
 Report what you actually ran and what it showed. If a check couldn't be run,
 say so; don't describe it as passing.

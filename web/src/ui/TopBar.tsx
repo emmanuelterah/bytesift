@@ -2,12 +2,12 @@ import { For, Show } from "solid-js";
 import { engine } from "../engine";
 import type { Format } from "../protocol/messages";
 import { bytes, count, FORMAT_NAMES } from "./format";
-import { AutoIcon, Logomark, MoonIcon, SunIcon } from "./icons";
+import { Logomark, MoonIcon, SunIcon } from "./icons";
 import { requestsSinceLoad } from "./networkAudit";
 import { page, PAGES, showPage } from "./pages";
-import { type Appearance, appearance, setAppearance } from "./theme";
+import { appearance, setAppearance } from "./theme";
 
-/** Shown on hover over the privacy line. */
+/** Shown on hover over the request warning. */
 const PRIVACY_NOTE =
   "Counts requests since the page loaded that could carry data off it. " +
   "The security policy blocks them as well.";
@@ -22,7 +22,8 @@ const FORMAT_BADGES: Record<Format, string> = {
 
 /**
  * The bar across the top: a capsule of glass resting just inside the window,
- * with the same edges as the search field and the page below it, holding the name, the open file, the pages, the privacy promise, the
+ * with the same edges as the search field and the page below it, holding the
+ * name, the open file, the pages, a warning if any request has left, the
  * appearance, and the main action. Its controls are capsules 8 px inside it,
  * so their corners follow its own.
  */
@@ -93,58 +94,42 @@ function FileChip(props: { name: string; format: Format }) {
   );
 }
 
-/** The privacy promise, live: requests that could carry data since the page loaded. */
+/**
+ * Appears only if a request that could carry data has left the page since it
+ * loaded. While nothing has, the bar stays quiet.
+ */
 function Privacy() {
-  const quiet = () => requestsSinceLoad() === 0;
-  const words = () =>
-    quiet()
-      ? "Nothing has left this tab"
-      : `${count(requestsSinceLoad())} requests since the page loaded`;
+  const sent = () => requestsSinceLoad();
   return (
-    <span
-      class="mr-1.5 hidden h-8 items-center gap-2 rounded-full px-3 text-[12.5px] ring-1
-        ring-hairline md:flex"
-      classList={{ "text-ink-2": quiet(), "text-warn": !quiet() }}
-      title={PRIVACY_NOTE}
-    >
+    <Show when={sent() > 0}>
       <span
-        class="size-1.5 rounded-full"
-        classList={{
-          "bg-accent shadow-[0_0_0_3px_var(--accent-wash)]": quiet(),
-          "bg-warn": !quiet(),
-        }}
-        aria-hidden="true"
-      />
-      <span class="xl:hidden">{quiet() ? "Private" : words()}</span>
-      <span class="max-xl:hidden">{words()}</span>
-    </span>
+        class="mr-1.5 hidden h-8 items-center gap-2 rounded-full px-3 text-[12.5px] text-warn
+          ring-1 ring-hairline md:flex"
+        title={PRIVACY_NOTE}
+      >
+        <span class="size-1.5 rounded-full bg-warn" aria-hidden="true" />
+        {count(sent())} {sent() === 1 ? "request" : "requests"} since the page loaded
+      </span>
+    </Show>
   );
 }
 
-/** Cycles the appearance: the system's, light, then dark. */
+/** Switches between light and dark, showing the one in use. */
 function AppearanceButton() {
-  const next: Record<Appearance, Appearance> = { system: "light", light: "dark", dark: "system" };
-  const names: Record<Appearance, string> = {
-    system: "Appearance: same as the system",
-    light: "Appearance: light",
-    dark: "Appearance: dark",
-  };
+  const name = () =>
+    appearance() === "light"
+      ? "Light appearance. Switch to dark"
+      : "Dark appearance. Switch to light";
   return (
     <button
       class="press flex size-8 items-center justify-center rounded-full text-ink-2
         hover:bg-raised hover:text-ink"
-      aria-label={names[appearance()]}
-      title={names[appearance()]}
-      onClick={() => setAppearance(next[appearance()])}
+      aria-label={name()}
+      title={name()}
+      onClick={() => setAppearance(appearance() === "light" ? "dark" : "light")}
     >
-      <Show when={appearance() === "system"}>
-        <AutoIcon />
-      </Show>
-      <Show when={appearance() === "light"}>
+      <Show when={appearance() === "light"} fallback={<MoonIcon />}>
         <SunIcon />
-      </Show>
-      <Show when={appearance() === "dark"}>
-        <MoonIcon />
       </Show>
     </button>
   );

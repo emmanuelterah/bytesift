@@ -938,8 +938,8 @@ to a time or a line number is still to come.
 
 ### 8.2 Parts of the screen
 
-The look follows ADR-019: two appearances, graphite and porcelain, following
-the system's setting unless one is chosen in the top bar; colour kept for
+The look follows ADR-019: two appearances, graphite and porcelain, switched
+in the top bar (a first visit starts in the one the system prefers); colour kept for
 meaning; the system's own font for the interface, and IBM Plex Mono, bundled
 with the app, for log text.
 
@@ -966,8 +966,8 @@ loads nothing.
 
 | Part | What it does |
 | --- | --- |
-| Welcome screen | With no file open: the mark, one line on what bytesift does, Open log file, and three facts that the app makes true. Holding a file over any part of the page covers it with a drop target |
-| Top bar | A capsule of frosted glass with the same edges as the search field. It holds the mark and name; the open file as a chip with its format, name and line count, which opens the File page; the page control; the privacy line as a small capsule ("Nothing has left this tab", shortened to "Private" on narrow windows, or how many requests have left); the appearance; and Open log file |
+| Welcome screen | With no file open: the mark, one line on what bytesift does, and Open log file. Holding a file over any part of the page covers it with a drop target |
+| Top bar | A capsule of frosted glass with the same edges as the search field. It holds the mark and name; the open file as a chip with its format, name and line count, which opens the File page; the page control; a warning capsule saying how many requests have left, shown only if any have; the light and dark switch; and Open log file |
 | Page control | Lines, Timeline and File, as a segmented control whose highlight slides to the chosen page. The arrow keys move between pages |
 | File page | Everything bytesift knows about the file and what it costs (size, format, rows, workers, indexing time and speed, memory, the request count), the kept fields with Choose fields, and the scroll test and speed test |
 | Search field | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from anywhere. Field names, keywords, operators and values are each set in their own tone as they're typed. While a field name is being typed, a list offers the kept and found fields that fit: the arrows choose, Tab completes, Escape closes. A mistake is underlined under the exact word, with the reason below. The field shows the matches and the time; the line below says what it cost to find them |
@@ -1078,10 +1078,10 @@ manifest-src 'self'; base-uri 'none'; form-action 'none'
 The page can still contact its own address only so it can load the engine.
 Nothing in the code ever sends log data anywhere.
 
-**The page counts its own network activity.** The top bar says "Nothing has
-left this tab" while the page has made no data requests since it loaded, and
-no requests of any kind to another site; otherwise it says how many it has.
-It should never change, whatever file you open, and you can
+**The page counts its own network activity.** The top bar stays quiet while
+the page has made no data requests since it loaded, and no requests of any
+kind to another site; otherwise a warning appears saying how many it has.
+It should never appear, whatever file you open, and you can
 confirm that in your browser's developer tools. This counter cannot see
 requests made from inside the workers; those are covered by the policy above.
 

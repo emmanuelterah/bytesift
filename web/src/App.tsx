@@ -1,4 +1,4 @@
-import { createSignal, For, Match, Switch } from "solid-js";
+import { createSignal, Match, Switch } from "solid-js";
 import { engine, openFile } from "./engine";
 import { bytes } from "./ui/format";
 import { Logomark } from "./ui/icons";
@@ -121,25 +121,7 @@ function Workspace() {
   );
 }
 
-/** What the welcome screen promises, each one something the app makes true. */
-const FACTS = [
-  {
-    title: "Stays on this computer",
-    body:
-      "The file is read in place. The page's security policy blocks any request " +
-      "that could carry it off.",
-  },
-  {
-    title: "Answers from memory",
-    body: "An index is built while the file opens, so most searches come back in milliseconds.",
-  },
-  {
-    title: "Nothing to set up",
-    body: "The format and the fields are found from the file itself, gzipped or not.",
-  },
-];
-
-/** The empty screen: what bytesift is, the one thing to do, and why it's safe. */
+/** The empty screen: what bytesift is and the one thing to do. */
 function Welcome(props: { onOpen: () => void }) {
   return (
     <div class="flex flex-1 items-center justify-center overflow-y-auto">
@@ -162,19 +144,6 @@ function Welcome(props: { onOpen: () => void }) {
           </button>
           <span class="text-[13px] text-ink-3">or drop it anywhere</span>
         </div>
-        <dl
-          class="mt-16 grid w-full grid-cols-3 gap-px overflow-hidden rounded-panel
-            border border-hairline bg-hairline text-left max-md:grid-cols-1"
-        >
-          <For each={FACTS}>
-            {(fact) => (
-              <div class="bg-ground px-5 py-4">
-                <dt class="text-[13px] font-medium text-ink">{fact.title}</dt>
-                <dd class="mt-1 text-[12.5px] leading-relaxed text-ink-2">{fact.body}</dd>
-              </div>
-            )}
-          </For>
-        </dl>
       </div>
     </div>
   );
