@@ -38,8 +38,8 @@
   --hairline: #e2e4e8;
   --hairline-strong: #cfd3d9;
   --ink: #17191c;
-  --ink-2: #5c616a;
-  --ink-3: #696e76;
+  --ink-2: #4a4f57;
+  --ink-3: #666b73;
   --accent: #0f7a5a;
   --accent-hover: #0c6a4e;
   --on-accent: #ffffff;
@@ -58,6 +58,8 @@
   --tab-on: #ffffff;
   --tok-field: #2a5fb8;
   --bar-cap: #7d838c;
+  --thumb: #8e949c;
+  --thumb-hover: #666b73;
   --glass: rgb(255 255 255 / 0.78);
   --glass-edge: rgb(255 255 255 / 0.9);
   --shadow-float: 0 1px 2px rgb(23 25 28 / 0.06), 0 12px 32px rgb(23 25 28 / 0.12);
@@ -73,7 +75,7 @@
     --hairline: #2e3238;
     --hairline-strong: #3d424a;
     --ink: #ecedef;
-    --ink-2: #a3a8b0;
+    --ink-2: #b3b8bf;
     --ink-3: #8d939b;
     --accent: #3fbf95;
     --accent-hover: #5ccca6;
@@ -89,10 +91,12 @@
     --bar-faint: #5d636c;
     --grid: #262a2f;
     --axis: #3d424a;
-  --hover-tint: rgb(255 255 255 / 0.05);
-  --tab-on: #3d424a;
-  --tok-field: #82b4ee;
-  --bar-cap: #a3a8b0;
+    --hover-tint: rgb(255 255 255 / 0.05);
+    --tab-on: #3d424a;
+    --tok-field: #82b4ee;
+    --bar-cap: #a3a8b0;
+    --thumb: #737983;
+    --thumb-hover: #a3a8b0;
     --glass: rgb(38 42 47 / 0.8);
     --glass-edge: rgb(255 255 255 / 0.07);
     --shadow-float: 0 1px 2px rgb(0 0 0 / 0.3), 0 16px 40px rgb(0 0 0 / 0.45);
@@ -108,7 +112,7 @@
   --hairline: #2e3238;
   --hairline-strong: #3d424a;
   --ink: #ecedef;
-  --ink-2: #a3a8b0;
+  --ink-2: #b3b8bf;
   --ink-3: #8d939b;
   --accent: #3fbf95;
   --accent-hover: #5ccca6;
@@ -128,10 +132,21 @@
   --tab-on: #3d424a;
   --tok-field: #82b4ee;
   --bar-cap: #a3a8b0;
+  --thumb: #737983;
+  --thumb-hover: #a3a8b0;
   --glass: rgb(38 42 47 / 0.8);
   --glass-edge: rgb(255 255 255 / 0.07);
   --shadow-float: 0 1px 2px rgb(0 0 0 / 0.3), 0 16px 40px rgb(0 0 0 / 0.45);
   --shadow-bar: 0 1px 2px rgb(0 0 0 / 0.25), 0 8px 24px rgb(0 0 0 / 0.28);
+}
+
+/* More contrast: hairlines firm up and the quietest grey steps up a tier. */
+@media (prefers-contrast: more) {
+  :root:root:root {
+    --hairline: var(--hairline-strong);
+    --ink-3: var(--ink-2);
+    --thumb: var(--thumb-hover);
+  }
 }
 
 /* Motion (skill §6). The fallback curve comes first; springs where linear() exists. */
@@ -181,6 +196,14 @@
   --color-fatal: var(--fatal);
   --color-level-quiet: var(--level-quiet);
   --color-level-info: var(--level-info);
+  /* One type scale: six sizes for the interface, and one for log text. */
+  --text-caption: 11px;
+  --text-meta: 12px;
+  --text-log: 12.5px;
+  --text-body: 13px;
+  --text-title: 15px;
+  --text-figure: 22px;
+  --text-display: 34px;
   --radius-control: 8px;
   --radius-panel: 14px;
   --radius-inner: 10px;
@@ -194,7 +217,7 @@
   }
 
   body {
-    @apply bg-ground font-sans text-[13px] text-ink antialiased;
+    @apply bg-ground font-sans text-body text-ink antialiased;
     font-feature-settings: "tnum" 1;
   }
 
