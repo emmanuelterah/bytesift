@@ -6,35 +6,56 @@ export type Appearance = "light" | "dark";
 /** Remembered in this browser only; nothing about it leaves the page. */
 const STORAGE_KEY = "bytesift.appearance";
 
-/** The saved choice; on a first visit, whichever of the two the system prefers. */
-function initial(): Appearance {
+const query = matchMedia("(prefers-color-scheme: dark)");
+const fromQuery = (): Appearance => (query.matches ? "dark" : "light");
+
+/** A choice saved earlier in this browser, or null to follow the system. */
+function saved(): Appearance | null {
   try {
     const value = localStorage.getItem(STORAGE_KEY);
     if (value === "light" || value === "dark") return value;
   } catch {
-    // Storage can be blocked by the browser's settings; start from the system's preference.
+    // Storage can be blocked by the browser's settings; follow the system.
   }
-  return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return null;
 }
 
-const [appearance, setAppearanceSignal] = createSignal<Appearance>(initial());
+const [system, setSystem] = createSignal<Appearance>(fromQuery());
+const [override, setOverride] = createSignal<Appearance | null>(saved());
 
-/** Sets `data-theme` on <html>, which the tokens in index.css follow. */
-function apply(choice: Appearance): void {
-  document.documentElement.dataset.theme = choice;
+/** The appearance in use: the choice made here, or else the system's. */
+export const appearance = (): Appearance => override() ?? system();
+
+/** Whether the appearance follows the system, because no other choice was made here. */
+export const followsSystem = (): boolean => override() === null;
+
+/**
+ * Sets `data-theme` on <html> only for a choice made here. Without one the
+ * attribute is removed, so the stylesheet's media query follows the system.
+ */
+function apply(): void {
+  const choice = override();
+  if (choice) document.documentElement.dataset.theme = choice;
+  else delete document.documentElement.dataset.theme;
 }
 
-apply(appearance());
+apply();
 
-/** Uses `choice` from now on, and remembers it in this browser if storage allows. */
+// Until someone chooses, the system decides, including when it switches at sunset.
+query.addEventListener("change", () => setSystem(fromQuery()));
+
+/**
+ * Uses `choice` from now on. Choosing the appearance the system is already
+ * using clears the choice, so the app follows the system again.
+ */
 export function setAppearance(choice: Appearance): void {
-  setAppearanceSignal(choice);
-  apply(choice);
+  const next = choice === system() ? null : choice;
+  setOverride(next);
+  apply();
   try {
-    localStorage.setItem(STORAGE_KEY, choice);
+    if (next) localStorage.setItem(STORAGE_KEY, next);
+    else localStorage.removeItem(STORAGE_KEY);
   } catch {
     // Not remembered: the choice still holds until the page is closed.
   }
 }
-
-export { appearance };

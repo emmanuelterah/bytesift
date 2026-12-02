@@ -5,7 +5,7 @@ import { bytes, count, FORMAT_NAMES } from "./format";
 import { Logomark, MoonIcon, SunIcon } from "./icons";
 import { requestsSinceLoad } from "./networkAudit";
 import { page, PAGES, showPage } from "./pages";
-import { appearance, setAppearance } from "./theme";
+import { appearance, followsSystem, setAppearance } from "./theme";
 
 /** Shown on hover over the request warning. */
 const PRIVACY_NOTE =
@@ -32,7 +32,7 @@ export default function TopBar(props: { onOpen: () => void }) {
     <div class="shrink-0 px-6 pt-3">
       <header class="glass-bar relative flex h-12 items-center gap-3 rounded-full px-2">
         <span
-          class="flex shrink-0 items-center gap-2 pl-1 text-[15px] font-semibold tracking-tight
+          class="flex shrink-0 items-center gap-2 pl-1 text-title font-semibold tracking-tight
             text-ink"
         >
           <Logomark class="size-[22px]" />
@@ -47,9 +47,11 @@ export default function TopBar(props: { onOpen: () => void }) {
         <div class="ml-auto flex shrink-0 items-center gap-1.5">
           <Privacy />
           <AppearanceButton />
+          {/* A quiet capsule: the welcome screen holds the main action, and with a
+              file open the main action is searching it. */}
           <button
-            class="press h-8 rounded-full bg-accent px-4 text-[12.5px] font-medium
-              text-on-accent hover:bg-accent-hover"
+            class="press h-8 rounded-full px-4 text-body font-medium text-ink ring-1
+              ring-hairline hover:bg-raised hover:ring-hairline-strong"
             onClick={() => props.onOpen()}
           >
             Open log file
@@ -81,13 +83,13 @@ function FileChip(props: { name: string; format: Format }) {
       onClick={() => showPage("file")}
     >
       <span
-        class="shrink-0 rounded-full bg-[var(--hover-tint)] px-2 py-0.5 text-[11px] font-medium
+        class="shrink-0 rounded-full bg-[var(--hover-tint)] px-2 py-0.5 text-caption font-medium
           text-ink-2 ring-1 ring-hairline"
       >
         {FORMAT_BADGES[props.format]}
       </span>
-      <span class="truncate text-[13px] font-medium text-ink">{props.name}</span>
-      <span class="hidden shrink-0 text-[12.5px] text-ink-3 tabular-nums xl:inline">
+      <span class="truncate text-body font-medium text-ink">{props.name}</span>
+      <span class="hidden shrink-0 text-body text-ink-3 tabular-nums xl:inline">
         {count(engine.info()?.rows ?? 0)} lines
       </span>
     </button>
@@ -103,7 +105,7 @@ function Privacy() {
   return (
     <Show when={sent() > 0}>
       <span
-        class="mr-1.5 hidden h-8 items-center gap-2 rounded-full px-3 text-[12.5px] text-warn
+        class="mr-1.5 hidden h-8 items-center gap-2 rounded-full px-3 text-body text-warn
           ring-1 ring-hairline md:flex"
         title={PRIVACY_NOTE}
       >
@@ -114,12 +116,17 @@ function Privacy() {
   );
 }
 
-/** Switches between light and dark, showing the one in use. */
+/**
+ * Switches between light and dark, showing the one in use. The app follows the
+ * system until switched; switching back to the system's appearance follows it again.
+ */
 function AppearanceButton() {
-  const name = () =>
-    appearance() === "light"
-      ? "Light appearance. Switch to dark"
-      : "Dark appearance. Switch to light";
+  const name = () => {
+    const now = appearance() === "light" ? "Light" : "Dark";
+    const source = followsSystem() ? ", as the system is" : "";
+    const other = appearance() === "light" ? "dark" : "light";
+    return `${now} appearance${source}. Switch to ${other}`;
+  };
   return (
     <button
       class="press flex size-8 items-center justify-center rounded-full text-ink-2
@@ -170,7 +177,7 @@ function PageTabs() {
         {(p) => (
           <button
             id={`tab-${p.id}`}
-            class="relative h-7 w-24 rounded-full text-[12.5px] transition-colors
+            class="relative h-7 w-24 rounded-full text-body transition-colors
               duration-[var(--dur-small)]"
             classList={{
               "font-medium text-ink": page() === p.id,
