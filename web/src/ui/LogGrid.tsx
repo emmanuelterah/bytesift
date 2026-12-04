@@ -310,14 +310,32 @@ export default function LogGrid() {
     return "";
   };
 
+  /**
+   * The selected row in words, for screen readers: its number, its level, and
+   * the start of the record. Spoken when the selection moves, not on scroll.
+   */
+  const spoken = createMemo(() => {
+    const row = selected();
+    if (row === null) return "";
+    const view = viewOf(row);
+    if (!view) return `Row ${count(row + 1)}, loading`;
+    const level = levelAt() >= 0 ? levelWord(view.fields[levelAt()]).name : "";
+    const record = oneLine(view.text);
+    const start = record.length > 200 ? `${record.slice(0, 200)}…` : record;
+    return `Row ${count(view.row + 1)}${level ? `, ${level}` : ""}: ${start}`;
+  });
+
   return (
     <section
       class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-panel border border-hairline
         bg-layer"
       aria-label="Log lines"
     >
+      <div class="sr-only" aria-live="polite" aria-atomic="true">
+        {spoken()}
+      </div>
       <div class="flex h-11 shrink-0 items-center gap-4 border-b border-hairline px-4">
-        <span class="text-[13px] text-ink-2">
+        <span class="text-body text-ink-2">
           <Show
             when={engine.shown()}
             fallback={
@@ -332,7 +350,7 @@ export default function LogGrid() {
         </span>
         <Show when={fieldsWords()}>
           <span
-            class="truncate text-[12.5px]"
+            class="truncate text-body"
             classList={{
               "text-error": engine.fields().status === "failed",
               "text-ink-3": engine.fields().status !== "failed",
@@ -348,13 +366,13 @@ export default function LogGrid() {
       <div class="flex min-h-0 flex-1">
         <div class="flex min-w-0 flex-1 flex-col">
           <Show when={loadError()}>
-            <div class="border-b border-hairline px-4 py-2 text-[12.5px] text-error" role="alert">
+            <div class="border-b border-hairline px-4 py-2 text-body text-error" role="alert">
               Some lines couldn't be loaded: {loadError()}
             </div>
           </Show>
           <div
             class="flex h-8 shrink-0 items-center gap-4 border-b border-hairline pr-6 font-mono
-              text-[12.5px] whitespace-pre"
+              text-log whitespace-pre"
             aria-hidden="true"
           >
             {/* Each cell is sized in the log font, exactly as the rows' cells are,
@@ -371,16 +389,16 @@ export default function LogGrid() {
                 </span>
               )}
             </For>
-            <span class="min-w-0 flex-1 truncate font-sans text-[12px] text-ink-3">
+            <span class="min-w-0 flex-1 truncate font-sans text-meta text-ink-3">
               <Show when={engine.info()?.header} fallback="Record">
-                {(header) => <span class="font-mono text-[12px]">{oneLine(header())}</span>}
+                {(header) => <span class="font-mono text-meta">{oneLine(header())}</span>}
               </Show>
             </span>
           </div>
           <div class="flex min-h-0 flex-1">
             <div
               ref={viewport}
-              class="relative min-w-0 flex-1 overflow-hidden font-mono text-[12.5px]
+              class="relative min-w-0 flex-1 overflow-hidden font-mono text-log
                 outline-none focus-visible:[box-shadow:inset_0_0_0_2px_var(--accent)]"
               tabindex="0"
               onWheel={onWheel}
@@ -393,7 +411,7 @@ export default function LogGrid() {
             >
               <Show when={totalRows() === 0 && engine.shown()}>
                 <div
-                  class="flex h-full items-center justify-center font-sans text-[13px]
+                  class="flex h-full items-center justify-center font-sans text-body
                     text-ink-3"
                 >
                   No lines match this search. Press Escape in the search field to clear it.
@@ -407,7 +425,10 @@ export default function LogGrid() {
                     class="absolute right-0 left-0 flex h-[24px] cursor-default items-stretch
                       gap-4 whitespace-pre leading-[24px] [contain:strict]"
                     classList={{
-                      "bg-accent-soft": selected() === item().row,
+                      // A ring as well as a tint, so the selection holds in both
+                      // appearances and doesn't rest on colour alone.
+                      "bg-accent-soft shadow-[inset_0_0_0_1px_var(--accent)]":
+                        selected() === item().row,
                       "hover:bg-[var(--hover-tint)]": selected() !== item().row,
                     }}
                     // A slot's position never changes. Set directly: a constant style
@@ -452,7 +473,7 @@ export default function LogGrid() {
             >
               <div
                 class="absolute right-[3px] left-[3px] cursor-grab rounded-full
-                  bg-[var(--hairline-strong)] group-hover:bg-ink-3"
+                  bg-[var(--thumb)] group-hover:bg-[var(--thumb-hover)]"
                 classList={{ invisible: lastTopRow() === 0 }}
                 style={{ top: `${thumbTop()}px`, height: `${thumbHeight()}px` }}
                 onPointerDown={onThumbDown}
@@ -477,7 +498,7 @@ export default function LogGrid() {
 
 /** A column's name in the header row. */
 function Label(props: { children: string }) {
-  return <span class="font-sans text-[12px] text-ink-3">{props.children}</span>;
+  return <span class="font-sans text-meta text-ink-3">{props.children}</span>;
 }
 
 /**
@@ -489,28 +510,37 @@ function Cells(props: { columns: Column[]; fields: (string | null)[] | undefined
   // Each cell keeps one text node, and what was last written to it, so an
   // unchanged cell costs a comparison and a changed one a single write.
   const cells: { span: HTMLSpanElement; text: Text; shown: string; cls: string }[] = [];
+  /** Writes cell `c` from `fields`, if its span exists and something changed. */
+  const write = (c: number, column: Column, fields: (string | null)[] | undefined) => {
+    const cell = cells[c];
+    if (!cell) return;
+    const value = fields?.[c] ?? null;
+    const shown = fields ? column.show(value) : "";
+    const cls = `${column.width} shrink-0 truncate ${column.tone(value)}`;
+    if (cell.shown !== shown) {
+      cell.text.data = shown;
+      cell.shown = shown;
+    }
+    if (cell.cls !== cls) {
+      cell.span.className = cls;
+      cell.cls = cls;
+    }
+  };
   createRenderEffect(() => {
     const fields = props.fields;
-    props.columns.forEach((column, c) => {
-      const cell = cells[c];
-      if (!cell) return;
-      const value = fields?.[c] ?? null;
-      const shown = fields ? column.show(value) : "";
-      const cls = `${column.width} shrink-0 truncate ${column.tone(value)}`;
-      if (cell.shown !== shown) {
-        cell.text.data = shown;
-        cell.shown = shown;
-      }
-      if (cell.cls !== cls) {
-        cell.span.className = cls;
-        cell.cls = cls;
-      }
-    });
+    props.columns.forEach((column, c) => write(c, column, fields));
   });
+  // A row slot made while its values are already here (the view grew, say, on
+  // coming back from another page) gets its spans after the effect above has
+  // run, so each span is written once as it arrives.
   const keep = (span: HTMLSpanElement, c: number) => {
     const text = document.createTextNode("");
     span.append(text);
     cells[c] = { span, text, shown: "", cls: "" };
+    untrack(() => {
+      const column = props.columns[c];
+      if (column) write(c, column, props.fields);
+    });
   };
   return (
     <Index each={props.columns}>{(_, c) => <span ref={(el) => keep(el, c)} />}</Index>
