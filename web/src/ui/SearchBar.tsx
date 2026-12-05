@@ -36,6 +36,8 @@ export default function SearchBar() {
   const [chosen, setChosen] = createSignal(0);
   const [dismissed, setDismissed] = createSignal(false);
   const [charWidth, setCharWidth] = createSignal(7.5);
+  /** The search Escape last cleared, offered back until something else is typed or run. */
+  const [cleared, setCleared] = createSignal<string | null>(null);
 
   const coloured = createMemo(() => pieces(text()));
 
@@ -111,13 +113,26 @@ export default function SearchBar() {
       setDismissed(true);
       event.preventDefault();
     } else if (event.key === "Enter") {
+      setCleared(null);
       runSearch(text());
       event.preventDefault();
     } else if (event.key === "Escape") {
+      if (text().trim()) setCleared(text());
       setText("");
       runSearch("");
       event.preventDefault();
     }
+  };
+
+  /** Puts back the search Escape cleared, and runs it again. */
+  const restore = () => {
+    const was = cleared();
+    if (was === null) return;
+    setCleared(null);
+    setText(was);
+    runSearch(was);
+    input.focus();
+    input.setSelectionRange(was.length, was.length);
   };
 
   // "/" searches from anywhere, unless the person is already typing somewhere.
@@ -139,7 +154,8 @@ export default function SearchBar() {
     <div class="flex flex-col gap-1.5">
       <div
         class="flex h-10 items-center gap-3 rounded-full border bg-layer pr-1 pl-4
-          transition-colors duration-[var(--dur-small)] focus-within:border-accent"
+          transition-[border-color,box-shadow] duration-[var(--dur-small)]
+          focus-within:border-accent focus-within:shadow-[0_0_0_3px_var(--accent-wash)]"
         classList={{
           "border-error": mistake() !== null,
           "border-hairline hover:border-hairline-strong": mistake() === null,
@@ -150,7 +166,7 @@ export default function SearchBar() {
           <div class="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
             <div
               ref={layers}
-              class="relative h-8 font-mono text-[12.5px] leading-8 whitespace-pre"
+              class="relative h-8 font-mono text-log leading-8 whitespace-pre"
             >
               <span>
                 <For each={coloured()}>
@@ -185,12 +201,13 @@ export default function SearchBar() {
           </div>
           <input
             ref={input}
-            class="relative h-8 w-full bg-transparent font-mono text-[12.5px] text-transparent
+            class="relative h-8 w-full bg-transparent font-mono text-log text-transparent
               caret-[var(--ink)] outline-none selection:bg-accent-wash placeholder:font-sans
               placeholder:text-ink-3 focus-visible:outline-none"
             value={text()}
             onInput={(e) => {
               setText(e.currentTarget.value);
+              setCleared(null);
               setDismissed(false);
               setChosen(0);
               track();
@@ -230,7 +247,9 @@ export default function SearchBar() {
                     <li
                       class="flex h-8 cursor-default items-center justify-between gap-4
                         rounded-inner px-3"
-                      classList={{ "bg-accent-soft": k() === chosen() }}
+                      classList={{
+                        "bg-accent-soft shadow-[inset_0_0_0_1px_var(--accent)]": k() === chosen(),
+                      }}
                       id={`field-suggestion-${k()}`}
                       role="option"
                       aria-selected={k() === chosen()}
@@ -240,12 +259,12 @@ export default function SearchBar() {
                         complete(f.name);
                       }}
                     >
-                      <span class="truncate font-mono text-[12.5px] text-ink">{f.name}</span>
-                      <span class="shrink-0 text-[12px] text-ink-3">{f.about}</span>
+                      <span class="truncate font-mono text-log text-ink">{f.name}</span>
+                      <span class="shrink-0 text-meta text-ink-3">{f.about}</span>
                     </li>
                   )}
                 </For>
-                <li class="px-3 pt-1.5 pb-1 text-[11.5px] text-ink-3" role="presentation">
+                <li class="px-3 pt-1.5 pb-1 text-caption text-ink-3" role="presentation">
                   Tab to complete, arrows to choose, Escape to close
                 </li>
               </ul>
@@ -254,15 +273,18 @@ export default function SearchBar() {
         </div>
         <Summary />
         <button
-          class="press h-8 shrink-0 rounded-full bg-raised px-4 text-[12.5px] font-medium
+          class="press h-8 shrink-0 rounded-full bg-raised px-4 text-body font-medium
             text-ink hover:bg-hairline"
-          onClick={() => runSearch(text())}
+          onClick={() => {
+            setCleared(null);
+            runSearch(text());
+          }}
         >
           Search
         </button>
       </div>
-      <div id="search-status" class="min-h-4 px-4 text-[12px]" role="status">
-        <SearchStatus />
+      <div id="search-status" class="min-h-4 px-4 text-meta" role="status">
+        <SearchStatus cleared={cleared() !== null} onRestore={restore} />
       </div>
     </div>
   );
@@ -271,7 +293,7 @@ export default function SearchBar() {
 /** The result in a few words, inside the field: matches and time, or progress. */
 function Summary() {
   return (
-    <span class="hidden shrink-0 text-[12.5px] text-ink-2 sm:inline" aria-hidden="true">
+    <span class="hidden shrink-0 text-body text-ink-2 sm:inline" aria-hidden="true">
       {(() => {
         const s = engine.search();
         if (s.status === "running") {
@@ -292,14 +314,31 @@ function Summary() {
   );
 }
 
-/** One line under the field: how a search is going, what it cost, or what's wrong. */
-function SearchStatus() {
+/**
+ * One line under the field: how a search is going, what it cost, or what's
+ * wrong. Just after Escape clears a search, it offers that search back.
+ */
+function SearchStatus(props: { cleared: boolean; onRestore: () => void }) {
   return (
     <>
       {(() => {
         const s = engine.search();
         switch (s.status) {
           case "none":
+            if (props.cleared) {
+              return (
+                <span class="text-ink-2">
+                  Search cleared.{" "}
+                  <button
+                    class="rounded-sm font-medium text-accent underline-offset-2
+                      hover:underline"
+                    onClick={() => props.onRestore()}
+                  >
+                    Restore search
+                  </button>
+                </span>
+              );
+            }
             return (
               <span class="text-ink-3">
                 Searches every record. Press / to search from anywhere, Escape to clear.
