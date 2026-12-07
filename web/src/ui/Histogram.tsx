@@ -46,6 +46,8 @@ export default function Histogram() {
   const [unavailable, setUnavailable] = createSignal<string | null>(null);
   const [cursor, setCursor] = createSignal<number | null>(null);
   const [drag, setDrag] = createSignal<{ from: number; to: number } | null>(null);
+  /** The readout as last reached from the keyboard, spoken to screen readers. */
+  const [spoken, setSpoken] = createSignal("");
   const [width, setWidth] = createSignal(800);
   const [height, setHeight] = createSignal(320);
   // The chart fills its page: the error lane takes about a fifth of the room,
@@ -171,6 +173,7 @@ export default function Histogram() {
     else if (event.key === "Escape" && at !== null) setCursor(null);
     else return;
     event.preventDefault();
+    setSpoken(readout());
   };
 
   /** Searches the time covered by buckets `first` to `last`, inclusive. */
@@ -229,10 +232,13 @@ export default function Histogram() {
         pt-4 pb-3"
       aria-label="Timeline"
     >
+      <div class="sr-only" aria-live="polite" aria-atomic="true">
+        {spoken()}
+      </div>
       <div class="flex h-6 items-center gap-4">
-        <h2 class="text-[13px] font-semibold text-ink">Timeline</h2>
+        <h2 class="text-body font-semibold text-ink">Timeline</h2>
         <Show when={shown()}>
-          <div class="flex items-center gap-4 text-[12px] text-ink-2">
+          <div class="flex items-center gap-4 text-meta text-ink-2">
             <Show
               when={searching()}
               fallback={<Legend swatch="bg-[var(--bar-cap)]">Lines</Legend>}
@@ -254,14 +260,14 @@ export default function Histogram() {
           </div>
         </Show>
         <span
-          class="ml-auto truncate text-[12.5px] text-ink"
+          class="ml-auto truncate text-body text-ink"
           classList={{ "text-ink-2": cursor() === null && drag() === null }}
         >
           {readout()}
         </span>
         <Show when={added() && searchText() === added()?.after}>
           <button
-            class="press h-7 shrink-0 rounded-full border border-hairline px-3 text-[12px]
+            class="press h-7 shrink-0 rounded-full border border-hairline px-3 text-meta
               text-ink hover:border-hairline-strong hover:bg-raised"
             onClick={clearRange}
           >
@@ -309,7 +315,7 @@ export default function Histogram() {
                         x={GUTTER - 10}
                         y={plot() - f * plot() + 4}
                         text-anchor="end"
-                        class="fill-ink-3 text-[11px]"
+                        class="fill-ink-3 text-caption"
                       >
                         {compact(top() * f)}
                       </text>
@@ -348,14 +354,14 @@ export default function Histogram() {
                   x={GUTTER - 10}
                   y={plot() + GAP + lane() - 2}
                   text-anchor="end"
-                  class="fill-ink-3 text-[11px]"
+                  class="fill-ink-3 text-caption"
                 >
                   Errors
                 </text>
                 <Show
                   when={anyErrors()}
                   fallback={
-                    <text x={GUTTER} y={plot() + GAP + lane() - 8} class="fill-ink-3 text-[11px]">
+                    <text x={GUTTER} y={plot() + GAP + lane() - 8} class="fill-ink-3 text-caption">
                       None
                     </text>
                   }
@@ -387,7 +393,7 @@ export default function Histogram() {
                         x={x(tick.at)}
                         y={total() - HEAD - 4}
                         text-anchor={tickAnchor(x(tick.at), k(), ticks().length)}
-                        class="fill-ink-3 text-[11px]"
+                        class="fill-ink-3 text-caption"
                       >
                         {tick.label}
                       </text>
@@ -423,7 +429,7 @@ export default function Histogram() {
       </div>
       <Show when={shown()}>
         {(v) => (
-          <div class="mt-2 flex min-h-8 items-center gap-4 text-[12px] text-ink-3">
+          <div class="mt-2 flex min-h-8 items-center gap-4 text-meta text-ink-3">
             <span>
               {dateWords(v().start, v().start + v().width * v().counts.length)}, in UTC.{" "}
               {spanWords(v().width)} a bar.
@@ -432,9 +438,9 @@ export default function Histogram() {
                 {count(v().untimed)} {v().untimed === 1 ? "line has" : "lines have"} no time.
               </Show>
             </span>
-            <Show when={searching()}>
+            <Show when={searching() && (engine.shown()?.matches ?? 0) > 0}>
               <button
-                class="press ml-auto h-8 shrink-0 rounded-full bg-accent px-4 text-[12.5px]
+                class="press ml-auto h-8 shrink-0 rounded-full bg-accent px-4 text-body
                   font-medium text-on-accent hover:bg-accent-hover"
                 onClick={() => showPage("lines")}
               >
@@ -537,14 +543,14 @@ function Headlines(props: { view: HistogramView; searching: boolean }) {
 function Headline(props: { label: string; value: string; note: string; alarm?: boolean }) {
   return (
     <div class="min-w-0 rounded-inner bg-raised px-4 py-3">
-      <p class="truncate text-[12px] text-ink-2">{props.label}</p>
+      <p class="truncate text-meta text-ink-2">{props.label}</p>
       <p
-        class="mt-0.5 truncate text-[22px] leading-tight font-semibold tracking-tight"
+        class="mt-0.5 truncate text-figure leading-tight font-semibold tracking-tight"
         classList={{ "text-error": props.alarm, "text-ink": !props.alarm }}
       >
         {props.value}
       </p>
-      <p class="mt-0.5 truncate text-[12px] text-ink-3">{props.note}</p>
+      <p class="mt-0.5 truncate text-meta text-ink-3">{props.note}</p>
     </div>
   );
 }
@@ -570,7 +576,7 @@ function Legend(props: { swatch: string; children: string }) {
 function Placeholder(props: { message: string }) {
   return (
     <div class="flex h-full items-center justify-center rounded-inner bg-raised">
-      <p class="max-w-md px-6 text-center text-[12.5px] text-ink-3">{props.message}</p>
+      <p class="max-w-md px-6 text-center text-body text-ink-3">{props.message}</p>
     </div>
   );
 }
