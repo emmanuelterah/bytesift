@@ -74,7 +74,7 @@ export default function FilePage() {
         >
           <Show
             when={keptFields().length > 0}
-            fallback={<p class="text-[12.5px] text-ink-3">No fields are kept.</p>}
+            fallback={<p class="text-body text-ink-3">No fields are kept.</p>}
           >
             <ul class="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
               <For each={keptFields()}>
@@ -83,8 +83,8 @@ export default function FilePage() {
                     class="flex items-baseline justify-between gap-4 border-b border-hairline
                       py-2"
                   >
-                    <span class="truncate font-mono text-[12.5px] text-ink">{field.name}</span>
-                    <span class="shrink-0 text-[12px] text-ink-2">{STORED_KINDS[field.kind]}</span>
+                    <span class="truncate font-mono text-log text-ink">{field.name}</span>
+                    <span class="shrink-0 text-meta text-ink-2">{STORED_KINDS[field.kind]}</span>
                   </li>
                 )}
               </For>
@@ -99,7 +99,7 @@ export default function FilePage() {
                 it is."
             >
               <button
-                class="press h-8 shrink-0 rounded-full border border-hairline px-4 text-[12.5px]
+                class="press h-8 shrink-0 rounded-full border border-hairline px-4 text-body
                   text-ink hover:border-hairline-strong hover:bg-raised disabled:opacity-40"
                 disabled={!scrollTestReady()}
                 onClick={startScrollTest}
@@ -114,7 +114,7 @@ export default function FilePage() {
             >
               <a
                 class="press flex h-8 shrink-0 items-center rounded-full border border-hairline
-                  px-4 text-[12.5px] text-ink hover:border-hairline-strong hover:bg-raised"
+                  px-4 text-body text-ink hover:border-hairline-strong hover:bg-raised"
                 href="./bench.html"
               >
                 Open speed test
@@ -138,9 +138,9 @@ function Panel(props: {
     <section class="rounded-panel border border-hairline bg-layer px-6 pt-5 pb-4">
       <div class="mb-3 flex items-start gap-4">
         <div class="min-w-0 flex-1">
-          <h2 class="text-[15px] font-semibold tracking-tight text-ink">{props.title}</h2>
+          <h2 class="text-title font-semibold tracking-tight text-ink">{props.title}</h2>
           <Show when={props.note}>
-            <p class="mt-1 text-[12.5px] text-ink-2">{props.note}</p>
+            <p class="mt-1 text-body text-ink-2">{props.note}</p>
           </Show>
         </div>
         {props.action}
@@ -157,8 +157,8 @@ function Facts(props: { rows: [string, string][] }) {
       <For each={props.rows}>
         {([name, value]) => (
           <div class="flex items-baseline justify-between gap-4 border-b border-hairline py-2">
-            <dt class="shrink-0 text-[12.5px] text-ink-2">{name}</dt>
-            <dd class="min-w-0 truncate text-right text-[12.5px] text-ink" title={value}>
+            <dt class="shrink-0 text-body text-ink-2">{name}</dt>
+            <dd class="min-w-0 truncate text-right text-body text-ink" title={value}>
               {value}
             </dd>
           </div>
@@ -173,8 +173,8 @@ function Measure(props: { name: string; about: string; children: JSX.Element }) 
   return (
     <div class="flex items-center gap-6 py-3 first:pt-0 last:pb-0">
       <div class="min-w-0 flex-1">
-        <p class="text-[13px] font-medium text-ink">{props.name}</p>
-        <p class="mt-0.5 text-[12.5px] text-ink-2">{props.about}</p>
+        <p class="text-body font-medium text-ink">{props.name}</p>
+        <p class="mt-0.5 text-body text-ink-2">{props.about}</p>
       </div>
       {props.children}
     </div>

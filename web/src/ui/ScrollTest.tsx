@@ -115,7 +115,7 @@ export default function ScrollTestPanel() {
     <Show when={open()}>
       <aside
         class="glass arrive fixed right-6 bottom-6 z-40 w-[28rem] rounded-panel p-4
-          text-[12.5px] text-ink-2"
+          text-body text-ink-2"
         aria-live="polite"
       >
         <Show

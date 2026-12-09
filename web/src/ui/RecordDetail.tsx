@@ -22,8 +22,8 @@ export default function RecordDetail(props: {
       aria-label={`Row ${count(props.row + 1)} in full`}
     >
       <header class="flex h-8 shrink-0 items-center gap-3 border-b border-hairline pr-2 pl-4">
-        <h2 class="text-[12px] font-semibold text-ink">Row {count(props.row + 1)}</h2>
-        <span class="ml-auto truncate text-[12px] text-ink-3">Up and down move between rows</span>
+        <h2 class="text-meta font-semibold text-ink">Row {count(props.row + 1)}</h2>
+        <span class="ml-auto truncate text-meta text-ink-3">Up and down move between rows</span>
         <button
           class="press flex size-6 shrink-0 items-center justify-center rounded-full text-ink-2
             hover:bg-raised hover:text-ink"
@@ -36,12 +36,12 @@ export default function RecordDetail(props: {
       </header>
       <div class="min-h-0 flex-1 overflow-y-auto">
         <Show when={props.view?.truncated}>
-          <p class="px-4 pt-3 text-[12.5px] text-warn">
+          <p class="px-4 pt-3 text-body text-warn">
             Cut short: the record is longer than shown here.
           </p>
         </Show>
         <pre
-          class="px-4 py-3 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap
+          class="px-4 py-3 font-mono text-log leading-relaxed whitespace-pre-wrap
             text-ink [overflow-wrap:anywhere]"
         >
           {props.view ? props.view.text : "Loading"}
@@ -51,8 +51,8 @@ export default function RecordDetail(props: {
             <For each={keptFields()}>
               {(field, i) => (
                 <div class="flex gap-3 py-1 leading-5">
-                  <dt class="w-24 shrink-0 truncate text-[12.5px] text-ink-2">{field.name}</dt>
-                  <dd class="min-w-0 font-mono text-[12.5px] text-ink [overflow-wrap:anywhere]">
+                  <dt class="w-24 shrink-0 truncate text-body text-ink-2">{field.name}</dt>
+                  <dd class="min-w-0 font-mono text-log text-ink [overflow-wrap:anywhere]">
                     {props.view?.fields[i()] ?? (reading() ? "…" : "–")}
                   </dd>
                 </div>

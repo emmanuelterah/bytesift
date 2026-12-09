@@ -45,7 +45,7 @@ export default function Popover(props: {
       <button
         ref={button}
         class="press flex h-8 items-center gap-1.5 rounded-full border border-hairline px-3.5
-          text-[12.5px] text-ink hover:border-hairline-strong hover:bg-raised
+          text-body text-ink hover:border-hairline-strong hover:bg-raised
           disabled:opacity-40"
         classList={{ "border-hairline-strong bg-raised": open() }}
         aria-expanded={open()}

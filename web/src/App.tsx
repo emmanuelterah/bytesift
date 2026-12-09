@@ -127,22 +127,22 @@ function Welcome(props: { onOpen: () => void }) {
     <div class="flex flex-1 items-center justify-center overflow-y-auto">
       <div class="arrive flex w-full max-w-3xl flex-col items-center px-6 py-10 text-center">
         <Logomark class="size-12" />
-        <h1 class="mt-7 text-[34px] leading-tight font-semibold tracking-tight text-ink">
+        <h1 class="mt-7 text-display leading-tight font-semibold tracking-tight text-ink">
           Read a log without sending it anywhere
         </h1>
-        <p class="mt-3 max-w-lg text-[15px] leading-relaxed text-ink-2">
+        <p class="mt-3 max-w-lg text-title leading-relaxed text-ink-2">
           Open a JSON lines, logfmt or CSV file and search every record in this tab. Nothing
           is uploaded.
         </p>
         <div class="mt-8 flex items-center gap-4">
           <button
-            class="press h-10 rounded-full bg-accent px-6 text-[14px] font-medium
+            class="press h-10 rounded-full bg-accent px-6 text-title font-medium
               text-on-accent hover:bg-accent-hover"
             onClick={() => props.onOpen()}
           >
             Open log file
           </button>
-          <span class="text-[13px] text-ink-3">or drop it anywhere</span>
+          <span class="text-body text-ink-3">or drop it anywhere</span>
         </div>
       </div>
     </div>
@@ -163,8 +163,8 @@ function DropTarget(props: { shown: boolean }) {
       aria-hidden="true"
     >
       <Logomark class="size-12" />
-      <span class="text-xl font-semibold tracking-tight text-ink">Drop to open</span>
-      <span class="text-[13px] text-ink-2">It's read here, and stays on this computer.</span>
+      <span class="text-figure font-semibold tracking-tight text-ink">Drop to open</span>
+      <span class="text-body text-ink-2">It's read here, and stays on this computer.</span>
     </div>
   );
 }
@@ -191,8 +191,8 @@ function Opening(props: { name: string }) {
         bg-layer"
     >
       <div class="arrive w-full max-w-md px-6" role="status">
-        <p class="truncate text-[15px] font-medium text-ink">{props.name}</p>
-        <p class="mt-1 text-[12.5px] text-ink-2">{words()}</p>
+        <p class="truncate text-title font-medium text-ink">{props.name}</p>
+        <p class="mt-1 text-body text-ink-2">{words()}</p>
         <div class="mt-4 h-1.5 overflow-hidden rounded-full bg-hairline">
           <div
             class="h-full w-full origin-left rounded-full bg-accent transition-transform
@@ -213,10 +213,12 @@ function Failed(props: { message: string; onOpen: () => void }) {
         bg-layer"
     >
       <div class="arrive flex max-w-md flex-col items-center px-6 text-center" role="alert">
-        <h2 class="text-xl font-semibold tracking-tight text-ink">This file couldn't be opened</h2>
-        <p class="mt-2 text-[13px] leading-relaxed text-error">{props.message}</p>
+        <h2 class="text-figure font-semibold tracking-tight text-ink">
+          This file couldn't be opened
+        </h2>
+        <p class="mt-2 text-body leading-relaxed text-error">{props.message}</p>
         <button
-          class="press mt-6 h-9 rounded-full bg-accent px-5 text-[13px] font-medium
+          class="press mt-6 h-9 rounded-full bg-accent px-5 text-body font-medium
             text-on-accent hover:bg-accent-hover"
           onClick={() => props.onOpen()}
         >

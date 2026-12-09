@@ -57,8 +57,8 @@ export default function FieldPicker() {
       {(close) => (
         <div class="flex flex-col">
           <div class="px-3 pt-3 pb-2">
-            <p class="text-[13px] font-semibold text-ink">Kept fields</p>
-            <p class="mt-1 text-[12.5px] leading-relaxed text-ink-2">
+            <p class="text-body font-semibold text-ink">Kept fields</p>
+            <p class="mt-1 text-body leading-relaxed text-ink-2">
               Kept fields become columns, colour the levels, and make searches on them
               instant. Keep up to {MAX_KEPT_FIELDS}; {picked().size} chosen. Found in the
               first {sampled().toLocaleString("en-US")} records.
@@ -86,11 +86,11 @@ export default function FieldPicker() {
                         disabled={!keepable || full()}
                         onChange={() => toggle(i())}
                       />
-                      <span class="min-w-0 flex-1 truncate font-mono text-[12.5px] text-ink">
+                      <span class="min-w-0 flex-1 truncate font-mono text-log text-ink">
                         {c.name}
                       </span>
-                      <span class="w-10 text-right text-[12px] text-ink-3">{share()}%</span>
-                      <span class="w-52 truncate text-[12px] text-ink-2">
+                      <span class="w-10 text-right text-meta text-ink-3">{share()}%</span>
+                      <span class="w-52 truncate text-meta text-ink-2">
                         {keepable ? STORED_KINDS[c.kind] : `Can't keep: ${c.refusal}`}
                       </span>
                     </label>
@@ -100,26 +100,26 @@ export default function FieldPicker() {
             </For>
           </ul>
           <Show when={problem()}>
-            <p class="px-3 pt-2 text-[12.5px] text-error">{problem()}</p>
+            <p class="px-3 pt-2 text-body text-error">{problem()}</p>
           </Show>
           <div
             class="mt-1 flex items-center justify-end gap-2 border-t border-hairline px-2 pt-2
               pb-1"
           >
             <Show when={busy()}>
-              <span class="mr-auto pl-1 text-[12px] text-ink-3">
+              <span class="mr-auto pl-1 text-meta text-ink-3">
                 Still reading the current fields
               </span>
             </Show>
             <button
-              class="press h-8 rounded-full px-3.5 text-[12.5px] text-ink-2 hover:bg-raised
+              class="press h-8 rounded-full px-3.5 text-body text-ink-2 hover:bg-raised
                 hover:text-ink"
               onClick={() => close()}
             >
               Cancel
             </button>
             <button
-              class="press h-8 rounded-full bg-accent px-4 text-[12.5px] font-medium
+              class="press h-8 rounded-full bg-accent px-4 text-body font-medium
                 text-on-accent hover:bg-accent-hover disabled:opacity-40"
               disabled={unchanged() || picked().size === 0}
               onClick={() => void apply(close)}
