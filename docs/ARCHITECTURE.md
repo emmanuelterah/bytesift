@@ -939,7 +939,8 @@ to a time or a line number is still to come.
 ### 8.2 Parts of the screen
 
 The look follows ADR-019: two appearances, graphite and porcelain, switched
-in the top bar (a first visit starts in the one the system prefers); colour kept for
+in the top bar (the system's appearance is followed, as it changes, until one is
+chosen; ADR-022); colour kept for
 meaning; the system's own font for the interface, and IBM Plex Mono, bundled
 with the app, for log text.
 
@@ -967,10 +968,10 @@ loads nothing.
 | Part | What it does |
 | --- | --- |
 | Welcome screen | With no file open: the mark, one line on what bytesift does, and Open log file. Holding a file over any part of the page covers it with a drop target |
-| Top bar | A capsule of frosted glass with the same edges as the search field. It holds the mark and name; the open file as a chip with its format, name and line count, which opens the File page; the page control; a warning capsule saying how many requests have left, shown only if any have; the light and dark switch; and Open log file |
+| Top bar | A capsule of frosted glass with the same edges as the search field. It holds the mark and name; the open file as a chip with its format, name and line count, which opens the File page; the page control; a warning capsule saying how many requests have left, shown only if any have; the light and dark switch; and Open log file, as a quiet capsule, since the welcome screen holds the filled one and with a file open the main action is searching (ADR-022) |
 | Page control | Lines, Timeline and File, as a segmented control whose highlight slides to the chosen page. The arrow keys move between pages |
 | File page | Everything bytesift knows about the file and what it costs (size, format, rows, workers, indexing time and speed, memory, the request count), the kept fields with Choose fields, and the scroll test and speed test |
-| Search field | Where searches are typed. Enter searches, Escape clears, and `/` jumps here from anywhere. Field names, keywords, operators and values are each set in their own tone as they're typed. While a field name is being typed, a list offers the kept and found fields that fit: the arrows choose, Tab completes, Escape closes. A mistake is underlined under the exact word, with the reason below. The field shows the matches and the time; the line below says what it cost to find them |
+| Search field | Where searches are typed. Enter searches, Escape clears, and the line below then offers Restore search until something else is typed or searched; `/` jumps here from anywhere. Field names, keywords, operators and values are each set in their own tone as they're typed. While a field name is being typed, a list offers the kept and found fields that fit: the arrows choose, Tab completes, Escape closes. A mistake is underlined under the exact word, with the reason below. The field shows the matches and the time; the line below says what it cost to find them |
 | Timeline page | Lines or matches over time, with errors in their own lane, filling the page (§6.7). Hover, or use the arrow keys, to read a bar; drag, or press Enter, to search its time; Show the matching lines goes to Lines |
 | Lines page | The log table: the scrolling rows: a level bar, the row number, a column for each kept field, then the record as written. After a search, only the matches, each with its row number in the file |
 | Record inspector | Beside the rows: the selected record in full, with its real line breaks, and its kept fields |
