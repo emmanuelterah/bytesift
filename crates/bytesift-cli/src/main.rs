@@ -16,6 +16,9 @@
 //! - `bytesift rows <file> <searches>`: answer each search in the file
 //!   `searches`, one per line, and print every matching row, for comparing
 //!   with the TypeScript baseline
+//! - `bytesift counts <file> <list>`: for each line of the file `list`, a field
+//!   name, a tab and a search (blank for every row), count the field's values
+//!   among the matches and print every one, for comparing with the baseline
 //!
 //! Files are read 4 MB at a time, as in the browser, so the two can be timed
 //! against each other.
@@ -41,7 +44,7 @@ const USAGE: &str = "usage:\n  bytesift index <file>\n  bytesift row <file> <n>\
                      bytesift fields <file> <n>\n  bytesift columns <file> [n]\n  \
                      bytesift sniff <file>\n  bytesift check <search>\n  \
                      bytesift search <file> <search> [--check-all]\n  \
-                     bytesift rows <file> <searches>";
+                     bytesift rows <file> <searches>\n  bytesift counts <file> <list>";
 /// Longer values are cut, so each field stays on one line.
 const SHOWN_VALUE_CHARS: usize = 100;
 
@@ -140,6 +143,7 @@ fn main() -> ExitCode {
         ["search", path, search] => cmd_search(path, search, false),
         ["search", path, search, "--check-all"] => cmd_search(path, search, true),
         ["rows", path, searches] => cmd_rows(path, searches),
+        ["counts", path, list] => cmd_counts(path, list),
         _ => Err(CliError::Usage("unknown command".to_string())),
     };
     match result {
@@ -652,21 +656,108 @@ fn cmd_rows(path: &str, searches: &str) -> Result<(), CliError> {
                 continue;
             }
         };
-        let answer = search::answer(&plan, store);
-        let mut matched = answer.yes.clone();
-        if answer.maybe.count() > 0 {
-            let (checked, _) = check_records(path, &indexed, &plan, &answer, &answer.maybe, false)?;
-            checked
-                .matched
-                .into_iter()
-                .for_each(|row| matched.insert(row));
-        }
+        let matched = matching_rows(path, &indexed, store, &plan)?;
         out.push_str(&matched.count().to_string());
         for row in matched.rows() {
             out.push(' ');
             out.push_str(&row.to_string());
         }
         out.push('\n');
+    }
+    io::stdout()
+        .write_all(out.as_bytes())
+        .map_err(io_context("could not write output"))
+}
+
+/// The rows `plan` matches: answered from `store`, then the rest checked on
+/// every core.
+fn matching_rows(
+    path: &str,
+    indexed: &Indexed,
+    store: &ColumnStore,
+    plan: &search::Plan,
+) -> Result<search::RowSet, CliError> {
+    let answer = search::answer(plan, store);
+    let mut matched = answer.yes.clone();
+    if answer.maybe.count() > 0 {
+        let (checked, _) = check_records(path, indexed, plan, &answer, &answer.maybe, false)?;
+        checked
+            .matched
+            .into_iter()
+            .for_each(|row| matched.insert(row));
+    }
+    Ok(matched)
+}
+
+/// For each line of the file `list` (a field, a tab, then a search or
+/// nothing), counts the field's values in the file at `path`, opened once,
+/// among the search's matches or every row. Prints `timestamp <name>`, then
+/// per line either `error <message>`, or `counts <rows> <missing>
+/// <uncounted> <from memory> <read>` followed by one line per value:
+/// `n <rows> <number>` or `t <rows> <text>`, the text with `\`, line breaks
+/// and tabs escaped as `\\`, `\n`, `\r` and `\t`, and finally `end`.
+fn cmd_counts(path: &str, list: &str) -> Result<(), CliError> {
+    let lines =
+        std::fs::read_to_string(list).map_err(io_context(format!("could not read {list}")))?;
+    let indexed = build_index(path, true)?;
+    let Some(store) = &indexed.store else {
+        return Ok(());
+    };
+    let schema = Schema {
+        format: indexed.format,
+        header: indexed.header.as_ref(),
+        timestamp: indexed.timestamp.as_deref(),
+    };
+    let mut out = format!(
+        "timestamp {}\n",
+        indexed.timestamp.as_deref().unwrap_or("-")
+    );
+    for line in lines.lines() {
+        let (field, text) = line.split_once('\t').unwrap_or((line, ""));
+        let rows = match Query::parse(text) {
+            Ok(None) => Ok(search::RowSet::all(store.rows())),
+            Ok(Some(query)) => match search::plan(&query, &schema) {
+                Ok(plan) => Ok(matching_rows(path, &indexed, store, &plan)?),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        let located = rows.and_then(|rows| Ok((search::locate_field(field, &schema)?, rows)));
+        let (located, rows) = match located {
+            Ok(found) => found,
+            Err(e) => {
+                out.push_str(&format!("error {e}\n"));
+                continue;
+            }
+        };
+        let mut counting = search::FieldCount::start(located, indexed.format, Some(store), &rows);
+        let mut file = open(path)?;
+        let mut buf = Vec::new();
+        for read in counting.reads(&indexed.index) {
+            let len = usize::try_from(read.end - read.start).unwrap_or(usize::MAX);
+            buf.resize(len, 0);
+            file.seek(SeekFrom::Start(read.start))
+                .and_then(|_| file.read_exact(&mut buf))
+                .map_err(io_context(format!("could not read {path}")))?;
+            counting.check(&buf, read.first_row);
+        }
+        let counts = counting.finish();
+        out.push_str(&format!(
+            "counts {} {} {} {} {}\n",
+            counts.rows, counts.missing, counts.uncounted, counts.from_memory, counts.read
+        ));
+        for (n, rows) in &counts.numbers {
+            out.push_str(&format!("n {rows} {n}\n"));
+        }
+        for (text, rows) in &counts.texts {
+            let text = String::from_utf8_lossy(text)
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t");
+            out.push_str(&format!("t {rows} {text}\n"));
+        }
+        out.push_str("end\n");
     }
     io::stdout()
         .write_all(out.as_bytes())

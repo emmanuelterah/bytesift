@@ -80,7 +80,7 @@ function fieldsOf(record: Record_, info: FileInfo): Field[] {
 }
 
 /** How to find `ref`'s value in a record: the first field it names. */
-function locate(ref: FieldRef, info: FileInfo): (r: Record_) => Field | null {
+export function locate(ref: FieldRef, info: FileInfo): (r: Record_) => Field | null {
   const named = (name: string): ((r: Record_) => Field | null) => {
     if (info.format === "csv") {
       const column = info.header?.indexOf(name) ?? -1;

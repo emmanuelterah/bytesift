@@ -1,12 +1,13 @@
 /**
- * The Milestone 3 gate: bytesift must give the same answers as the plain
- * TypeScript baseline on every test file.
+ * The gate: bytesift must give the same answers as the plain TypeScript
+ * baseline on every test file.
  *
  * Makes the test files (generated JSON lines, CSV and logfmt, and an awkward
  * file of each format, made here), runs every search through bytesift's
  * command-line tool and through the baseline, and compares every matching
- * row. Searches that aren't valid must be refused by both. Exits with 1 if
- * any answer differs.
+ * row. Then counts fields' values, among every row and among some searches'
+ * matches, and compares every value's count. Searches and fields that aren't
+ * valid must be refused by both. Exits with 1 if any answer differs.
  *
  * Run from `web/`: `npm run check-baseline`, or `npm run check-baseline -- awkward`
  * for only the files whose names contain `awkward`. A search must fit on one
@@ -17,12 +18,24 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { openFile, searchRows, SearchMistake, type Format } from "../src/baseline/index";
+import {
+  countValues,
+  openFile,
+  searchRows,
+  SearchMistake,
+  type Counted,
+  type Format,
+  type OpenFile,
+} from "../src/baseline/index";
 
 const ROOT = resolve(process.cwd(), "..");
 const DIR = join(tmpdir(), "bytesift-gate");
 const BIN = join(ROOT, "target", "release");
 const exe = process.platform === "win32" ? ".exe" : "";
+/** The most distinct values one shard counts, as in the engine. */
+const MAX_DISTINCT = 100_000;
+/** Searches whose matches each field is counted among, besides every row. */
+const COUNT_SEARCHES = 3;
 /** Size of each generated file. */
 const GENERATED_MB = "20";
 /** Random searches added to each file's own list. */
@@ -213,11 +226,27 @@ const TAME: Partial<Record<Format, (r: number) => string>> = {
   csv: (r) => `${new Date(Date.UTC(2026, 10, 28) + r * 1000).toISOString()},INFO,${r},plain,true,x`,
 };
 
+/** Fields counted in every file, whatever its format; none must be refused. */
+const NOT_FIELDS = ["a == 1", "a OR b", "NOT a", '"a"', "a EXISTS OR b"];
+
+/** Fields counted in the generated files; `msg` is logfmt's message. */
+function generatedFields(message: string): string[] {
+  return ["level", "service", "status", "latency_ms", "path", message, "ts", "trace_id", "nothing"];
+}
+
+const AWKWARD_FIELDS: Partial<Record<Format, string[]>> = {
+  jsonl: ["n", "level", "text", "ts", "flag", "http.status", "`http.status`", "http.m", "http.in"],
+  logfmt: ["debug", "msg", "status", "level", "ts", "lvl"],
+  csv: ["ts", "level", "n", "text", "flag", "extra"],
+};
+
 interface TestFile {
   name: string;
   path: string;
   format: Format;
   searches: string[];
+  /** Fields to count, each among every row and a few searches' matches. */
+  fields: string[];
 }
 
 function run(command: string, args: string[]): string {
@@ -239,7 +268,8 @@ function makeFiles(): TestFile[] {
     ]);
     const atoms = generatedAtoms(message);
     const searches = [...atoms, ...combine(random(seed), atoms, RANDOM_SEARCHES)];
-    files.push({ name: `generated ${format}`, path, format, searches });
+    const fields = generatedFields(message);
+    files.push({ name: `generated ${format}`, path, format, searches, fields });
   }
   const awkward: [Format, string, (r: number, rng: Rng) => string, string[], number][] = [
     ["jsonl", "", awkwardJson, AWKWARD_JSON_ATOMS, 5 * 4096 + 123],
@@ -255,7 +285,8 @@ function makeFiles(): TestFile[] {
     const path = join(DIR, `awkward.${format}`);
     writeFileSync(path, text);
     const searches = [...atoms, ...combine(random(2000 + i), atoms, RANDOM_SEARCHES)];
-    files.push({ name: `awkward ${format}`, path, format, searches });
+    const fields = AWKWARD_FIELDS[format]!;
+    files.push({ name: `awkward ${format}`, path, format, searches, fields });
   });
   return files;
 }
@@ -273,6 +304,111 @@ function engineAnswers(file: TestFile, searches: string[]): {
     line.startsWith("error ") ? null : line.split(" ").slice(1).map(Number),
   );
   return { timestamp: timestamp === "-" ? null : timestamp, answers };
+}
+
+/** bytesift's count for each `[field, search]`, or `null` where it refused it. */
+interface EngineCount {
+  counted: Counted;
+  uncounted: number;
+}
+
+function engineCounts(file: TestFile, asks: [string, string][]): (EngineCount | null)[] {
+  const list = join(DIR, "counts.txt");
+  writeFileSync(list, asks.map(([field, search]) => `${field}\t${search}`).join("\n") + "\n");
+  const lines = run(join(BIN, `bytesift${exe}`), ["counts", file.path, list]).split("\n");
+  lines.shift(); // The timestamp, as for searches.
+  const answers: (EngineCount | null)[] = [];
+  const unescape = (text: string) =>
+    text.replace(/\\(.)/g, (_, c: string) => ({ n: "\n", r: "\r", t: "\t" })[c] ?? c);
+  while (answers.length < asks.length) {
+    const head = lines.shift();
+    if (head === undefined) throw new Error("bytesift printed fewer counts than were asked for.");
+    if (head.startsWith("error ")) {
+      answers.push(null);
+      continue;
+    }
+    const numbers = head.split(" ").slice(1).map(Number);
+    const [rows, missing, uncounted] = numbers as [number, number, number];
+    const counted: Counted = { rows, missing, texts: new Map(), numbers: new Map() };
+    for (let line = lines.shift(); line !== "end"; line = lines.shift()) {
+      if (line === undefined) throw new Error("A count from bytesift ended early.");
+      const [kind, n] = line.split(" ", 2) as [string, string];
+      const value = line.slice(kind.length + n.length + 2);
+      if (kind === "n") counted.numbers.set(Number(value), Number(n));
+      else counted.texts.set(unescape(value), Number(n));
+    }
+    answers.push({ counted, uncounted });
+  }
+  return answers;
+}
+
+/**
+ * Why bytesift's count differs from the baseline's, or null if it agrees.
+ * Past the limit of distinct values the counts are partial, so then every
+ * value bytesift did count must match, and the baseline must have found
+ * more than the limit.
+ */
+function countDifference(mine: Counted, theirs: EngineCount): string | null {
+  const { counted, uncounted } = theirs;
+  if (mine.rows !== counted.rows || mine.missing !== counted.missing) {
+    return `rows ${mine.rows} and ${counted.rows}, missing ${mine.missing} and ${counted.missing}`;
+  }
+  const distinct = (c: Counted) => c.texts.size + c.numbers.size;
+  if (uncounted > 0 && distinct(mine) <= MAX_DISTINCT) {
+    return `bytesift left ${uncounted} rows uncounted with ${distinct(mine)} distinct values`;
+  }
+  if (uncounted === 0 && distinct(mine) !== distinct(counted)) {
+    return `${distinct(mine)} distinct values in the baseline, ${distinct(counted)} in bytesift`;
+  }
+  for (const [kind, theirsMap, mineMap] of [
+    ["number", counted.numbers, mine.numbers],
+    ["text", counted.texts, mine.texts],
+  ] as const) {
+    for (const [value, n] of theirsMap as Map<string | number, number>) {
+      const m = (mineMap as Map<string | number, number>).get(value);
+      if (m !== n) return `${kind} ${JSON.stringify(value)}: baseline ${m ?? 0}, bytesift ${n}`;
+    }
+  }
+  let sum = uncounted + counted.missing;
+  for (const n of [...counted.numbers.values(), ...counted.texts.values()]) sum += n;
+  return sum === counted.rows ? null : `bytesift's counts add up to ${sum} of ${counted.rows} rows`;
+}
+
+/** Counts every field of `file` and compares; returns how many agreed, of how many. */
+function checkCounts(file: TestFile, open: OpenFile, onFailure: () => boolean): [number, number] {
+  const rng = random(file.path.length * 7919);
+  const asks: [string, string][] = [];
+  for (const field of file.fields) {
+    asks.push([field, ""]);
+    for (let k = 0; k < COUNT_SEARCHES; k++) asks.push([field, rng.pick(file.searches)]);
+  }
+  for (const field of NOT_FIELDS) asks.push([field, ""]);
+  const answers = engineCounts(file, asks);
+  let agreed = 0;
+  asks.forEach(([field, search], i) => {
+    let mine: Counted | null;
+    try {
+      mine = countValues(open, field, search);
+    } catch (err) {
+      if (!(err instanceof SearchMistake)) throw err;
+      mine = null;
+    }
+    const theirs = answers[i] ?? null;
+    const why =
+      mine === null || theirs === null
+        ? mine === theirs
+          ? null
+          : `baseline ${mine === null ? "refused it" : "counted it"}, ` +
+            `bytesift ${theirs === null ? "refused it" : "counted it"}`
+        : countDifference(mine, theirs);
+    if (why === null) {
+      agreed++;
+      return;
+    }
+    if (!onFailure()) return;
+    console.log(`\nDIFFERENT count on ${file.name}: ${field} among ${search}\n  ${why}`);
+  });
+  return [agreed, asks.length];
 }
 
 function main(): void {
@@ -333,20 +469,22 @@ function main(): void {
         }
       }
     });
+    const [counted, counts] = checkCounts(file, open, () => ++failures <= 20);
     const secs = ((performance.now() - started) / 1000).toFixed(1);
-    console.log(`${agreed}/${searches.length} agree (${secs} s)`);
+    const agreement = `${agreed}/${searches.length} searches, ${counted}/${counts} counts agree`;
+    console.log(`${agreement} (${secs} s)`);
     table.push(
       `${file.name.padEnd(18)} ${String(open.records.length).padStart(9)} records  ` +
         `${agreed}/${searches.length} searches agree  ` +
-        `${String(matched).padStart(10)} rows  ${secs} s`,
+        `${String(matched).padStart(10)} rows  ${counted}/${counts} counts agree  ${secs} s`,
     );
   }
   console.log(`\n${table.join("\n")}`);
   if (failures > 0) {
-    console.log(`\n${failures} searches gave different answers.`);
+    console.log(`\n${failures} searches or counts gave different answers.`);
     process.exit(1);
   }
-  console.log("\nEvery search gave the same answer on every file.");
+  console.log("\nEvery search and count gave the same answer on every file.");
 }
 
 main();
