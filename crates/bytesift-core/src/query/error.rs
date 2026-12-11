@@ -99,6 +99,9 @@ pub enum Problem {
     TimeNeedsComparison(&'static str),
     /// `@ts` in a file with no timestamp field.
     NoTimestamp,
+    /// Something other than one field name where only a field can go, as
+    /// when choosing a field to count.
+    NotOneField,
     /// A regular expression that can't be read, and why.
     BadPattern(String),
     /// A regular expression that would compile to more than its memory limit.
@@ -189,6 +192,9 @@ impl fmt::Display for Problem {
                 )
             }
             Problem::NoTimestamp => f.write_str("this file has no timestamp field for @ts"),
+            Problem::NotOneField => {
+                f.write_str("name one field here, such as service or http.status")
+            }
             Problem::BadPattern(reason) => {
                 write!(f, "this regular expression isn't valid: {reason}")
             }

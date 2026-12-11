@@ -51,6 +51,19 @@ impl<'p> Checker<'p> {
     }
 }
 
+/// The value of the one field of `plan` in `record`, found the way a search
+/// finds it: the first key with the name, or a dotted name's object path.
+/// `None` if the field is absent, or `plan` has more or fewer fields than one.
+pub(crate) fn only_value<'a>(plan: &Plan, record: &'a [u8], format: Format) -> Option<Value<'a>> {
+    if plan.fields.len() != 1 {
+        return None;
+    }
+    let (mut values, mut objects) = ([None], [None]);
+    find_values(plan, record, format, &mut values, &mut objects);
+    let [value] = values;
+    value
+}
+
 /// Up to this many fields are found without allocating.
 const FEW_FIELDS: usize = 8;
 

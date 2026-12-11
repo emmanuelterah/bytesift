@@ -266,7 +266,7 @@ fn compile(node: &Node, plan: &Plan, store: &ColumnStore) -> Mem {
 }
 
 /// The kept column `locator` names, and how it is stored.
-fn kept_column(locator: &Locator, store: &ColumnStore) -> Option<(usize, StoredKind)> {
+pub(crate) fn kept_column(locator: &Locator, store: &ColumnStore) -> Option<(usize, StoredKind)> {
     store.fields().enumerate().find_map(|(i, spec)| {
         let same = match locator {
             Locator::Key(name) => spec.column.is_none() && spec.name == *name,
