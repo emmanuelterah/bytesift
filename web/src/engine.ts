@@ -6,6 +6,7 @@
 import { createSignal } from "solid-js";
 import type {
   Candidate,
+  FieldCounts,
   FieldsReady,
   HistogramView,
   OpenedInfo,
@@ -40,6 +41,23 @@ export type SearchState =
   | { status: "done"; run: number; standard: string; result: SearchResult }
   | { status: "failed"; run: number; standard: string; message: string };
 
+/**
+ * The field counted last: among every row, or with `search`, a finished
+ * search's matches.
+ */
+export type CountState =
+  | { status: "none" }
+  | {
+      status: "running";
+      run: number;
+      field: string;
+      search?: number;
+      bytesDone: number;
+      bytesTotal: number;
+    }
+  | { status: "done"; run: number; field: string; search?: number; counts: FieldCounts }
+  | { status: "failed"; run: number; field: string; search?: number; message: string };
+
 /** The finished search whose matches are on screen. */
 export interface ShownSearch {
   run: number;
@@ -69,6 +87,10 @@ let fieldsRun = 0;
 let latestSearchId = 0;
 /** The run of the newest search; messages about other runs are ignored. */
 let searchRun = 0;
+/** Id of the newest `count` request; replies to older ones are ignored. */
+let latestCountId = 0;
+/** The run of the newest count; messages about other runs are ignored. */
+let countRun = 0;
 const pending = new Map<number, Pending>();
 
 const [phase, setPhase] = createSignal<Phase>("idle");
@@ -81,6 +103,7 @@ const [generation, setGeneration] = createSignal(0);
 const [search, setSearch] = createSignal<SearchState>({ status: "none" });
 /** Stays on screen while a newer search runs, so the view doesn't flicker. */
 const [shown, setShown] = createSignal<ShownSearch | null>(null);
+const [counting, setCounting] = createSignal<CountState>({ status: "none" });
 
 /**
  * Whether field messages for `openId` and `run` are about what's on screen.
@@ -207,6 +230,38 @@ worker.onmessage = (event: MessageEvent<UiEvent>) => {
       setSearch({ status: "failed", run, standard: now.standard, message: failure });
       break;
     }
+    case "countStarted":
+      settle(message.id, null);
+      if (message.id !== latestCountId) break;
+      countRun = message.run;
+      break;
+    case "countProgress": {
+      const now = counting();
+      if (message.run !== countRun || now.status !== "running") break;
+      const { run, bytesDone, bytesTotal } = message;
+      setCounting({ ...now, run, bytesDone, bytesTotal });
+      break;
+    }
+    case "countDone": {
+      const now = counting();
+      if (message.run !== countRun || now.status !== "running") break;
+      setCounting({
+        status: "done",
+        run: message.run,
+        field: now.field,
+        search: now.search,
+        counts: message.counts,
+      });
+      break;
+    }
+    case "countFailed": {
+      const now = counting();
+      if (message.run !== countRun || now.status !== "running") break;
+      const { run, message: failure } = message;
+      const { field, search } = now;
+      setCounting({ status: "failed", run, field, search, message: failure });
+      break;
+    }
     case "error": {
       const failure = message.superseded
         ? new SupersededError(message.message)
@@ -254,6 +309,7 @@ export async function openFile(file: File): Promise<void> {
   searchRun = 0;
   setSearch({ status: "none" });
   setShown(null);
+  forgetCount();
   setPhase("index");
   setProgress({ bytesDone: 0, bytesTotal: file.size, mbPerSec: 0 });
   // Keep unpacked copies when space runs low. Only the page can ask; a refusal
@@ -318,12 +374,39 @@ export function runSearch(text: string): void {
   pendingText = text;
   // Until the reply names the new run, no run's messages apply.
   searchRun = -1;
+  // A count was of the matches being replaced; the coordinator stops it too.
+  forgetCount();
   setSearch({ status: "running", run: -1, standard: text, bytesDone: 0, bytesTotal: 0 });
   send({ type: "search", text }, id).catch((err: unknown) => {
     if (id !== latestSearchId) return;
     const message = err instanceof Error ? err.message : String(err);
     setSearch({ status: "failed", run: 0, standard: text, message });
   });
+}
+
+/**
+ * Counts the values of `field`, named as in a search, among every row or,
+ * with `search`, a finished search's matches, replacing any running count.
+ * Progress and the result arrive in `engine.counting`.
+ */
+export function countField(field: string, search?: number): void {
+  const id = nextId++;
+  latestCountId = id;
+  // Until the reply names the new run, no run's messages apply.
+  countRun = -1;
+  setCounting({ status: "running", run: -1, field, search, bytesDone: 0, bytesTotal: 0 });
+  send({ type: "count", field, search }, id).catch((err: unknown) => {
+    if (id !== latestCountId) return;
+    const message = err instanceof Error ? err.message : String(err);
+    setCounting({ status: "failed", run: 0, field, search, message });
+  });
+}
+
+/** Ignores any count still running, and clears the last one. */
+export function forgetCount(): void {
+  latestCountId = 0;
+  countRun = 0;
+  setCounting({ status: "none" });
 }
 
 /**
@@ -355,4 +438,14 @@ export function keptFields(): Candidate[] {
 }
 
 /** Read-only state for the screen. */
-export const engine = { phase, progress, info, error, generation, fields, search, shown };
+export const engine = {
+  phase,
+  progress,
+  info,
+  error,
+  generation,
+  fields,
+  search,
+  shown,
+  counting,
+};

@@ -21,6 +21,9 @@ import { compileEngine, startEngine } from "./wasm";
 import {
   KEPT_SEARCHES,
   MAX_ROWS_PER_REQUEST,
+  SHOWN_VALUES,
+  type CountedValue,
+  type FieldCounts,
   type SearchResult,
   type HistogramView,
   type Candidate,
@@ -82,7 +85,12 @@ interface ShardHandle {
   onFields?: (message: FieldsMessage) => void;
   /** Receives this shard's search messages, once a search is asked for. */
   onSearch?: (message: SearchMessage) => void;
+  /** Receives this shard's count messages, once a count is asked for. */
+  onCount?: (message: CountMessage) => void;
 }
+
+/** A shard's messages about a count. */
+type CountMessage = Extract<ShardEvent, { type: "countProgress" | "countDone" | "countFailed" }>;
 
 /** A shard's messages about a search. */
 type SearchMessage = Extract<
@@ -145,6 +153,8 @@ interface Session {
   searchRun: number;
   /** Finished searches, oldest first, at most {@link KEPT_SEARCHES}. */
   searches: KeptSearch[];
+  /** The count whose messages are passed on; 0 if none. */
+  countRun: number;
 }
 
 let session: Session | null = null;
@@ -185,6 +195,8 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
     } else if (request.type === "histogram") {
       const reply = await histogramOf(request.buckets, request.search);
       send({ type: "histogram", id: request.id, ...reply });
+    } else if (request.type === "count") {
+      count(request.id, request.field, request.search);
     } else {
       closeSession();
     }
@@ -218,6 +230,7 @@ async function open(original: File): Promise<OpenedInfo> {
     timeRange: null,
     searchRun: 0,
     searches: [],
+    countRun: 0,
   };
   session = mine;
   const stillCurrent = () => {
@@ -599,6 +612,12 @@ function indexSlices(
             ) {
               shard.onSearch?.(message);
             } else if (
+              message.type === "countProgress" ||
+              message.type === "countDone" ||
+              message.type === "countFailed"
+            ) {
+              shard.onCount?.(message);
+            } else if (
               message.type === "rows" ||
               message.type === "timeRange" ||
               message.type === "histogram"
@@ -867,13 +886,22 @@ function search(id: number, text: string): void {
     .sort((a, b) => a.result.matches - b.result.matches)[0];
   const run = ++lastSearchRun;
   current.searchRun = run;
+  // The shards hold one search or count at a time; this search replaces a count.
+  forgetCount(current);
   send({ type: "searchStarted", id, run, standard });
   runOnShards(current, run, standard, broader?.run ?? null, keep);
+}
+
+/** Stops passing on a running count's messages. */
+function forgetCount(current: Session): void {
+  current.countRun = 0;
+  for (const shard of current.shards) shard.onCount = undefined;
 }
 
 /** Stops the shards' running search, keeping the finished runs in `keep`. */
 function stopShardSearches(current: Session, keep: number[]): void {
   current.searchRun = 0;
+  forgetCount(current);
   for (const shard of current.shards) {
     shard.onSearch = undefined;
     const request: ShardRequest = { type: "stopSearch", keep };
@@ -915,6 +943,8 @@ function runOnShards(
         });
       } else if (message.type === "searchFailed") {
         failed = true;
+        // Nothing is running any more, so counting can start.
+        current.searchRun = 0;
         send({ type: "searchFailed", run, message: `Shard ${i + 1}: ${message.message}` });
       } else {
         done[i] = message;
@@ -947,6 +977,148 @@ function runOnShards(
     };
     shard.worker.postMessage(request);
   });
+}
+
+/**
+ * Counts the values of `field` among every row, or with `search`, a kept
+ * search's matches, replacing any running count, and replies to `id` with
+ * `countStarted`. Progress and the result follow under the count's run.
+ * Throws if no file is open, a search is still running, or `search` is no
+ * longer kept.
+ */
+function count(id: number, field: string, search?: number): void {
+  const current = session;
+  if (!current?.ready) throw new Error("No file is open.");
+  const running =
+    current.searchRun !== 0 && !current.searches.some((s) => s.run === current.searchRun);
+  if (running) throw new Error("Wait for the search to finish, then count.");
+  if (search !== undefined && !current.searches.some((s) => s.run === search)) {
+    throw new Error("This search's results are no longer kept; run it again.");
+  }
+  const run = ++lastSearchRun;
+  forgetCount(current);
+  current.countRun = run;
+  send({ type: "countStarted", id, run });
+
+  const shards = current.shards;
+  const started = performance.now();
+  const bytesDone = new Array<number>(shards.length).fill(0);
+  const bytesTotal = new Array<number>(shards.length).fill(0);
+  const done: Extract<CountMessage, { type: "countDone" }>[] = [];
+  let lastReport = 0;
+  let failed = false;
+  const stillCurrent = () => session === current && current.countRun === run && !failed;
+  shards.forEach((shard, i) => {
+    shard.onCount = (message) => {
+      if (message.run !== run || !stillCurrent()) return;
+      if (message.type === "countProgress") {
+        bytesDone[i] = message.bytesDone;
+        bytesTotal[i] = message.bytesTotal;
+        const now = performance.now();
+        if (now - lastReport < PROGRESS_EVERY_MS) return;
+        lastReport = now;
+        send({
+          type: "countProgress",
+          run,
+          bytesDone: bytesDone.reduce((sum, b) => sum + b, 0),
+          bytesTotal: bytesTotal.reduce((sum, b) => sum + b, 0),
+        });
+      } else if (message.type === "countFailed") {
+        failed = true;
+        send({ type: "countFailed", run, message: `Shard ${i + 1}: ${message.message}` });
+      } else {
+        done[i] = message;
+        if (done.filter(Boolean).length < shards.length) return;
+        const elapsedMs = performance.now() - started;
+        current.countRun = 0;
+        send({ type: "countDone", run, counts: addCounts(field, search, done, elapsedMs) });
+      }
+    };
+    const request: ShardRequest = {
+      type: "count",
+      run,
+      field,
+      header: current.header,
+      timestamp: current.timestamp,
+      search: search ?? null,
+    };
+    shard.worker.postMessage(request);
+  });
+}
+
+/**
+ * Adds up every shard's counts of `field`: the values with their rows, the
+ * {@link SHOWN_VALUES} most common first, and the rest as other.
+ */
+function addCounts(
+  field: string,
+  search: number | undefined,
+  shards: Extract<CountMessage, { type: "countDone" }>[],
+  elapsedMs: number,
+): FieldCounts {
+  const texts = new Map<string, number>();
+  const numbers = new Map<number, number>();
+  const totals = [0, 0, 0, 0, 0];
+  let summary: { count: number; min: number; max: number; sum: number } | null = null;
+  for (const shard of shards) {
+    shard.texts.forEach((t, k) => texts.set(t, (texts.get(t) ?? 0) + shard.textCounts[k]!));
+    shard.numbers.forEach((n, k) => numbers.set(n, (numbers.get(n) ?? 0) + shard.numberCounts[k]!));
+    for (let k = 0; k < totals.length; k++) totals[k]! += shard.totals[k] ?? 0;
+    if (shard.totals.length >= 9) {
+      const [count, min, max, sum] = shard.totals.slice(5, 9) as [number, number, number, number];
+      summary = summary
+        ? {
+            count: summary.count + count,
+            min: Math.min(summary.min, min),
+            max: Math.max(summary.max, max),
+            sum: summary.sum + sum,
+          }
+        : { count, min, max, sum };
+    }
+  }
+  const values: CountedValue[] = [
+    ...[...numbers].map(([n, rows]) => ({ text: String(n), number: true, rows, n })),
+    ...[...texts].map(([text, rows]) => ({ text, number: false, rows, n: 0 })),
+  ]
+    // Most rows first; ties put numbers in order, then text by code point.
+    .sort(
+      (a, b) =>
+        b.rows - a.rows ||
+        Number(b.number) - Number(a.number) ||
+        a.n - b.n ||
+        (a.text < b.text ? -1 : a.text > b.text ? 1 : 0),
+    )
+    .map(({ text, number, rows }) => ({ text, number, rows }));
+  const shown = values.slice(0, SHOWN_VALUES);
+  const [rows, missing, uncounted, fromMemory, read] = totals as [
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const rest = values.slice(SHOWN_VALUES).reduce((sum, v) => sum + v.rows, 0);
+  return {
+    field,
+    search,
+    rows,
+    missing,
+    values: shown,
+    other: rest + uncounted,
+    distinct: values.length,
+    uncounted,
+    numbers: summary
+      ? {
+          count: summary.count,
+          min: summary.min,
+          max: summary.max,
+          mean: summary.sum / summary.count,
+        }
+      : undefined,
+    fromMemory,
+    read,
+    elapsedMs,
+  };
 }
 
 /**

@@ -55,6 +55,8 @@ export const ROW_TEXT_LIMIT = 16 * 1024;
 export const MAX_ROWS_PER_REQUEST = 200;
 /** Finished searches the coordinator and shards keep, for reuse and narrowing. */
 export const KEPT_SEARCHES = 8;
+/** The most values a count shows; the rest are added up as other. */
+export const SHOWN_VALUES = 20;
 
 // ---------- page -> coordinator ----------
 
@@ -76,6 +78,12 @@ export type UiRequest =
    * a finished run, its matches. Replies with `histogram`.
    */
   | { id: number; type: "histogram"; buckets: number; search?: number }
+  /**
+   * Counts the values of `field`, named as in a search, among every row or,
+   * with `search`, a finished run's matches, replacing any running count.
+   * The reply is `countStarted`; progress and the result follow by run.
+   */
+  | { id: number; type: "count"; field: string; search?: number }
   /**
    * Keep these fields instead, as indexes into {@link OpenedInfo.candidates}.
    * The reply is `fieldsStarted`; fields that can't be kept are refused.
@@ -164,6 +172,47 @@ export interface HistogramView {
   untimed: number;
 }
 
+/** One value of a counted field. */
+export interface CountedValue {
+  /** As shown: the decoded text, or the number written the shortest way. */
+  text: string;
+  /** Whether the value reads as a number, so a search should compare it as one. */
+  number: boolean;
+  /** Rows with this value. */
+  rows: number;
+}
+
+/** A field's values counted among every row or a search's matches. */
+export interface FieldCounts {
+  /** The field, as asked for. */
+  field: string;
+  /** The search run whose matches were counted; absent for every row. */
+  search?: number;
+  /** Rows counted. */
+  rows: number;
+  /** Of those, rows without the field. */
+  missing: number;
+  /** The most common values, most first, at most {@link SHOWN_VALUES}. */
+  values: CountedValue[];
+  /** Rows with a value not in `values`, including uncounted ones. */
+  other: number;
+  /** Distinct values counted. */
+  distinct: number;
+  /**
+   * Rows whose value wasn't counted, because a shard had already counted
+   * its limit of distinct values. When above 0, the counts are partial.
+   */
+  uncounted: number;
+  /** Over the values that read as numbers; absent if none did. */
+  numbers?: { count: number; min: number; max: number; mean: number };
+  /** Rows settled from the kept fields, without reading their records. */
+  fromMemory: number;
+  /** Records read. */
+  read: number;
+  /** From the request until the last shard finished. */
+  elapsedMs: number;
+}
+
 /** A reply carrying a request `id`, or progress. */
 export type UiEvent =
   | {
@@ -201,6 +250,11 @@ export type UiEvent =
   | { type: "searchProgress"; run: number; bytesDone: number; bytesTotal: number }
   | { type: "searchDone"; run: number; result: SearchResult }
   | { type: "searchFailed"; run: number; message: string }
+  /** Count messages carry the count's `run`; a newer count replaces older ones. */
+  | { type: "countStarted"; id: number; run: number }
+  | { type: "countProgress"; run: number; bytesDone: number; bytesTotal: number }
+  | { type: "countDone"; run: number; counts: FieldCounts }
+  | { type: "countFailed"; run: number; message: string }
   | { type: "error"; id: number; message: string; superseded?: boolean };
 
 // ---------- coordinator -> shard ----------
@@ -235,8 +289,21 @@ export type ShardRequest =
       within: number | null;
       keep: number[];
     }
-  /** Stop any unfinished search, keeping the finished runs in `keep`. */
+  /** Stop any unfinished search or count, keeping the finished runs in `keep`. */
   | { type: "stopSearch"; keep: number[] }
+  /**
+   * Count `field`'s values among every row, or `search`'s matches, replacing
+   * any unfinished search or count. `run` comes from the same numbering as
+   * searches.
+   */
+  | {
+      type: "count";
+      run: number;
+      field: string;
+      header: string | null;
+      timestamp: string | null;
+      search: number | null;
+    }
   /** The kept timestamp field's first and last time. */
   | { type: "timeRange"; reqId: number; timestamp: string; header: string | null }
   /** Rows, or a finished search's matches, counted in `count` buckets of `width` ms. */
@@ -300,4 +367,20 @@ export type ShardEvent =
       bytesRead: number;
     }
   | { type: "searchFailed"; shard: number; run: number; message: string }
+  | { type: "countProgress"; shard: number; run: number; bytesDone: number; bytesTotal: number }
+  | {
+      type: "countDone";
+      shard: number;
+      run: number;
+      /** Values that aren't numbers, and the rows with each. */
+      texts: string[];
+      textCounts: number[];
+      /** Values that read as numbers, and the rows with each. */
+      numbers: number[];
+      numberCounts: number[];
+      /** `[rows, missing, uncounted, fromMemory, read]`, then `[count, min, max, sum]`. */
+      totals: number[];
+      bytesRead: number;
+    }
+  | { type: "countFailed"; shard: number; run: number; message: string }
   | { type: "error"; shard: number; reqId?: number; message: string };

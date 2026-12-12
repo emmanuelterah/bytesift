@@ -52,8 +52,10 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
       await storeFields(request);
     } else if (request.type === "search") {
       await runSearch(request);
+    } else if (request.type === "count") {
+      await runCount(request);
     } else if (request.type === "stopSearch") {
-      searchRun = 0;
+      jobRun = 0;
       state?.index.stopSearch();
       state?.index.keepSearches(Uint32Array.from(request.keep));
     } else if (request.type === "timeRange") {
@@ -179,8 +181,11 @@ async function storeFields(request: Extract<ShardRequest, { type: "storeFields" 
   }
 }
 
-/** The newest search run; an older run stops at its next read. */
-let searchRun = 0;
+/**
+ * The newest search or count run; an older one stops at its next read. A
+ * search and a count never run at once: the engine holds one at a time.
+ */
+let jobRun = 0;
 
 /**
  * Runs a search: the engine answers what it can from memory and names the
@@ -190,10 +195,10 @@ let searchRun = 0;
  */
 async function runSearch(request: Extract<ShardRequest, { type: "search" }>): Promise<void> {
   if (!state) throw new Error("This shard has not been given a file yet.");
-  const { id: shard, index, file } = state;
+  const { id: shard, index } = state;
   const { run } = request;
-  searchRun = run;
-  const current = () => searchRun === run;
+  jobRun = run;
+  const current = () => jobRun === run;
   try {
     const reads = index.startSearch(
       run,
@@ -202,28 +207,10 @@ async function runSearch(request: Extract<ShardRequest, { type: "search" }>): Pr
       request.timestamp ?? undefined,
       request.within ?? undefined,
     );
-    let bytesTotal = 0;
-    for (let i = 0; i + 2 < reads.length; i += 3) bytesTotal += reads[i + 1]! - reads[i]!;
-    let bytesDone = 0;
-    let lastReport = 0;
-    for (let i = 0; i + 2 < reads.length; i += 3) {
-      const [start, end, firstRow] = [reads[i]!, reads[i + 1]!, reads[i + 2]!];
-      if (end - start > MAX_WINDOW_BYTES) {
-        await streamStretch(run, start, end, firstRow, current);
-      } else {
-        const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
-        if (!current()) return;
-        if (bytes.length !== end - start) throw new Error(FILE_CHANGED);
-        index.checkRead(run, bytes, firstRow);
-      }
-      if (!current()) return;
-      bytesDone += end - start;
-      const now = performance.now();
-      if (now - lastReport > PROGRESS_EVERY_MS) {
-        lastReport = now;
-        send({ type: "searchProgress", shard, run, bytesDone, bytesTotal });
-      }
-    }
+    const bytesRead = await readStretches(run, reads, current, (bytesDone, bytesTotal) =>
+      send({ type: "searchProgress", shard, run, bytesDone, bytesTotal }),
+    );
+    if (bytesRead === null) return;
     const [matches, certain, checked] = index.finishSearch(run, Uint32Array.from(request.keep));
     send({
       type: "searchDone",
@@ -232,7 +219,7 @@ async function runSearch(request: Extract<ShardRequest, { type: "search" }>): Pr
       matches: matches!,
       certain: certain!,
       checked: checked!,
-      bytesRead: bytesDone,
+      bytesRead,
     });
   } catch (err) {
     // A newer search replaced this one; the engine has already moved on.
@@ -242,7 +229,90 @@ async function runSearch(request: Extract<ShardRequest, { type: "search" }>): Pr
   }
 }
 
-const FILE_CHANGED = "The file changed while it was being searched; open it again.";
+/**
+ * Counts a field's values: the engine counts what it can from the kept
+ * fields and names the stretches still to read, which are read as for a
+ * search. Failures are reported as `countFailed`.
+ */
+async function runCount(request: Extract<ShardRequest, { type: "count" }>): Promise<void> {
+  if (!state) throw new Error("This shard has not been given a file yet.");
+  const { id: shard, index } = state;
+  const { run } = request;
+  jobRun = run;
+  const current = () => jobRun === run;
+  try {
+    const reads = index.startCount(
+      run,
+      request.field,
+      request.header ?? undefined,
+      request.timestamp ?? undefined,
+      request.search ?? undefined,
+    );
+    const bytesRead = await readStretches(run, reads, current, (bytesDone, bytesTotal) =>
+      send({ type: "countProgress", shard, run, bytesDone, bytesTotal }),
+    );
+    if (bytesRead === null) return;
+    const found = index.finishCount(run);
+    try {
+      send({
+        type: "countDone",
+        shard,
+        run,
+        texts: found.texts(),
+        textCounts: Array.from(found.textCounts()),
+        numbers: Array.from(found.numbers()),
+        numberCounts: Array.from(found.numberCounts()),
+        totals: Array.from(found.totals()),
+        bytesRead,
+      });
+    } finally {
+      found.free();
+    }
+  } catch (err) {
+    if (!current()) return;
+    const message = err instanceof Error ? err.message : String(err);
+    send({ type: "countFailed", shard, run, message });
+  }
+}
+
+/**
+ * Reads the stretches `reads` (`[start, end, firstRow, …]`) for job `run`,
+ * passing each to the engine, and reports `progress` every so often.
+ * Returns the bytes read, or null if a newer job replaced this one.
+ */
+async function readStretches(
+  run: number,
+  reads: Float64Array,
+  current: () => boolean,
+  progress: (bytesDone: number, bytesTotal: number) => void,
+): Promise<number | null> {
+  const { index, file } = state!;
+  let bytesTotal = 0;
+  for (let i = 0; i + 2 < reads.length; i += 3) bytesTotal += reads[i + 1]! - reads[i]!;
+  let bytesDone = 0;
+  let lastReport = 0;
+  for (let i = 0; i + 2 < reads.length; i += 3) {
+    const [start, end, firstRow] = [reads[i]!, reads[i + 1]!, reads[i + 2]!];
+    if (end - start > MAX_WINDOW_BYTES) {
+      await streamStretch(run, start, end, firstRow, current);
+    } else {
+      const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+      if (!current()) return null;
+      if (bytes.length !== end - start) throw new Error(FILE_CHANGED);
+      index.checkRead(run, bytes, firstRow);
+    }
+    if (!current()) return null;
+    bytesDone += end - start;
+    const now = performance.now();
+    if (now - lastReport > PROGRESS_EVERY_MS) {
+      lastReport = now;
+      progress(bytesDone, bytesTotal);
+    }
+  }
+  return bytesDone;
+}
+
+const FILE_CHANGED = "The file changed while it was being read; open it again.";
 
 /** Streams `[start, end)` through the engine's check, record by record. */
 async function streamStretch(

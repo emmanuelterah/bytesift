@@ -6,7 +6,9 @@
 
 use bytesift_core::schema::{chosen_specs, survey_sample, Candidate};
 use bytesift_core::search::histogram::{histogram, time_column, time_range, Buckets};
-use bytesift_core::search::{self, pick_records, RowSet, Schema, ShardSearch};
+use bytesift_core::search::{
+    self, locate_field, pick_records, Counts, FieldCount, RowSet, Schema, ShardSearch,
+};
 use bytesift_core::{
     self as core, csv, ColumnStore, CsvHeader, FieldSpec, Format, Query, RecordIndexer, RecordRule,
     Scan, SparseIndex, StoredKind,
@@ -16,6 +18,30 @@ use bytesift_core::{
 /// together as one.
 const PAGE_JOIN_GAP_BYTES: u64 = 256 * 1024;
 use wasm_bindgen::prelude::*;
+
+/// Work that reads records: one runs at a time, and a new one replaces it.
+enum Job {
+    Search(ShardSearch),
+    Count(FieldCount),
+}
+
+impl Job {
+    /// Passes whole records in `bytes`, from row `first_row`, to the job.
+    fn check(&mut self, bytes: &[u8], first_row: u64) {
+        match self {
+            Job::Search(s) => s.check(bytes, first_row),
+            Job::Count(c) => c.check(bytes, first_row),
+        }
+    }
+
+    /// Passes the record of `row` to the job.
+    fn check_one(&mut self, row: usize, record: &[u8]) {
+        match self {
+            Job::Search(s) => s.check_one(row, record),
+            Job::Count(c) => c.check_one(row, record),
+        }
+    }
+}
 
 /// One shard worker's index and stored fields. The index is built first, so
 /// rows can be shown; the fields are filled in a second pass over the same
@@ -32,8 +58,8 @@ pub struct Shard {
     /// Finds records for the store during the second pass.
     filler: Option<RecordIndexer>,
     fields_done: bool,
-    /// The search being read, by run.
-    active: Option<(u32, ShardSearch)>,
+    /// The search or count being read, by run.
+    active: Option<(u32, Job)>,
     /// Finished searches the coordinator still offers, by run.
     finished: Vec<(u32, ShardSearch)>,
     /// A stretch of the active search being streamed, and its next row.
@@ -290,25 +316,25 @@ impl Shard {
             .iter()
             .flat_map(|r| [r.start as f64, r.end as f64, r.first_row as f64])
             .collect();
-        self.active = Some((run, found));
+        self.active = Some((run, Job::Search(found)));
         Ok(reads)
     }
 
-    /// Checks one stretch of search `run`, `bytes` read from `[start, end)`
+    /// Checks one stretch of search or count `run`, `bytes` read from `[start, end)`
     /// as given, holding whole records from `first_row`. Throws if `run`
     /// isn't the search being read.
     #[wasm_bindgen(js_name = checkRead)]
     pub fn check_read(&mut self, run: u32, bytes: &[u8], first_row: f64) -> Result<(), JsError> {
         match &mut self.active {
-            Some((r, found)) if *r == run => {
-                found.check(bytes, first_row as u64);
+            Some((r, job)) if *r == run => {
+                job.check(bytes, first_row as u64);
                 Ok(())
             }
-            _ => Err(JsError::new("this search is no longer running")),
+            _ => Err(JsError::new("this search or count is no longer running")),
         }
     }
 
-    /// Starts streaming a stretch of search `run` that is too long to read at
+    /// Starts streaming a stretch of search or count `run` that is too long to read at
     /// once, from record start `start`, row `first_row`. Records longer than
     /// 1 MB are checked on their first 1 MB, as when storing fields.
     #[wasm_bindgen(js_name = streamStart)]
@@ -346,10 +372,10 @@ impl Shard {
     #[wasm_bindgen(js_name = finishSearch)]
     pub fn finish_search(&mut self, run: u32, keep: Vec<u32>) -> Result<Vec<f64>, JsError> {
         let (r, mut found) = match self.active.take() {
-            Some((r, found)) if r == run => (r, found),
+            Some((r, Job::Search(found))) if r == run => (r, found),
             other => {
                 self.active = other;
-                return Err(JsError::new("this search is no longer running"));
+                return Err(JsError::new("this search or count is no longer running"));
             }
         };
         found.finish();
@@ -363,7 +389,7 @@ impl Shard {
         Ok(stats)
     }
 
-    /// Stops any unfinished search.
+    /// Stops any unfinished search or count.
     #[wasm_bindgen(js_name = stopSearch)]
     pub fn stop_search(&mut self) {
         self.active = None;
@@ -504,6 +530,126 @@ impl Shard {
     }
 }
 
+/// Counting a field's values among every row or a search's matches.
+#[wasm_bindgen]
+impl Shard {
+    /// Starts count `run` of the field named `field` (as in a search, with
+    /// `header` and `timestamp` as for [`startSearch`](Self::start_search))
+    /// among every row, or with `search`, a finished run, its matches. It
+    /// replaces any unfinished search or count. Returns the stretches to read
+    /// as `[start, end, firstRow, …]`, read with `checkRead` or streamed as
+    /// for a search. Throws if the index is unfinished, `field` isn't one
+    /// field name, or the search isn't kept.
+    #[wasm_bindgen(js_name = startCount)]
+    pub fn start_count(
+        &mut self,
+        run: u32,
+        field: &str,
+        header: Option<String>,
+        timestamp: Option<String>,
+        search: Option<u32>,
+    ) -> Result<Vec<f64>, JsError> {
+        self.active = None;
+        self.streaming = None;
+        let index = self
+            .index
+            .as_ref()
+            .ok_or_else(|| JsError::new("this shard hasn't finished indexing"))?;
+        let header = header.map(|h| CsvHeader::parse(h.as_bytes()));
+        let schema = Schema {
+            format: self.format,
+            header: header.as_ref(),
+            timestamp: timestamp.as_deref(),
+        };
+        let located = locate_field(field, &schema).map_err(|e| JsError::new(&e.to_string()))?;
+        let rows = match search {
+            Some(run) => self
+                .finished
+                .iter()
+                .find(|(r, _)| *r == run)
+                .map(|(_, s)| s.matched().clone())
+                .ok_or_else(|| JsError::new("this search's results are no longer kept"))?,
+            None => RowSet::all(index.records as usize),
+        };
+        let store = self.store.as_ref().filter(|_| self.fields_done);
+        let counting = FieldCount::start(located, self.format, store, &rows);
+        let reads = counting
+            .reads(index)
+            .iter()
+            .flat_map(|r| [r.start as f64, r.end as f64, r.first_row as f64])
+            .collect();
+        self.active = Some((run, Job::Count(counting)));
+        Ok(reads)
+    }
+
+    /// Finishes count `run` and returns what it found. Throws if `run` isn't
+    /// the count running.
+    #[wasm_bindgen(js_name = finishCount)]
+    pub fn finish_count(&mut self, run: u32) -> Result<CountResult, JsError> {
+        match self.active.take() {
+            Some((r, Job::Count(counting))) if r == run => Ok(CountResult {
+                counts: counting.finish(),
+            }),
+            other => {
+                self.active = other;
+                Err(JsError::new("this count is no longer running"))
+            }
+        }
+    }
+}
+
+/// One shard's counts, read out field by field and then freed.
+#[wasm_bindgen]
+pub struct CountResult {
+    counts: Counts,
+}
+
+#[wasm_bindgen]
+impl CountResult {
+    /// The values that aren't numbers, as text.
+    pub fn texts(&self) -> Vec<String> {
+        self.counts
+            .texts
+            .iter()
+            .map(|(t, _)| String::from_utf8_lossy(t).into_owned())
+            .collect()
+    }
+
+    /// Rows with each of [`texts`](Self::texts), in the same order.
+    #[wasm_bindgen(js_name = textCounts)]
+    pub fn text_counts(&self) -> Vec<f64> {
+        self.counts.texts.iter().map(|(_, n)| *n as f64).collect()
+    }
+
+    /// The values that read as numbers.
+    pub fn numbers(&self) -> Vec<f64> {
+        self.counts.numbers.iter().map(|(v, _)| *v).collect()
+    }
+
+    /// Rows with each of [`numbers`](Self::numbers), in the same order.
+    #[wasm_bindgen(js_name = numberCounts)]
+    pub fn number_counts(&self) -> Vec<f64> {
+        self.counts.numbers.iter().map(|(_, n)| *n as f64).collect()
+    }
+
+    /// `[rows, missing, uncounted, fromMemory, read]`, then, if any value
+    /// read as a number, `[count, min, max, sum]` of those values.
+    pub fn totals(&self) -> Vec<f64> {
+        let c = &self.counts;
+        let mut out = vec![
+            c.rows as f64,
+            c.missing as f64,
+            c.uncounted as f64,
+            c.from_memory as f64,
+            c.read as f64,
+        ];
+        if let Some(s) = c.summary {
+            out.extend([s.count as f64, s.min, s.max, s.sum]);
+        }
+        out
+    }
+}
+
 impl Shard {
     /// The finished store and its time column for `timestamp`.
     fn time_store(&self, timestamp: &str, header: Option<String>) -> Option<(&ColumnStore, usize)> {
@@ -519,7 +665,7 @@ impl Shard {
     fn running(&self, run: u32) -> Result<(), JsError> {
         match &self.active {
             Some((r, _)) if *r == run => Ok(()),
-            _ => Err(JsError::new("this search is no longer running")),
+            _ => Err(JsError::new("this search or count is no longer running")),
         }
     }
 
@@ -529,15 +675,14 @@ impl Shard {
         run: u32,
         step: impl FnOnce(&mut RecordIndexer, &mut dyn FnMut(&[u8])),
     ) -> Result<(), JsError> {
-        let (Some((r, found)), Some((indexer, row))) = (&mut self.active, &mut self.streaming)
-        else {
+        let (Some((r, job)), Some((indexer, row))) = (&mut self.active, &mut self.streaming) else {
             return Err(JsError::new("no stretch of this search is being streamed"));
         };
         if *r != run {
-            return Err(JsError::new("this search is no longer running"));
+            return Err(JsError::new("this search or count is no longer running"));
         }
         step(indexer, &mut |record| {
-            found.check_one(*row, record);
+            job.check_one(*row, record);
             *row += 1;
         });
         Ok(())
