@@ -16,6 +16,9 @@ import type { Candidate, RowView } from "../protocol/messages";
 import FieldPicker from "./FieldPicker";
 import { count, oneLine } from "./format";
 import { levelClass, levelWord } from "./levels";
+import CountsPanel from "./CountsPanel";
+import { closeCounts, counted, showCounts } from "./counting";
+import { asWritten } from "./searchTokens";
 import RecordDetail from "./RecordDetail";
 import { registerScrollControl } from "./scrollControl";
 
@@ -198,7 +201,8 @@ export default function LogGrid() {
   /**
    * Arrows, j/k, Page Up/Down, Space, Home, End scroll. With a row selected,
    * the arrows and j/k move the selection instead. Enter shows the selected
-   * row in full; Escape closes it, then clears the selection. "/" is handled
+   * row in full, in place of any counts; Escape closes the counts or the row,
+   * then clears the selection. "/" is handled
    * by the search field, from anywhere.
    */
   const onKey = (event: KeyboardEvent) => {
@@ -206,12 +210,18 @@ export default function LogGrid() {
     const move: Record<string, number> = { ArrowDown: 1, j: 1, ArrowUp: -1, k: -1 };
     if (event.key === "Enter") {
       if (chosen === null) select(firstShown());
-      setDetailOpen((open) => !open || chosen === null);
+      if (counted() !== null) {
+        closeCounts();
+        setDetailOpen(true);
+      } else {
+        setDetailOpen((open) => !open || chosen === null);
+      }
       event.preventDefault();
       return;
     }
     if (event.key === "Escape") {
-      if (detailOpen()) setDetailOpen(false);
+      if (counted() !== null) closeCounts();
+      else if (detailOpen()) setDetailOpen(false);
       else setSelected(null);
       event.preventDefault();
       return;
@@ -373,23 +383,33 @@ export default function LogGrid() {
           <div
             class="flex h-8 shrink-0 items-center gap-4 border-b border-hairline pr-6 font-mono
               text-log whitespace-pre"
-            aria-hidden="true"
           >
             {/* Each cell is sized in the log font, exactly as the rows' cells are,
                 since `ch` is a width in the element's own font; only the label
                 inside is set in the interface font. */}
             <span class="w-[3px] shrink-0 self-stretch" />
-            <span class="w-[8ch] shrink-0 pr-1 text-right">
+            <span class="w-[8ch] shrink-0 pr-1 text-right" aria-hidden="true">
               <Label>Row</Label>
             </span>
             <For each={columns()}>
               {(column) => (
-                <span class={`${column.width} shrink-0 truncate`} title={column.name}>
-                  <Label>{column.name}</Label>
+                <span class={`${column.width} shrink-0 truncate`}>
+                  <button
+                    class="max-w-full truncate rounded-sm font-sans text-meta text-ink-3
+                      hover:text-ink hover:underline underline-offset-2"
+                    classList={{ "text-ink": counted() === asField(column.name) }}
+                    title={`Count the values of ${column.name}`}
+                    onClick={() => showCounts(asField(column.name))}
+                  >
+                    {column.name}
+                  </button>
                 </span>
               )}
             </For>
-            <span class="min-w-0 flex-1 truncate font-sans text-meta text-ink-3">
+            <span
+              class="min-w-0 flex-1 truncate font-sans text-meta text-ink-3"
+              aria-hidden="true"
+            >
               <Show when={engine.info()?.header} fallback="Record">
                 {(header) => <span class="font-mono text-meta">{oneLine(header())}</span>}
               </Show>
@@ -440,6 +460,7 @@ export default function LogGrid() {
                     }}
                     onDblClick={() => {
                       setSelected(item().row);
+                      closeCounts();
                       setDetailOpen(true);
                     }}
                   >
@@ -481,7 +502,10 @@ export default function LogGrid() {
             </div>
           </div>
         </div>
-        <Show when={detailOpen() && selected() !== null}>
+        <Show when={counted() !== null}>
+          <CountsPanel />
+        </Show>
+        <Show when={counted() === null && detailOpen() && selected() !== null}>
           <RecordDetail
             row={viewOf(selected()!)?.row ?? selected()!}
             view={viewOf(selected()!)}
@@ -495,6 +519,9 @@ export default function LogGrid() {
     </section>
   );
 }
+
+/** A kept field's name as a search writes it. */
+const asField = (name: string) => asWritten(name);
 
 /** A column's name in the header row. */
 function Label(props: { children: string }) {

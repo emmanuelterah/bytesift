@@ -1,12 +1,15 @@
 import { createSignal, For, Show } from "solid-js";
 import { chooseFields, engine } from "../engine";
 import { MAX_KEPT_FIELDS, STORED_KINDS } from "../protocol/messages";
+import { showCounts } from "./counting";
 import Popover from "./Popover";
+import { asWritten } from "./searchTokens";
 
 /**
  * The "Choose fields" button and its panel: every field found when the file
  * opened, with how often it appears and how it would be stored, or why it
  * can't be. Keeping up to eight refills the kept fields in the background.
+ * Count, beside any field, shows its values among the matches.
  */
 export default function FieldPicker() {
   const [picked, setPicked] = createSignal<Set<number>>(new Set());
@@ -71,9 +74,9 @@ export default function FieldPicker() {
                 const full = () => !picked().has(i()) && picked().size >= MAX_KEPT_FIELDS;
                 const share = () => (sampled() ? Math.round((100 * c.present) / sampled()) : 0);
                 return (
-                  <li>
+                  <li class="flex items-center gap-1">
                     <label
-                      class="flex h-8 items-center gap-3 rounded-inner px-2"
+                      class="flex h-8 min-w-0 flex-1 items-center gap-3 rounded-inner px-2"
                       classList={{
                         "cursor-pointer hover:bg-[var(--hover-tint)]": keepable && !full(),
                         "opacity-60": !keepable || full(),
@@ -90,10 +93,22 @@ export default function FieldPicker() {
                         {c.name}
                       </span>
                       <span class="w-10 text-right text-meta text-ink-3">{share()}%</span>
-                      <span class="w-52 truncate text-meta text-ink-2">
+                      <span class="w-44 truncate text-meta text-ink-2">
                         {keepable ? STORED_KINDS[c.kind] : `Can't keep: ${c.refusal}`}
                       </span>
                     </label>
+                    <button
+                      class="press h-7 shrink-0 rounded-full px-2.5 text-meta text-ink-2
+                        hover:bg-raised hover:text-ink"
+                      title={`Count the values of ${c.name} among the lines shown`}
+                      aria-label={`Count the values of ${c.name}`}
+                      onClick={() => {
+                        showCounts(asWritten(c.name));
+                        close();
+                      }}
+                    >
+                      Count
+                    </button>
                   </li>
                 );
               }}

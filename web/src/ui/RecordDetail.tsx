@@ -1,13 +1,15 @@
 import { For, Show } from "solid-js";
 import { engine, keptFields } from "../engine";
 import type { RowView } from "../protocol/messages";
+import { showCounts } from "./counting";
 import { count } from "./format";
 import { CloseIcon } from "./icons";
+import { asWritten } from "./searchTokens";
 
 /**
  * The inspector beside the rows: the selected record in full, with its real
- * line breaks, then its kept fields. `view` is undefined while the record is
- * still loading.
+ * line breaks, then its kept fields; clicking a field's name counts its
+ * values. `view` is undefined while the record is still loading.
  */
 export default function RecordDetail(props: {
   row: number;
@@ -51,7 +53,16 @@ export default function RecordDetail(props: {
             <For each={keptFields()}>
               {(field, i) => (
                 <div class="flex gap-3 py-1 leading-5">
-                  <dt class="w-24 shrink-0 truncate text-body text-ink-2">{field.name}</dt>
+                  <dt class="w-24 shrink-0 truncate text-body text-ink-2">
+                    <button
+                      class="max-w-full truncate rounded-sm text-left underline-offset-2
+                        hover:text-ink hover:underline"
+                      title={`Count the values of ${field.name}`}
+                      onClick={() => showCounts(asWritten(field.name))}
+                    >
+                      {field.name}
+                    </button>
+                  </dt>
                   <dd class="min-w-0 font-mono text-log text-ink [overflow-wrap:anywhere]">
                     {props.view?.fields[i()] ?? (reading() ? "…" : "–")}
                   </dd>
