@@ -225,6 +225,14 @@
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
+
+  /* Native scrollbars (side panels, the field list, the File page) are thin and use the thumb
+     tokens, to match the one drawn beside the rows. Where these properties aren't supported
+     (Safari), the system's own overlay scrollbar stays. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--thumb) transparent;
+  }
 }
 
 @layer components {
