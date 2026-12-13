@@ -64,6 +64,11 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
     } else if (request.type === "timeSummary") {
       const values = state!.index.timeSummary(request.timestamp, request.header ?? undefined);
       send({ type: "timeSummary", reqId: request.reqId, values: Array.from(values) });
+    } else if (request.type === "matchBits") {
+      const bits = state!.index.matchBits(request.run);
+      postMessage({ type: "matchBits", reqId: request.reqId, bits } satisfies ShardEvent, [
+        bits.buffer,
+      ]);
     } else if (request.type === "rowTimes") {
       const { timestamp, header, localFrom, count } = request;
       const times = state!.index.rowTimes(timestamp, header ?? undefined, localFrom, count);

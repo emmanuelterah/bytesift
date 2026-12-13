@@ -364,6 +364,8 @@ export type ShardRequest =
   | { type: "timeRange"; reqId: number; timestamp: string; header: string | null }
   /** The kept times summarised for merging (see the engine's `timeSummary`). */
   | { type: "timeSummary"; reqId: number; timestamp: string; header: string | null }
+  /** A finished search's matches as bits, 32 rows to a number, for several files. */
+  | { type: "matchBits"; reqId: number; run: number }
   /** The kept times of `count` lines from `localFrom`, NaN for none. */
   | {
       type: "rowTimes";
@@ -424,6 +426,7 @@ export type ShardEvent =
   /** Empty if the timestamp field isn't kept. */
   | { type: "timeSummary"; reqId: number; values: number[] }
   | { type: "rowTimes"; reqId: number; times: Float64Array }
+  | { type: "matchBits"; reqId: number; bits: Uint32Array }
   /** The counts, then the error counts, then the rows with no time. */
   | { type: "histogram"; reqId: number; values: number[] }
   | { type: "searchProgress"; shard: number; run: number; bytesDone: number; bytesTotal: number }

@@ -699,6 +699,97 @@ impl Shard {
     }
 }
 
+/// Matches of a finished search, for several files' merged order.
+#[wasm_bindgen]
+impl Shard {
+    /// Finished search `run`'s matches as bits, one per row of this shard,
+    /// 32 to a number, lowest row in the lowest bit. Throws if the search
+    /// isn't kept.
+    #[wasm_bindgen(js_name = matchBits)]
+    pub fn match_bits(&self, run: u32) -> Result<Vec<u32>, JsError> {
+        let found = self
+            .finished
+            .iter()
+            .find(|(r, _)| *r == run)
+            .ok_or_else(|| JsError::new("this search's results are no longer kept"))?;
+        Ok(found
+            .1
+            .matched()
+            .words()
+            .iter()
+            .flat_map(|&w| [w as u32, (w >> 32) as u32])
+            .collect())
+    }
+}
+
+/// Builds the order of a search's matches across several files, from each
+/// shard's [`Shard::match_bits`].
+#[wasm_bindgen]
+pub struct OrderSelector {
+    keep: Vec<RowSet>,
+}
+
+#[wasm_bindgen]
+impl OrderSelector {
+    /// A selector for files of these many rows each, in the order merged.
+    #[wasm_bindgen(constructor)]
+    pub fn new(rows: &[f64]) -> OrderSelector {
+        OrderSelector {
+            keep: rows.iter().map(|&r| RowSet::empty(r as usize)).collect(),
+        }
+    }
+
+    /// Adds a shard's matches, `bits` as [`Shard::match_bits`] gives them,
+    /// for file `file` from its row `first_row`.
+    #[wasm_bindgen(js_name = addBits)]
+    pub fn add_bits(&mut self, file: u32, first_row: f64, bits: &[u32]) {
+        let Some(keep) = self.keep.get_mut(file as usize) else {
+            return;
+        };
+        let first = first_row as usize;
+        for (w, &word) in bits.iter().enumerate() {
+            let mut rest = word;
+            while rest != 0 {
+                let bit = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                let row = first + w * 32 + bit;
+                if row < keep.len() {
+                    keep.insert(row);
+                }
+            }
+        }
+    }
+
+    /// The matches' order: the places of `order` whose lines were added, in
+    /// that order, each file's counted from 0.
+    pub fn select(&self, order: &LineOrder) -> LineOrder {
+        LineOrder {
+            order: order.order.select(&self.keep),
+        }
+    }
+}
+
+/// Why `field` can't be counted in a file in `format` (with CSV `header` and
+/// the field `timestamp` for `@ts`), or an empty string if it can.
+#[wasm_bindgen(js_name = fieldProblem)]
+pub fn field_problem(
+    field: &str,
+    format: &str,
+    header: Option<String>,
+    timestamp: Option<String>,
+) -> String {
+    let Some(format) = Format::parse(format) else {
+        return format!("unknown log format: {format}");
+    };
+    let header = header.map(|h| CsvHeader::parse(h.as_bytes()));
+    let schema = Schema {
+        format,
+        header: header.as_ref(),
+        timestamp: timestamp.as_deref(),
+    };
+    locate_field(field, &schema).map_or_else(|e| e.to_string(), |_| String::new())
+}
+
 /// A time from JavaScript: NaN for none.
 fn time_from(t: f64) -> Option<i64> {
     (!t.is_nan()).then_some(t as i64)
