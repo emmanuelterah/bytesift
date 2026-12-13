@@ -1,6 +1,6 @@
 # bytesift — Architecture
 
-- **Status:** M1 to M3 done, M4 under way: counting by field is done (13 December 2026).
+- **Status:** M1 to M3 done, M4 under way: counting by field is done, and several files open as one list in time order (13 December 2026).
 - **Companion docs:** [`README.md`](../README.md) (the results and how to try it),
   [`CONTRIBUTING.md`](../CONTRIBUTING.md) (the rules every change follows) and
   [`benchmarks/README.md`](../benchmarks/README.md) (how the speed tests are run).
@@ -499,32 +499,54 @@ A shard will be able to save its index and stored fields into the browser's
 private storage, labelled so that the same file is recognised later. Reopening
 the file then takes moments instead of re-reading it.
 
-### 5.5 Several files at once (M4)
+### 5.5 Several files at once
 
 During an incident the evidence is often spread over a few files: one per
-service, or one per server. bytesift will open several at once and show them
-as one list, in time order, with each line marked with the file it came from.
+service, or one per server. bytesift opens several at once, up to 16, and
+shows them as one list in time order, with each line marked with the file it
+came from (ADR-024). Several can be picked or dropped together, and Add file
+adds more to those open.
 
 Each file opens exactly as a single file does, with its own index, kept
 fields and block summaries, so files of different formats can be mixed: a
 JSON lines file from one service next to a CSV export from another. The
-shards are shared out between the files by size, so the total stays at one
-per core however many files are open.
+shards are shared out between the files by size, about one per core in all
+and at least one each.
 
-The order across files comes from each file's kept timestamp field. Logs are
-almost always written in time order already, so the coordinator doesn't sort
-every line. It walks the files' blocks by their time ranges and only merges
-lines where two files' ranges overlap, keeping the result as runs of
-consecutive lines from one file. Where services log at once, runs get short,
-and in the worst case the order costs 4 bytes a line. A file with no
-timestamp, or one whose lines are badly out of order, can't be placed by
-time, so it's shown after the others, as it is, and the file list says why.
+The order follows one rule: repeatedly take the next line of whichever file's
+next line has the earliest time, and on a tie, the file opened first. A line
+without a time takes the time of the line before it in its file, and lines
+before a file's first time take that first time. So each file keeps its own
+order, and the files are interleaved by time. The times come from each file's
+kept timestamp field, so several files show once their fields are stored and
+their lines placed; a single file still shows as soon as it's indexed.
 
-A search runs on every file with the same text. Each file reads it against
-its own fields, so a condition on a field one file doesn't have simply
-doesn't match there, the same rule as for a single file. Matches are shown in
-the same merged order, and the timeline adds up every file's counts.
+Logs are almost always written in time order already, so the coordinator
+doesn't read every line's time. A merger in the core works from each block's
+latest and last time, and where a whole block of the file it's taking from
+comes before every other file's next line, it places the block without
+reading its lines' times. It asks the shards for times only where files
+overlap. The result is a byte a line, saying which file each line comes
+from, plus each file's count every 4,096 lines, so finding a line scans at
+most 4,096 bytes. In any stretch of the order a file's lines follow each
+other, so a page of lines takes one request per file.
 
+A file can't be placed by time if it has no timestamp field, no line whose
+time can be read, or more than 1 in 100 timed lines going back in time.
+Such a file comes after the others, whole, in the order opened, and the File
+page says why. Lines whose times the column couldn't store, more than about
+24 days from their block's first time, count as untimed.
+
+The columns are joined by name. Each file's time field shares the first
+column and its level field the second, named after the first file's; other
+fields share a column when their names match, and a file without one shows
+it empty.
+
+Search, the timeline and counts work on one file for now; with several open
+they say so. In the next step a search will run on every file with the same
+text, each file reading it against its own fields, so a condition on a field
+one file doesn't have simply doesn't match there; matches will show in the
+same merged order, and the timeline and counts will add up every file's.
 ---
 
 ## 6. Searching
@@ -886,7 +908,7 @@ the same one.
 
 | Request | What it asks for | Replies with |
 | --- | --- | --- |
-| `open` | Open this file | `progress`, then `opened`; the fields follow as `fieldsProgress` and `fieldsReady` |
+| `open` | Open these files, or add them to those open | `progress`, then `opened`; for one file, the fields follow as `fieldsProgress` and `fieldsReady`; for several, they're stored and the lines placed first, and `fieldsReady` follows at once |
 | `rows` | Up to 200 rows from a position, in the file or in a finished search's matches | `rows` |
 | `search` | Run this text, replacing any search still running | `searchStarted`, `searchCleared` or `searchMistake`; then `searchProgress` and `searchDone` |
 | `histogram` | Rows, or a search's matches, over time in at most this many bars | `histogram`, or why there is none |
@@ -913,6 +935,8 @@ to finish.
 | `stopSearch` | Stop any unfinished search or count |
 | `count` | Count a field's values among the slice's rows or a finished search's matches |
 | `timeRange` | The first and last time in the kept timestamp field |
+| `timeSummary` | The kept times summarised for merging: lines, timed lines, lines going back, and each block's latest and last time |
+| `rowTimes` | The kept times of some lines, for merging where files overlap |
 | `histogram` | Count rows, or a search's matches, into bars of this width |
 
 A shard answers with `progress` and `indexed`, `fieldsProgress` and
@@ -989,13 +1013,14 @@ loads nothing.
 
 | Part | What it does |
 | --- | --- |
-| Welcome screen | With no file open: the mark, one line on what bytesift does, and Open log file. Holding a file over any part of the page covers it with a drop target |
-| Top bar | A capsule of frosted glass with the same edges as the search field. It holds the mark and name; the open file as a chip with its format, name and line count, which opens the File page; the page control; a warning capsule saying how many requests have left, shown only if any have; the light and dark switch; and Open log file, as a quiet capsule, since the welcome screen holds the filled one and with a file open the main action is searching (ADR-022) |
+| Welcome screen | With no file open: the mark, one line on what bytesift does, and Open log file, which takes one file or several. Holding files over any part of the page covers it with a drop target |
+| Top bar | A capsule of frosted glass with the same edges as the search field. It holds the mark and name; the open file as a chip with its format, name and line count (with several, how many files and their lines), which opens the File page; the page control; a warning capsule saying how many requests have left, shown only if any have; the light and dark switch; Add file, with a file open, to open more alongside it (§5.5); and Open log file, as a quiet capsule, since the welcome screen holds the filled one and with a file open the main action is searching (ADR-022) |
 | Page control | Lines, Timeline and File, as a segmented control whose highlight slides to the chosen page. The arrow keys move between pages |
-| File page | Everything bytesift knows about the file and what it costs (size, format, rows, workers, indexing time and speed, memory, the request count), the kept fields with Choose fields, and the scroll test and speed test |
+| File page | Everything bytesift knows about the file and what it costs (size, format, rows, workers, indexing time and speed, memory, the request count), the kept fields with Choose fields, and the scroll test and speed test. With several files, a list of them instead, each with its colour, format, rows, size and where its lines went, and what placing them cost |
 | Search field | Where searches are typed. Enter searches, Escape clears, and the line below then offers Restore search until something else is typed or searched; `/` jumps here from anywhere. Field names, keywords, operators and values are each set in their own tone as they're typed. While a field name is being typed, a list offers the kept and found fields that fit: the arrows choose, Tab completes, Escape closes. A mistake is underlined under the exact word, with the reason below. The field shows the matches and the time; the line below says what it cost to find them |
 | Timeline page | Lines or matches over time, with errors in their own lane, filling the page (§6.7). Hover, or use the arrow keys, to read a bar; drag, or press Enter, to search its time; Show the matching lines goes to Lines |
 | Lines page | The log table: the scrolling rows: a level bar, the row number, a column for each kept field, then the record as written. After a search, only the matches, each with its row number in the file. Clicking a column's name counts its values |
+| File column | With several files open, a column after the row number: each line's file, as its colour and its name, so the colour is never the only way to tell. Row numbers count within each file |
 | Record inspector | Beside the rows: the selected record in full, with its real line breaks, and its kept fields. Clicking a field's name counts its values |
 | Counts panel | In the inspector's place: a field's most common values among the matches on screen, each with its lines and a bar for its share, then the lines without it, the other values, and what the count cost. For numbers, the smallest, largest and average too. Click a value to add it to the search; Escape closes it (§6.8) |
 | Field picker | Choose fields: every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Keep up to eight. Count, beside any field, counts its values |
@@ -1254,7 +1279,7 @@ else depends on the answer.
 | M1 | Foundations | Project set-up, the coordinator and shards, the line index, gzip support, custom scrolling | File reading speed is measured in Chrome, Firefox and Safari | Done in Chrome and Edge (§13.1) |
 | M2 | Indexing and viewing | Stored field values, block summaries, logfmt and CSV, safe CSV splitting, the field picker | A 2 GB file scrolls smoothly in all three browsers | Done in Chrome and Edge (§13.2) |
 | M3 | Searching | Reading searches, answering from memory, the quick text check, result sets, the timeline | Searches give the same answers as the TypeScript baseline on every test file | Done (§13.3) |
-| M4 | Polish and proof | Several files at once, counting by field, the sample outage, a speed test panel, saved indexes, a storage panel, tests in three browsers, gzip in all three | Measured results are published in the README, and merged files and counts agree with the baseline | Under way: counting done (§13.4) |
+| M4 | Polish and proof | Several files at once, counting by field, the sample outage, a speed test panel, saved indexes, a storage panel, tests in three browsers, gzip in all three | Measured results are published in the README, and merged files and counts agree with the baseline | Under way: counting and merged files done (§13.4) |
 
 Firefox and Safari still have to be measured on real machines for M1 and M2;
 the headless runs so far are in §13.2.
@@ -1417,9 +1442,21 @@ check the gate can fail, I stopped the engine reading whole numbers as
 numbers when counting; it named 25 counts that differed. On a 60 MB sample of
 349,484 lines, in headless Chrome on a two-core test machine, counting a kept
 field among 3,482 matches took 7 ms from memory, and counting a field that
-isn't kept, over every line, read all 349,484 records in 433 ms. Several
-files at once, saved indexes, the sample outage, the speed test panel and the
-browser tests are still to come.
+isn't kept, over every line, read all 349,484 records in 433 ms.
+
+Several files open as one list in time order (§5.5), the first of two steps.
+The gate merges five sets of files with bytesift and with the baseline and
+compares the whole order, line by line: three formats over the same six
+hours, two files on back-to-back days given later first, a file with untimed
+and jittered lines, four files three of which must go after the others, and
+three files whose lines tie. All five agree. To check the gate can fail, I
+let a later file win ties; it named both sets with ties. On the back-to-back
+pair the merger read the times of 8,192 of 67,454 lines, placing the rest by
+block. In headless Chrome on the two-core test machine, three files of
+704,762 lines in all (JSON lines, CSV and logfmt over the same hours) were
+put in time order in 458 ms, and the order took 0.7 MB. Searching, the
+timeline and counts across files are the second step. Saved indexes, the
+sample outage, the speed test panel and the browser tests are still to come.
 
 ## 14. Risks
 
