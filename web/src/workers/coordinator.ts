@@ -1,14 +1,18 @@
 /// <reference lib="webworker" />
 /**
- * The coordinator worker, the only part that sees the whole file: unpacks gzip
- * into private storage, detects the format, splits the file on record
- * boundaries, runs one shard per slice and routes row requests.
+ * The coordinator worker, the only part that sees whole files: unpacks gzip
+ * into private storage, detects each file's format, splits it on record
+ * boundaries, runs one shard per slice and routes row requests. With several
+ * files open, it shares the shards out between them and places their lines
+ * in one order by time.
  */
 import {
   checkSearch,
   histogramBuckets,
   searchNarrows,
   surveyFields,
+  Merger,
+  type LineOrder,
   csvHeaderEnd,
   findRecords,
   firstRecordStart,
@@ -29,8 +33,12 @@ import {
   type Candidate,
   type FieldSpec,
   type Format,
+  MAX_FILES,
   MAX_KEPT_FIELDS,
+  type FieldsReady,
+  type OpenedFile,
   type OpenedInfo,
+  type Placement,
   type RowView,
   type ShardRow,
   type ShardEvent,
@@ -64,7 +72,10 @@ interface ShardRows {
 }
 
 /** A shard's reply to a request with a `reqId`. */
-type ShardReply = Extract<ShardEvent, { type: "rows" | "timeRange" | "histogram" }>;
+type ShardReply = Extract<
+  ShardEvent,
+  { type: "rows" | "timeRange" | "histogram" | "timeSummary" | "rowTimes" }
+>;
 
 /** A request awaiting a shard's reply. */
 interface PendingReply {
@@ -155,9 +166,45 @@ interface Session {
   searches: KeptSearch[];
   /** The count whose messages are passed on; 0 if none. */
   countRun: number;
+  /** Indexes into `candidates` of the fields last asked to be stored, in stored order. */
+  kept: number[];
+  /** The file's own details, as reported to the page. */
+  info: OpenedInfo;
+  /** The fields of run `fieldsStored`, once stored. */
+  stored: FieldsReady | null;
 }
 
+/**
+ * Several files open together, shown as one list in time order. Each file is
+ * a {@link Session} of its own; this holds what spans them.
+ */
+interface FileSet {
+  files: Session[];
+  /** Which file's line is at each place in the list. */
+  order: LineOrder;
+  /** Per file, for each column shown, its place among the file's stored fields, or -1. */
+  columnsOf: number[][];
+  /** The page's view of the set. */
+  info: OpenedInfo;
+  /** The columns, once each file's fields are stored. */
+  ready: FieldsReady;
+}
+
+/** The one file open, or null with none open or several. */
 let session: Session | null = null;
+/** The files open, when there are several. */
+let fileSet: FileSet | null = null;
+/** Bumped by every open and close, so superseded work can tell. */
+let openGeneration = 0;
+/** Said when search, the timeline or counts are asked of several files. */
+const SEVERAL_FILES =
+  "Several files can't be searched or counted together yet; that comes next. " +
+  "Open one file to search it.";
+
+/** Throws {@link SEVERAL_FILES} if several files are open. */
+function refuseSeveral(): void {
+  if (fileSet) throw new Error(SEVERAL_FILES);
+}
 /** The `open` request that `session` belongs to; field messages name it. */
 let latestOpenId = 0;
 let nextShardRequestId = 1;
@@ -177,11 +224,18 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
   const request = event.data;
   try {
     if (request.type === "open") {
-      const info = await open(request.file);
+      const info = await openFiles(request.files, request.add === true);
       send({ type: "opened", id: request.id, info });
       latestOpenId = request.id;
-      if (info.kept.length > 0) storeFields(request.id, info.kept);
+      if (fileSet) {
+        // Several files' fields are stored before they open, to place their lines.
+        const run = ++lastFieldsRun;
+        send({ type: "fieldsReady", openId: request.id, run, ready: fileSet.ready });
+      } else if (info.kept.length > 0) {
+        storeFields(request.id, info.kept);
+      }
     } else if (request.type === "setFields") {
+      refuseSeveral();
       const started = storeFields(latestOpenId, request.kept);
       send({ type: "fieldsStarted", id: request.id, ...started });
     } else if (request.type === "rows") {
@@ -211,11 +265,93 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
 };
 
 /**
- * Opens `original`, replacing any open file, and indexes it in parallel.
- * Throws {@link SupersededError} if another file is opened first.
+ * Opens `files`, replacing whatever is open, or with `add`, adding them to the
+ * files already open. One file opens as it always has: its lines show at once
+ * and its fields fill in after. Several files are indexed together, sharing
+ * the shards by size, then their fields are stored and their lines placed in
+ * time order before they show. Throws {@link SupersededError} if another open
+ * starts first, or if more than {@link MAX_FILES} would be open.
  */
-async function open(original: File): Promise<OpenedInfo> {
-  closeSession();
+async function openFiles(files: File[], add: boolean): Promise<OpenedInfo> {
+  const kept = add ? (fileSet?.files ?? (session ? [session] : [])) : [];
+  if (files.length === 0) throw new Error("No file was chosen.");
+  if (kept.length + files.length > MAX_FILES) {
+    throw new Error(`At most ${MAX_FILES} files can be open at once.`);
+  }
+  // Files added to keep their shards; everything else stops.
+  closeSession(new Set(kept));
+  for (const file of kept) pendingSessions.add(file);
+  const generation = openGeneration;
+  const stillCurrent = () => {
+    if (openGeneration !== generation) throw new SupersededError();
+  };
+  const several = kept.length + files.length > 1;
+  const sizes = files.map((f) => f.size);
+  const shares = shardShares(sizes, sizes.reduce((sum, n) => sum + n, 0));
+  const indexing = progressReporter("index", sizes.reduce((sum, n) => sum + n, 0));
+  const opened = await Promise.all(
+    files.map((file, i) => openOne(file, shares[i]!, (bytes) => indexing(i, bytes), stillCurrent)),
+  );
+  stillCurrent();
+  if (!several) {
+    pendingSessions.clear();
+    session = opened[0]!;
+    return session.info;
+  }
+  const set = await openSet([...kept, ...opened], stillCurrent);
+  stillCurrent();
+  pendingSessions.clear();
+  fileSet = set;
+  return set.info;
+}
+
+/**
+ * How many shards each file gets: one per core in all (at most eight), by
+ * size, at least one each, and one for a file too small to be worth more.
+ */
+function shardShares(sizes: number[], total: number): number[] {
+  const cores = Math.min(navigator.hardwareConcurrency || 4, MAX_SHARDS);
+  return sizes.map((size) =>
+    size < SINGLE_SHARD_BELOW_BYTES
+      ? 1
+      : Math.max(1, Math.round((cores * size) / Math.max(total, 1))),
+  );
+}
+
+/**
+ * Reports one phase's progress over `bytesTotal`, from parts that each report
+ * their own bytes done, at most every {@link PROGRESS_EVERY_MS}.
+ */
+function progressReporter(
+  phase: "index" | "place",
+  bytesTotal: number,
+): (part: number, bytesDone: number) => void {
+  const done = new Map<number, number>();
+  const started = performance.now();
+  let lastReport = 0;
+  return (part, bytesDone) => {
+    done.set(part, bytesDone);
+    const now = performance.now();
+    if (now - lastReport < PROGRESS_EVERY_MS) return;
+    lastReport = now;
+    const sum = [...done.values()].reduce((total, b) => total + b, 0);
+    const seconds = Math.max((now - started) / 1000, 1e-3);
+    const mbPerSec = sum / 1048576 / seconds;
+    send({ type: "progress", phase, bytesDone: sum, bytesTotal, mbPerSec });
+  };
+}
+
+/**
+ * Opens `original` and indexes it with about `wantedShards` shards, reporting
+ * the bytes indexed to `report`. `stillCurrent` throws once another open
+ * starts.
+ */
+async function openOne(
+  original: File,
+  wantedShards: number,
+  report: (bytesDone: number) => void,
+  stillCurrent: () => void,
+): Promise<Session> {
   const mine: Session = {
     shards: [],
     workers: new Set(),
@@ -231,11 +367,11 @@ async function open(original: File): Promise<OpenedInfo> {
     searchRun: 0,
     searches: [],
     countRun: 0,
+    kept: [],
+    info: undefined as unknown as OpenedInfo,
+    stored: null,
   };
-  session = mine;
-  const stillCurrent = () => {
-    if (session !== mine) throw new SupersededError();
-  };
+  pendingSessions.add(mine);
 
   const module = await enginePromise;
   const head = new Uint8Array(await original.slice(0, 2).arrayBuffer());
@@ -254,17 +390,14 @@ async function open(original: File): Promise<OpenedInfo> {
     format,
     headerRecord,
   );
-  const wantedShards =
-    file.size < SINGLE_SHARD_BELOW_BYTES
-      ? 1
-      : Math.min(navigator.hardwareConcurrency || 4, MAX_SHARDS);
-  const slices = await planSlices(file, dataStart, wantedShards, format);
+  const shardsWanted = file.size < SINGLE_SHARD_BELOW_BYTES ? 1 : wantedShards;
+  const slices = await planSlices(file, dataStart, shardsWanted, format);
   stillCurrent();
 
   const started = performance.now();
   const averageBytes = averageRecordBytes(sample);
   const index = (todo: Slice[]) =>
-    indexSlices(mine, module, file, todo, { averageBytes, format });
+    indexSlices(mine, module, file, todo, { averageBytes, format, report });
   let done = await index(slices);
   stillCurrent();
   let repairedBoundaries = 0;
@@ -288,7 +421,8 @@ async function open(original: File): Promise<OpenedInfo> {
   mine.format = format;
   mine.header = header ?? null;
   mine.timestamp = candidates[kept.find((k) => candidates[k]?.kind === 0) ?? -1]?.name ?? null;
-  return {
+  mine.kept = kept;
+  const info: OpenedInfo = {
     name: original.name,
     size: file.size,
     compressedSize: gzipped ? original.size : undefined,
@@ -303,8 +437,220 @@ async function open(original: File): Promise<OpenedInfo> {
     kept,
     indexBytes: done.reduce((sum, d) => sum + d.indexBytes, 0),
     wasmBytes: done.reduce((sum, d) => sum + d.wasmBytes, 0),
+    files: [],
+  };
+  info.files = [fileDetails(mine, info, { kind: "merged" })];
+  mine.info = info;
+  return mine;
+}
+
+/** One file's details for the page's file list. */
+function fileDetails(file: Session, info: OpenedInfo, placement: Placement): OpenedFile {
+  return {
+    name: info.name,
+    size: info.size,
+    compressedSize: info.compressedSize,
+    format: info.format,
+    header: info.header,
+    rows: info.rows,
+    shards: info.shards,
+    repairedBoundaries: info.repairedBoundaries,
+    indexMs: info.indexMs,
+    indexBytes: info.indexBytes,
+    timestamp: file.timestamp,
+    placement,
   };
 }
+
+/** Lines' times asked of a shard at once while placing lines. */
+const TIMES_PER_REQUEST = 8 * 4096;
+
+/**
+ * Joins `files`, each open, into one list in time order. Each file's chosen
+ * fields are stored first (they include its timestamp field, when one was
+ * found), then its times are read where block summaries don't settle the
+ * order, and its columns are joined with the others' by name. Searches of
+ * the files on their own are dropped.
+ */
+async function openSet(files: Session[], stillCurrent: () => void): Promise<FileSet> {
+  const started = performance.now();
+  for (const file of files) {
+    file.searches = [];
+    file.searchRun = 0;
+    file.countRun = 0;
+  }
+  const placing = progressReporter("place", files.reduce((sum, f) => sum + f.bytes, 0));
+  const readies = await Promise.all(
+    files.map((file, i) => {
+      const stored = file.stored;
+      if (stored && file.fieldsStored === file.fieldsRun) return Promise.resolve(stored);
+      return new Promise<FieldsReady>((resolve, reject) => {
+        storeFieldsOf(file, file.kept, {
+          progress: (_, bytesDone) => placing(i, bytesDone),
+          ready: (_, ready) => resolve(ready),
+          failed: (_, message) => reject(new Error(`${file.info.name}: ${message}`)),
+        });
+      });
+    }),
+  );
+  stillCurrent();
+
+  const merger = new Merger();
+  let order: LineOrder;
+  let codes: Float64Array;
+  let timesRead: number;
+  try {
+    for (const file of files) merger.addFile(file.info.rows, await timeSummaries(file));
+    stillCurrent();
+    for (let step = merger.run(); step.length >= 2; step = merger.run()) {
+      const [f, row] = [step[0]!, step[1]!];
+      merger.giveTimes(f, row, await lineTimes(files[f]!, row));
+      stillCurrent();
+    }
+    codes = merger.placements();
+    timesRead = merger.timesGiven();
+    order = merger.finish();
+  } finally {
+    merger.free();
+  }
+
+  const { ready, columnsOf, candidates } = joinColumns(files, readies);
+  const infos = files.map((f) => f.info);
+  const total = (pick: (info: OpenedInfo) => number) => infos.reduce((sum, i) => sum + pick(i), 0);
+  const formats = new Set(infos.map((i) => i.format));
+  const info: OpenedInfo = {
+    name: `${files.length} files`,
+    size: total((i) => i.size),
+    format: formats.size === 1 ? infos[0]!.format : "text",
+    candidates,
+    sampled: total((i) => i.sampled),
+    kept: ready.kept,
+    rows: total((i) => i.rows),
+    shards: total((i) => i.shards),
+    repairedBoundaries: total((i) => i.repairedBoundaries),
+    indexMs: Math.max(...infos.map((i) => i.indexMs)),
+    indexBytes: total((i) => i.indexBytes),
+    wasmBytes: total((i) => i.wasmBytes),
+    files: files.map((f, i) => fileDetails(f, f.info, placementFrom(codes, i))),
+    placing: {
+      timesRead,
+      ms: performance.now() - started,
+      orderBytes: order.memoryBytes(),
+    },
+  };
+  return { files, order, columnsOf, info, ready };
+}
+
+/**
+ * Each shard's time summary for merging, each prefixed with its length, in
+ * file order; empty if the file has no kept timestamp field.
+ */
+async function timeSummaries(file: Session): Promise<Float64Array> {
+  const timestamp = file.timestamp;
+  if (!timestamp) return new Float64Array();
+  const replies = await Promise.all(
+    file.shards.map((shard) =>
+      call(shard, (reqId) => ({ type: "timeSummary", reqId, timestamp, header: file.header })),
+    ),
+  );
+  const parts: number[] = [];
+  for (const reply of replies) {
+    if (reply.type !== "timeSummary" || reply.values.length === 0) return new Float64Array();
+    parts.push(reply.values.length, ...reply.values);
+  }
+  return Float64Array.from(parts);
+}
+
+/** The kept times of `file`'s lines from `row`, up to the end of its shard. */
+async function lineTimes(file: Session, row: number): Promise<Float64Array> {
+  const shard = shardHolding(file, row);
+  const localFrom = row - shard.firstRow;
+  const count = Math.min(TIMES_PER_REQUEST, shard.records - localFrom);
+  const timestamp = file.timestamp ?? "";
+  const reply = await call(shard, (reqId) => ({
+    type: "rowTimes",
+    reqId,
+    timestamp,
+    header: file.header,
+    localFrom,
+    count,
+  }));
+  if (reply.type !== "rowTimes" || reply.times.length === 0) {
+    throw new Error(`${file.info.name}: the times of its lines couldn't be read; open it again.`);
+  }
+  return reply.times;
+}
+
+/** File `i`'s placement, from the merger's `[code, backward, timed]` per file. */
+function placementFrom(codes: Float64Array, i: number): Placement {
+  const [code, backward, timed] = [codes[3 * i], codes[3 * i + 1]!, codes[3 * i + 2]!];
+  if (code === 1) return { kind: "no-timestamp" };
+  if (code === 2) return { kind: "no-times" };
+  if (code === 3) return { kind: "out-of-order", backward, timed };
+  return { kind: "merged" };
+}
+
+/**
+ * The columns shown for several files: each file's time field in one column
+ * and its level field in another, named after the first file's, then every
+ * other field by name, in the order first found. Also every file's
+ * candidates by name, and for each file where its stored fields go.
+ */
+function joinColumns(
+  files: Session[],
+  readies: FieldsReady[],
+): { ready: FieldsReady; columnsOf: number[][]; candidates: Candidate[] } {
+  const candidates: Candidate[] = [];
+  const byName = new Map<string, number>();
+  for (const file of files) {
+    for (const c of file.candidates) {
+      const at = byName.get(c.name);
+      if (at === undefined) {
+        byName.set(c.name, candidates.length);
+        candidates.push({ ...c, column: -1 });
+      } else {
+        candidates[at]!.present += c.present;
+      }
+    }
+  }
+  const columns: { key: string; name: string; kind: number; missing: number }[] = [];
+  const keyOf = (field: FieldSpec) =>
+    field.kind === 0 ? "#time" : field.kind === 1 ? "#level" : field.name;
+  for (const ready of readies) {
+    for (const field of ready.fields) {
+      const key = keyOf(field);
+      const column = columns.find((c) => c.key === key);
+      if (column) column.kind = Math.max(column.kind, field.kind);
+      else columns.push({ key, name: field.name, kind: field.kind, missing: 0 });
+    }
+  }
+  // Time first, then level, then the rest as found.
+  const rank = (key: string) => (key === "#time" ? 0 : key === "#level" ? 1 : 2);
+  columns.sort((a, b) => rank(a.key) - rank(b.key));
+  const columnsOf = readies.map((ready, f) =>
+    columns.map((column) => {
+      const at = ready.fields.findIndex((field) => keyOf(field) === column.key);
+      column.missing += at < 0 ? files[f]!.info.rows : ready.fields[at]!.missing;
+      return at;
+    }),
+  );
+  const sum = (pick: (ready: FieldsReady) => number) =>
+    readies.reduce((total, r) => total + pick(r), 0);
+  return {
+    ready: {
+      kept: columns.map((c) => byName.get(c.name) ?? -1),
+      fields: columns.map((c) => ({ name: c.name, kind: c.kind, column: -1, missing: c.missing })),
+      fieldBytes: sum((r) => r.fieldBytes),
+      wasmBytes: sum((r) => r.wasmBytes),
+      fieldsMs: Math.max(...readies.map((r) => r.fieldsMs)),
+    },
+    columnsOf,
+    candidates,
+  };
+}
+
+/** Sessions still opening, so closing can stop their shards too. */
+const pendingSessions = new Set<Session>();
 
 /** Numbers each request to store fields, across files, so replies can't mix. */
 let lastFieldsRun = 0;
@@ -315,15 +661,41 @@ let lastFieldsRun = 0;
  * stored. Reports progress and the result to the page under `openId` and the
  * new run number, which it returns with `kept` in stored order: time first,
  * then level, then the rest as given. Messages stop if another file is opened
- * or another run starts. Throws if `kept` names a field that can't be kept,
- * names one twice, or holds more than eight.
+ * or another run starts. Throws if no single file is open, or `kept` names a
+ * field that can't be kept, names one twice, or holds more than eight.
  */
 function storeFields(openId: number, kept: number[]): { run: number; kept: number[] } {
   const current = session;
   if (!current?.ready) throw new Error("No file is open.");
+  return storeFieldsOf(current, kept, {
+    progress: (run, bytesDone) =>
+      send({ type: "fieldsProgress", openId, run, bytesDone, bytesTotal: current.bytes }),
+    ready: (run, ready) => send({ type: "fieldsReady", openId, run, ready }),
+    failed: (run, message) => send({ type: "fieldsFailed", openId, run, message }),
+  });
+}
+
+/** Where {@link storeFieldsOf} reports, each with the run. */
+interface FieldsHandlers {
+  progress: (run: number, bytesDone: number) => void;
+  ready: (run: number, ready: FieldsReady) => void;
+  failed: (run: number, message: string) => void;
+}
+
+/**
+ * Has every shard of `current` store the candidates at `kept`, as
+ * {@link storeFields} describes, reporting to `handlers` until the file is
+ * closed or another run starts. Returns the run and the stored order.
+ */
+function storeFieldsOf(
+  current: Session,
+  kept: number[],
+  handlers: FieldsHandlers,
+): { run: number; kept: number[] } {
   const ordered = orderKept(current.candidates, kept);
   const run = ++lastFieldsRun;
   current.fieldsRun = run;
+  current.kept = ordered;
   const fields: FieldSpec[] = ordered.map((i) => {
     const c = current.candidates[i]!;
     return { name: c.name, kind: c.kind, column: c.column };
@@ -334,7 +706,9 @@ function storeFields(openId: number, kept: number[]): { run: number; kept: numbe
   const started = performance.now();
   let lastReport = 0;
   let failed = false;
-  const stillCurrent = () => session === current && current.fieldsRun === run && !failed;
+  const generation = openGeneration;
+  const stillCurrent = () =>
+    openGeneration === generation && current.fieldsRun === run && !failed;
 
   shards.forEach((shard, i) => {
     shard.onFields = (message) => {
@@ -344,32 +718,27 @@ function storeFields(openId: number, kept: number[]): { run: number; kept: numbe
         const now = performance.now();
         if (now - lastReport < PROGRESS_EVERY_MS) return;
         lastReport = now;
-        const done = bytesDone.reduce((sum, b) => sum + b, 0);
-        send({ type: "fieldsProgress", openId, run, bytesDone: done, bytesTotal: current.bytes });
+        handlers.progress(run, bytesDone.reduce((sum, b) => sum + b, 0));
       } else if (message.type === "fieldsFailed") {
         failed = true;
-        send({ type: "fieldsFailed", openId, run, message: `Shard ${i + 1}: ${message.message}` });
+        handlers.failed(run, `Shard ${i + 1}: ${message.message}`);
       } else {
         stored[i] = message;
         if (stored.filter(Boolean).length < shards.length) return;
         current.fieldsStored = run;
-        send({
-          type: "fieldsReady",
-          openId,
-          run,
-          ready: {
-            kept: ordered,
-            fields: fields.map((field, f) => ({
-              ...field,
-              // Widening only ever raises the code (small number 2 to number 3).
-              kind: Math.max(field.kind, ...stored.map((s) => s.storedKinds[f] ?? field.kind)),
-              missing: stored.reduce((sum, s) => sum + (s.missing[f] ?? 0), 0),
-            })),
-            fieldBytes: stored.reduce((sum, s) => sum + s.fieldBytes, 0),
-            wasmBytes: stored.reduce((sum, s) => sum + s.wasmBytes, 0),
-            fieldsMs: performance.now() - started,
-          },
-        });
+        current.stored = {
+          kept: ordered,
+          fields: fields.map((field, f) => ({
+            ...field,
+            // Widening only ever raises the code (small number 2 to number 3).
+            kind: Math.max(field.kind, ...stored.map((s) => s.storedKinds[f] ?? field.kind)),
+            missing: stored.reduce((sum, s) => sum + (s.missing[f] ?? 0), 0),
+          })),
+          fieldBytes: stored.reduce((sum, s) => sum + s.fieldBytes, 0),
+          wasmBytes: stored.reduce((sum, s) => sum + s.wasmBytes, 0),
+          fieldsMs: performance.now() - started,
+        };
+        handlers.ready(run, current.stored);
       }
     };
     const request: ShardRequest = { type: "storeFields", run, fields };
@@ -545,7 +914,7 @@ async function scanToCsvRecordStart(
 }
 
 /**
- * Indexes each slice in its own shard, reporting combined progress. Resolves
+ * Indexes each slice in its own shard, reporting the bytes indexed. Resolves
  * with the shards in slice order; rejects as soon as any fails.
  */
 function indexSlices(
@@ -553,26 +922,10 @@ function indexSlices(
   module: WebAssembly.Module,
   file: File,
   slices: Slice[],
-  how: { averageBytes: number; format: Format },
+  how: { averageBytes: number; format: Format; report: (bytesDone: number) => void },
 ): Promise<IndexedShard[]> {
   const bytesDone = new Array<number>(slices.length).fill(0);
-  const bytesTotal = slices.reduce((sum, [start, end]) => sum + end - start, 0);
-  const started = performance.now();
-  let lastReport = 0;
-  const reportProgress = () => {
-    const now = performance.now();
-    if (now - lastReport < PROGRESS_EVERY_MS) return;
-    lastReport = now;
-    const done = bytesDone.reduce((sum, b) => sum + b, 0);
-    const seconds = Math.max((now - started) / 1000, 1e-3);
-    send({
-      type: "progress",
-      phase: "index",
-      bytesDone: done,
-      bytesTotal,
-      mbPerSec: done / 1048576 / seconds,
-    });
-  };
+  const reportProgress = () => how.report(bytesDone.reduce((sum, b) => sum + b, 0));
 
   return Promise.all(
     slices.map(
@@ -620,7 +973,9 @@ function indexSlices(
             } else if (
               message.type === "rows" ||
               message.type === "timeRange" ||
-              message.type === "histogram"
+              message.type === "histogram" ||
+              message.type === "timeSummary" ||
+              message.type === "rowTimes"
             ) {
               shard.pending.get(message.reqId)?.resolve(message);
               shard.pending.delete(message.reqId);
@@ -658,14 +1013,25 @@ function stopShard(target: Session, shard: ShardHandle): void {
   target.workers.delete(shard.worker);
 }
 
-/** Stops every shard and fails their waiting requests. */
-function closeSession(): void {
-  if (!session) return;
-  for (const worker of session.workers) worker.terminate();
-  for (const shard of session.shards) {
-    for (const waiting of shard.pending.values()) waiting.reject(new SupersededError());
+/**
+ * Closes whatever is open, or still opening, except the files in `keep`:
+ * stops their shards and fails their waiting requests. Work under way for
+ * an older open then finds it was superseded.
+ */
+function closeSession(keep: Set<Session> = new Set()): void {
+  openGeneration++;
+  const open = [...(fileSet?.files ?? []), ...(session ? [session] : []), ...pendingSessions];
+  for (const file of open) {
+    if (keep.has(file)) continue;
+    for (const worker of file.workers) worker.terminate();
+    for (const shard of file.shards) {
+      for (const waiting of shard.pending.values()) waiting.reject(new SupersededError());
+    }
   }
+  fileSet?.order.free();
+  pendingSessions.clear();
   session = null;
+  fileSet = null;
 }
 
 /**
@@ -674,8 +1040,55 @@ function closeSession(): void {
  * that a batch would pass the 16 MB read limit.
  */
 async function readRows(from: number, count: number): Promise<RowView[]> {
+  if (fileSet) return readSetRows(fileSet, from, count);
   const current = session;
   if (!current?.ready || current.shards.length === 0) return [];
+  return readFileRows(current, from, count);
+}
+
+/**
+ * Up to `count` lines (at most 200) of several files from place `from` in
+ * their order. In any stretch of the order a file's lines follow each other,
+ * so each file's part is one request, and the files are asked at once.
+ */
+async function readSetRows(set: FileSet, from: number, count: number): Promise<RowView[]> {
+  const wanted = Math.min(count, MAX_ROWS_PER_REQUEST, Math.max(0, set.info.rows - from));
+  const runs = set.order.runs(from, wanted);
+  const parts = new Map<number, { first: number; lines: number }>();
+  for (let k = 0; k + 2 < runs.length; k += 3) {
+    const [f, first, lines] = [runs[k]!, runs[k + 1]!, runs[k + 2]!];
+    const part = parts.get(f);
+    if (part) part.lines = first + lines - part.first;
+    else parts.set(f, { first, lines });
+  }
+  const read = new Map(
+    await Promise.all(
+      [...parts].map(
+        async ([f, { first, lines }]) =>
+          [f, await readFileRows(set.files[f]!, first, lines)] as const,
+      ),
+    ),
+  );
+  const rows: RowView[] = [];
+  const next = new Map<number, number>();
+  for (let k = 0; k + 2 < runs.length; k += 3) {
+    const [f, lines] = [runs[k]!, runs[k + 2]!];
+    const got = read.get(f) ?? [];
+    const columns = set.columnsOf[f] ?? [];
+    for (let n = 0; n < lines; n++) {
+      const at = next.get(f) ?? 0;
+      next.set(f, at + 1);
+      const row = got[at];
+      if (!row) return rows;
+      const fields = columns.map((c) => (c < 0 ? null : (row.fields[c] ?? null)));
+      rows.push({ ...row, file: f, fields });
+    }
+  }
+  return rows;
+}
+
+/** Up to `count` records (at most 200) of `current` from its row `from`. */
+async function readFileRows(current: Session, from: number, count: number): Promise<RowView[]> {
   const last = current.shards[current.shards.length - 1]!;
   const total = last.firstRow + last.records;
   const wanted = Math.min(count, MAX_ROWS_PER_REQUEST, Math.max(0, total - from));
@@ -733,6 +1146,7 @@ async function histogramOf(
   buckets: number,
   search?: number,
 ): Promise<{ histogram: HistogramView | null; unavailable?: string }> {
+  if (fileSet) return { histogram: null, unavailable: SEVERAL_FILES };
   const current = session;
   if (!current?.ready) return { histogram: null, unavailable: "No file is open." };
   const timestamp = current.timestamp;
@@ -803,6 +1217,7 @@ async function histogramOf(
  * if the search is no longer kept.
  */
 async function readMatches(run: number, from: number, count: number): Promise<RowView[]> {
+  refuseSeveral();
   const current = session;
   if (!current?.ready) return [];
   const kept = current.searches.find((s) => s.run === run);
@@ -841,6 +1256,7 @@ let lastSearchRun = 0;
  * matches. Throws if no file is open.
  */
 function search(id: number, text: string): void {
+  refuseSeveral();
   const current = session;
   if (!current?.ready) throw new Error("No file is open.");
   const check = checkSearch(
@@ -987,6 +1403,7 @@ function runOnShards(
  * longer kept.
  */
 function count(id: number, field: string, search?: number): void {
+  refuseSeveral();
   const current = session;
   if (!current?.ready) throw new Error("No file is open.");
   const running =

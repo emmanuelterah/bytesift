@@ -27,7 +27,7 @@ const FORMAT_BADGES: Record<Format, string> = {
  * appearance, and the main action. Its controls are capsules 8 px inside it,
  * so their corners follow its own.
  */
-export default function TopBar(props: { onOpen: () => void }) {
+export default function TopBar(props: { onOpen: () => void; onAdd: () => void }) {
   return (
     <div class="shrink-0 px-6 pt-3">
       <header class="glass-bar relative flex h-12 items-center gap-3 rounded-full px-2">
@@ -49,6 +49,16 @@ export default function TopBar(props: { onOpen: () => void }) {
           <AppearanceButton />
           {/* A quiet capsule: the welcome screen holds the main action, and with a
               file open the main action is searching it. */}
+          <Show when={engine.phase() === "ready"}>
+            <button
+              class="press h-8 rounded-full px-4 text-body font-medium text-ink ring-1
+                ring-hairline hover:bg-raised hover:ring-hairline-strong"
+              title="Add files to the ones open, shown together in time order"
+              onClick={() => props.onAdd()}
+            >
+              Add file
+            </button>
+          </Show>
           <button
             class="press h-8 rounded-full px-4 text-body font-medium text-ink ring-1
               ring-hairline hover:bg-raised hover:ring-hairline-strong"
@@ -67,9 +77,14 @@ export default function TopBar(props: { onOpen: () => void }) {
  * It opens the File page, where everything else about the file is.
  */
 function FileChip(props: { name: string; format: Format }) {
+  const several = () => (engine.info()?.files.length ?? 1) > 1;
   const summary = () => {
     const file = engine.info();
     if (!file) return props.name;
+    if (several()) {
+      const files = `${file.files.length} files in time order`;
+      return `${files}: ${count(file.rows)} rows, ${bytes(file.size)}`;
+    }
     const unpacked = file.compressedSize ? `, unpacked from ${bytes(file.compressedSize)}` : "";
     const format = FORMAT_NAMES[file.format];
     return `${props.name}: ${count(file.rows)} rows, ${bytes(file.size)} of ${format}${unpacked}`;
@@ -86,9 +101,11 @@ function FileChip(props: { name: string; format: Format }) {
         class="shrink-0 rounded-full bg-[var(--hover-tint)] px-2 py-0.5 text-caption font-medium
           text-ink-2 ring-1 ring-hairline"
       >
-        {FORMAT_BADGES[props.format]}
+        {several() ? `${engine.info()?.files.length ?? 0} files` : FORMAT_BADGES[props.format]}
       </span>
-      <span class="truncate text-body font-medium text-ink">{props.name}</span>
+      <span class="truncate text-body font-medium text-ink">
+        {several() ? `${engine.info()?.files[0]?.name ?? ""} and others` : props.name}
+      </span>
       <span class="hidden shrink-0 text-body text-ink-3 tabular-nums xl:inline">
         {count(engine.info()?.rows ?? 0)} lines
       </span>

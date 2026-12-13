@@ -4,6 +4,7 @@
 //! Byte offsets cross into JavaScript as `f64`, exact up to 2^53 (8 PiB).
 //! Formats are passed by name; an unknown name throws.
 
+use bytesift_core::merge::{self, BlockTimes, FileTimes, MergeFile, MergedOrder, ShardTimes, Step};
 use bytesift_core::schema::{chosen_specs, survey_sample, Candidate};
 use bytesift_core::search::histogram::{histogram, time_column, time_range, Buckets};
 use bytesift_core::search::{
@@ -647,6 +648,232 @@ impl CountResult {
             out.extend([s.count as f64, s.min, s.max, s.sum]);
         }
         out
+    }
+}
+
+/// Times for placing several files' lines in one order.
+#[wasm_bindgen]
+impl Shard {
+    /// This shard's times in the kept time field `timestamp` (with `header`
+    /// for CSV), summarised for merging: `[rows, timed, backward, first,
+    /// last]`, then `[rows, max, last]` per block, with NaN for no time.
+    /// Empty if the field isn't kept, or fields aren't stored yet.
+    #[wasm_bindgen(js_name = timeSummary)]
+    pub fn time_summary(&self, timestamp: &str, header: Option<String>) -> Vec<f64> {
+        let Some((store, column)) = self.time_store(timestamp, header) else {
+            return Vec::new();
+        };
+        let summary = merge::shard_times(store, column);
+        let time = |t: Option<i64>| t.map_or(f64::NAN, |t| t as f64);
+        let mut out = vec![
+            summary.rows as f64,
+            summary.timed as f64,
+            summary.backward as f64,
+            time(summary.first),
+            time(summary.last),
+        ];
+        for block in &summary.blocks {
+            out.extend([block.rows as f64, time(block.max), time(block.last)]);
+        }
+        out
+    }
+
+    /// The kept times of `count` lines from this shard's row `from`, NaN for
+    /// a line without one; shorter if the shard ends first, empty if the field
+    /// isn't kept.
+    #[wasm_bindgen(js_name = rowTimes)]
+    pub fn row_times(
+        &self,
+        timestamp: &str,
+        header: Option<String>,
+        from: u32,
+        count: u32,
+    ) -> Vec<f64> {
+        let Some((store, column)) = self.time_store(timestamp, header) else {
+            return Vec::new();
+        };
+        merge::row_times(store, column, from as usize, count as usize)
+            .into_iter()
+            .map(|t| t.map_or(f64::NAN, |t| t as f64))
+            .collect()
+    }
+}
+
+/// A time from JavaScript: NaN for none.
+fn time_from(t: f64) -> Option<i64> {
+    (!t.is_nan()).then_some(t as i64)
+}
+
+/// A shard's summary from [`Shard::time_summary`]'s numbers; `None` if
+/// they're malformed.
+fn shard_times_from(values: &[f64]) -> Option<ShardTimes> {
+    let (head, blocks) = values.split_at_checked(5)?;
+    if blocks.len() % 3 != 0 {
+        return None;
+    }
+    Some(ShardTimes {
+        rows: *head.first()? as usize,
+        timed: *head.get(1)? as u64,
+        backward: *head.get(2)? as u64,
+        first: time_from(*head.get(3)?),
+        last: time_from(*head.get(4)?),
+        blocks: blocks
+            .chunks_exact(3)
+            .map(|b| BlockTimes {
+                rows: b[0] as usize,
+                max: time_from(b[1]),
+                last: time_from(b[2]),
+            })
+            .collect(),
+    })
+}
+
+/// Places several files' lines in one order by time, in the coordinator.
+/// Give every file with [`addFile`](Self::add_file), then call
+/// [`run`](Self::run) and give the times it asks for until it's done.
+#[wasm_bindgen]
+pub struct Merger {
+    files: Vec<MergeFile>,
+    merger: Option<merge::Merger>,
+}
+
+#[wasm_bindgen]
+impl Merger {
+    /// A merger with no files yet.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Merger {
+        Merger {
+            files: Vec::new(),
+            merger: None,
+        }
+    }
+
+    /// Adds a file of `rows` lines, with its shards' time summaries in file
+    /// order, each as [`Shard::time_summary`] gave it and prefixed with its
+    /// length. Empty `shards` means it has no kept timestamp field. Throws if
+    /// a summary is malformed, or merging has started.
+    #[wasm_bindgen(js_name = addFile)]
+    pub fn add_file(&mut self, rows: f64, shards: &[f64]) -> Result<(), JsError> {
+        if self.merger.is_some() {
+            return Err(JsError::new(
+                "files can't be added once merging has started",
+            ));
+        }
+        let mut summaries = Vec::new();
+        let mut rest = shards;
+        while let Some((&len, tail)) = rest.split_first() {
+            let (one, after) = tail
+                .split_at_checked(len as usize)
+                .ok_or_else(|| JsError::new("a shard's time summary is cut short"))?;
+            summaries.push(
+                shard_times_from(one)
+                    .ok_or_else(|| JsError::new("a shard's time summary is malformed"))?,
+            );
+            rest = after;
+        }
+        self.files.push(MergeFile {
+            rows: rows as usize,
+            times: (!summaries.is_empty()).then(|| FileTimes::from_shards(&summaries)),
+        });
+        Ok(())
+    }
+
+    /// Places lines until one's time is needed: returns `[file, row]` to ask
+    /// for that file's times from that row, or `[]` when every line is placed.
+    pub fn run(&mut self) -> Vec<f64> {
+        let files = std::mem::take(&mut self.files);
+        let merger = self.merger.get_or_insert_with(|| merge::Merger::new(files));
+        match merger.run() {
+            Step::Need { file, row } => vec![file as f64, row as f64],
+            Step::Done => Vec::new(),
+        }
+    }
+
+    /// Gives the times (NaN for none) of file `file`'s lines from `row`.
+    #[wasm_bindgen(js_name = giveTimes)]
+    pub fn give_times(&mut self, file: u32, row: f64, times: &[f64]) {
+        if let Some(merger) = &mut self.merger {
+            let times = times.iter().map(|&t| time_from(t)).collect();
+            merger.give_times(file as usize, row as usize, times);
+        }
+    }
+
+    /// Per file, `[placement, backward, timed]`: placement 0 merged, 1 no
+    /// timestamp field, 2 no times, 3 out of order (with the counts).
+    pub fn placements(&self) -> Vec<f64> {
+        let Some(merger) = &self.merger else {
+            return Vec::new();
+        };
+        merger
+            .placements()
+            .iter()
+            .flat_map(|p| match p {
+                merge::Placement::Merged => [0.0, 0.0, 0.0],
+                merge::Placement::NoTimestamp => [1.0, 0.0, 0.0],
+                merge::Placement::NoTimes => [2.0, 0.0, 0.0],
+                merge::Placement::OutOfOrder { backward, timed } => {
+                    [3.0, *backward as f64, *timed as f64]
+                }
+            })
+            .collect()
+    }
+
+    /// Lines whose times were given.
+    #[wasm_bindgen(js_name = timesGiven)]
+    pub fn times_given(&self) -> f64 {
+        self.merger.as_ref().map_or(0.0, |m| m.times_given() as f64)
+    }
+
+    /// The finished order. Throws unless [`run`](Self::run) returned `[]`.
+    pub fn finish(&mut self) -> Result<LineOrder, JsError> {
+        let merger = self
+            .merger
+            .take()
+            .ok_or_else(|| JsError::new("merging hasn't started"))?;
+        Ok(LineOrder {
+            order: merger.finish(),
+        })
+    }
+}
+
+impl Default for Merger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Several files' lines in one order: which file's line is at each place.
+#[wasm_bindgen]
+pub struct LineOrder {
+    order: MergedOrder,
+}
+
+#[wasm_bindgen]
+impl LineOrder {
+    /// Lines in the order.
+    pub fn len(&self) -> f64 {
+        self.order.len() as f64
+    }
+
+    /// Whether the order is empty.
+    #[wasm_bindgen(js_name = isEmpty)]
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    /// The `count` lines from place `from`, as `[file, first row, lines, …]`.
+    pub fn runs(&self, from: f64, count: f64) -> Vec<f64> {
+        self.order
+            .runs(from as usize, count as usize)
+            .into_iter()
+            .flat_map(|(f, r, n)| [f as f64, r as f64, n as f64])
+            .collect()
+    }
+
+    /// Bytes the order takes in memory.
+    #[wasm_bindgen(js_name = memoryBytes)]
+    pub fn memory_bytes(&self) -> f64 {
+        self.order.memory_bytes() as f64
     }
 }
 

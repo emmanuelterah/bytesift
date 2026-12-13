@@ -17,7 +17,7 @@ import type {
 } from "./protocol/messages";
 
 /** What the app is doing. */
-export type Phase = "idle" | "decompress" | "index" | "ready" | "error";
+export type Phase = "idle" | "decompress" | "index" | "place" | "ready" | "error";
 
 /**
  * Where the open file's kept fields are; they fill in after it opens, and again
@@ -295,10 +295,11 @@ function send<T>(request: Request, id = nextId++): Promise<T> {
 }
 
 /**
- * Opens `file`, replacing any open one, and updates the signals as it goes. If
- * another file is opened first, this one's result is discarded.
+ * Opens `files`, replacing whatever is open, or with `add`, adding them to
+ * the files open. Several files show as one list in time order. Progress,
+ * the result and any failure arrive in the engine's signals.
  */
-export async function openFile(file: File): Promise<void> {
+export async function openFiles(files: File[], add = false): Promise<void> {
   const id = nextId++;
   latestOpenId = id;
   setError(null);
@@ -311,12 +312,13 @@ export async function openFile(file: File): Promise<void> {
   setShown(null);
   forgetCount();
   setPhase("index");
-  setProgress({ bytesDone: 0, bytesTotal: file.size, mbPerSec: 0 });
+  const size = files.reduce((sum, f) => sum + f.size, 0);
+  setProgress({ bytesDone: 0, bytesTotal: size, mbPerSec: 0 });
   // Keep unpacked copies when space runs low. Only the page can ask; a refusal
   // changes nothing.
   navigator.storage?.persist?.().catch(() => undefined);
   try {
-    const opened = await send<OpenedInfo>({ type: "open", file }, id);
+    const opened = await send<OpenedInfo>({ type: "open", files, add }, id);
     if (id !== latestOpenId) return;
     setInfo(opened);
     // Progress messages may already have arrived; only start the count if not.

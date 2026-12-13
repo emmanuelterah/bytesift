@@ -1,5 +1,6 @@
 import { createSignal, Match, Switch } from "solid-js";
-import { engine, openFile } from "./engine";
+import { engine, openFiles } from "./engine";
+import { MAX_FILES } from "./protocol/messages";
 import { bytes } from "./ui/format";
 import { Logomark } from "./ui/icons";
 import FilePage from "./ui/FilePage";
@@ -14,25 +15,30 @@ import TopBar from "./ui/TopBar";
 const ACCEPTED_TYPES = ".jsonl,.ndjson,.json,.log,.txt,.csv,.gz,.logfmt";
 
 /**
- * The whole app: the top bar, then one of four states. A file can be dropped
- * anywhere on the page.
+ * The whole app: the top bar, then one of four states. Files can be dropped
+ * anywhere on the page; several open as one list in time order.
  */
 export default function App() {
   const [dragging, setDragging] = createSignal(false);
   const [openingName, setOpeningName] = createSignal("");
   let picker!: HTMLInputElement;
+  let adder!: HTMLInputElement;
 
-  const open = (file: File) => {
-    setOpeningName(file.name);
-    void openFile(file);
+  /** Opens `files` in place of what's open, or with `add`, alongside it. */
+  const open = (list: FileList | null | undefined, add = false) => {
+    const files = Array.from(list ?? []).slice(0, MAX_FILES);
+    if (files.length === 0) return;
+    const count = files.length + (add ? (engine.info()?.files.length ?? 0) : 0);
+    setOpeningName(count === 1 ? files[0]!.name : `${count} files`);
+    void openFiles(files, add);
   };
   const choose = () => picker.click();
+  const chooseMore = () => adder.click();
 
   const onDrop = (event: DragEvent) => {
     event.preventDefault();
     setDragging(false);
-    const file = event.dataTransfer?.files?.[0];
-    if (file) open(file);
+    open(event.dataTransfer?.files);
   };
 
   return (
@@ -48,16 +54,27 @@ export default function App() {
       }}
       onDrop={onDrop}
     >
-      <TopBar onOpen={choose} />
+      <TopBar onOpen={choose} onAdd={chooseMore} />
       <DropTarget shown={dragging()} />
       <input
         ref={picker}
         type="file"
         class="hidden"
         accept={ACCEPTED_TYPES}
+        multiple
         onChange={(event) => {
-          const file = event.currentTarget.files?.[0];
-          if (file) open(file);
+          open(event.currentTarget.files);
+          event.currentTarget.value = "";
+        }}
+      />
+      <input
+        ref={adder}
+        type="file"
+        class="hidden"
+        accept={ACCEPTED_TYPES}
+        multiple
+        onChange={(event) => {
+          open(event.currentTarget.files, true);
           event.currentTarget.value = "";
         }}
       />
@@ -66,7 +83,13 @@ export default function App() {
           <Match when={engine.phase() === "ready"}>
             <Workspace />
           </Match>
-          <Match when={engine.phase() === "decompress" || engine.phase() === "index"}>
+          <Match
+            when={
+              engine.phase() === "decompress" ||
+              engine.phase() === "index" ||
+              engine.phase() === "place"
+            }
+          >
             <Opening name={openingName()} />
           </Match>
           <Match when={engine.phase() === "error"}>
@@ -142,7 +165,7 @@ function Welcome(props: { onOpen: () => void }) {
           >
             Open log file
           </button>
-          <span class="text-body text-ink-3">or drop it anywhere</span>
+          <span class="text-body text-ink-3">or drop one or more anywhere</span>
         </div>
       </div>
     </div>
@@ -169,7 +192,10 @@ function DropTarget(props: { shown: boolean }) {
   );
 }
 
-/** Progress while a file is unpacked and indexed. */
+/**
+ * Progress while files are unpacked and indexed, and with several, while
+ * their times are read to place their lines in order.
+ */
 function Opening(props: { name: string }) {
   const share = () => {
     const p = engine.progress();
@@ -181,9 +207,9 @@ function Opening(props: { name: string }) {
     const done = bytes(p.bytesDone);
     const of = p.bytesTotal ? ` of ${bytes(p.bytesTotal)}` : "";
     const speed = p.mbPerSec > 0 ? ` at ${p.mbPerSec.toFixed(0)} MB/s` : "";
-    return unpacking
-      ? `Unpacking into this browser's storage: ${done}${speed}`
-      : `Indexing ${done}${of}${speed}`;
+    if (unpacking) return `Unpacking into this browser's storage: ${done}${speed}`;
+    if (engine.phase() === "place") return `Reading times to put the lines in order: ${done}${of}`;
+    return `Indexing ${done}${of}${speed}`;
   };
   return (
     <div

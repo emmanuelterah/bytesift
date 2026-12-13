@@ -61,6 +61,15 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
     } else if (request.type === "timeRange") {
       const range = state!.index.timeRange(request.timestamp, request.header ?? undefined);
       send({ type: "timeRange", reqId: request.reqId, range: Array.from(range) });
+    } else if (request.type === "timeSummary") {
+      const values = state!.index.timeSummary(request.timestamp, request.header ?? undefined);
+      send({ type: "timeSummary", reqId: request.reqId, values: Array.from(values) });
+    } else if (request.type === "rowTimes") {
+      const { timestamp, header, localFrom, count } = request;
+      const times = state!.index.rowTimes(timestamp, header ?? undefined, localFrom, count);
+      postMessage({ type: "rowTimes", reqId: request.reqId, times } satisfies ShardEvent, [
+        times.buffer,
+      ]);
     } else if (request.type === "histogram") {
       const { timestamp, header, search, start, width, count } = request;
       const values = state!.index.histogram(

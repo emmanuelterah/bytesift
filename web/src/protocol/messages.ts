@@ -19,8 +19,10 @@ export interface ShardRow {
 
 /** One record, ready to display. */
 export interface RowView extends ShardRow {
-  /** In the whole file, from 0. */
+  /** In its file, from 0. */
   row: number;
+  /** With several files open, the file's place in {@link OpenedInfo.files}. */
+  file?: number;
 }
 
 /** How a kept field is stored; the order matches the engine's codes 0 to 4. */
@@ -55,6 +57,8 @@ export const ROW_TEXT_LIMIT = 16 * 1024;
 export const MAX_ROWS_PER_REQUEST = 200;
 /** Finished searches the coordinator and shards keep, for reuse and narrowing. */
 export const KEPT_SEARCHES = 8;
+/** The most files open at once. */
+export const MAX_FILES = 16;
 /** The most values a count shows; the rest are added up as other. */
 export const SHOWN_VALUES = 20;
 
@@ -62,7 +66,12 @@ export const SHOWN_VALUES = 20;
 
 /** The reply carries the same `id`. */
 export type UiRequest =
-  | { id: number; type: "open"; file: File }
+  /**
+   * Opens `files` (at most {@link MAX_FILES}), replacing whatever is open, or
+   * with `add`, adding them to the files open. Several files are shown as one
+   * list in time order.
+   */
+  | { id: number; type: "open"; files: File[]; add?: boolean }
   /**
    * Rows from position `from`: of the whole file, or with `search`, a
    * finished search's run, of its matches.
@@ -94,6 +103,42 @@ export type UiRequest =
 // ---------- coordinator -> page ----------
 
 /** Facts about an opened file. */
+/** Where a file's lines go among several files'. */
+export type Placement =
+  | { kind: "merged" }
+  /** After the merged files: no timestamp field was found and kept. */
+  | { kind: "no-timestamp" }
+  /** After the merged files: no line's time could be read. */
+  | { kind: "no-times" }
+  /** After the merged files: more than 1 in 100 timed lines go back in time. */
+  | { kind: "out-of-order"; backward: number; timed: number };
+
+/** One of several open files. */
+export interface OpenedFile {
+  name: string;
+  /** Bytes indexed: the unpacked size for gzip files. */
+  size: number;
+  /** Only for gzip files. */
+  compressedSize?: number;
+  format: Format;
+  /** Only for CSV. */
+  header?: string;
+  rows: number;
+  shards: number;
+  repairedBoundaries: number;
+  indexMs: number;
+  indexBytes: number;
+  /** The field its lines are placed by, if one was found. */
+  timestamp: string | null;
+  placement: Placement;
+}
+
+/**
+ * What's open: one file, or several shown as one. With several, the fields
+ * describe them together: `name` says how many, `rows` and the costs are
+ * totals, `candidates` are every file's fields by name, and `kept` the
+ * columns shown; `files` has each file's own details.
+ */
 export interface OpenedInfo {
   name: string;
   /** Bytes indexed: the unpacked size for gzip files. */
@@ -121,6 +166,16 @@ export interface OpenedInfo {
   indexBytes: number;
   /** All shards' engine instances, before fields are stored. */
   wasmBytes: number;
+  /** Each file, in the order opened; one entry for a single file. */
+  files: OpenedFile[];
+  /** With several files: what placing their lines in time order cost. */
+  placing?: {
+    /** Lines whose times were read to place them; the rest went by block. */
+    timesRead: number;
+    ms: number;
+    /** Memory the order takes: about a byte a line. */
+    orderBytes: number;
+  };
 }
 
 /** The kept fields, once every shard has stored them. */
@@ -217,7 +272,8 @@ export interface FieldCounts {
 export type UiEvent =
   | {
       type: "progress";
-      phase: "decompress" | "index";
+      /** `place`: reading several files' times, to put their lines in order. */
+      phase: "decompress" | "index" | "place";
       bytesDone: number;
       /** 0 while unpacking, as the final size isn't known yet. */
       bytesTotal: number;
@@ -306,6 +362,17 @@ export type ShardRequest =
     }
   /** The kept timestamp field's first and last time. */
   | { type: "timeRange"; reqId: number; timestamp: string; header: string | null }
+  /** The kept times summarised for merging (see the engine's `timeSummary`). */
+  | { type: "timeSummary"; reqId: number; timestamp: string; header: string | null }
+  /** The kept times of `count` lines from `localFrom`, NaN for none. */
+  | {
+      type: "rowTimes";
+      reqId: number;
+      timestamp: string;
+      header: string | null;
+      localFrom: number;
+      count: number;
+    }
   /** Rows, or a finished search's matches, counted in `count` buckets of `width` ms. */
   | {
       type: "histogram";
@@ -354,6 +421,9 @@ export type ShardEvent =
   | { type: "rows"; reqId: number; rows: ShardRow[]; localRows: number[] }
   /** `[first, last]` in milliseconds, or empty if there are no kept times. */
   | { type: "timeRange"; reqId: number; range: number[] }
+  /** Empty if the timestamp field isn't kept. */
+  | { type: "timeSummary"; reqId: number; values: number[] }
+  | { type: "rowTimes"; reqId: number; times: Float64Array }
   /** The counts, then the error counts, then the rows with no time. */
   | { type: "histogram"; reqId: number; values: number[] }
   | { type: "searchProgress"; shard: number; run: number; bytesDone: number; bytesTotal: number }
