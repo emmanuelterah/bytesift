@@ -11,7 +11,8 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -b",
-    "check-baseline": "node scripts/check-baseline.mjs"
+    "check-baseline": "node scripts/check-baseline.mjs",
+    "check-browsers": "node scripts/check-browsers.mjs"
   },
   "dependencies": {
     "solid-js": "^1.9.0"
@@ -19,6 +20,7 @@
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.0",
     "@types/node": "^22.0.0",
+    "playwright-core": "1.63.0",
     "tailwindcss": "^4.1.0",
     "typescript": "~5.8.0",
     "vite": "^7.0.0",

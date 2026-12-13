@@ -11,5 +11,10 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["vite.config.ts", "scripts/check-baseline.ts", "src/baseline/*.ts"]
+  "include": [
+    "vite.config.ts",
+    "scripts/check-baseline.ts",
+    "scripts/check-browsers.ts",
+    "src/baseline/*.ts"
+  ]
 }
