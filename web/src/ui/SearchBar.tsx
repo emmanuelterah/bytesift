@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import { severalFiles } from "./files";
 import { engine, runSearch } from "../engine";
 import { STORED_KINDS, type SearchResult } from "../protocol/messages";
+import { severalFiles } from "./files";
 import { bytes, count } from "./format";
 import { SearchIcon } from "./icons";
 import { page, showPage } from "./pages";
@@ -348,11 +348,7 @@ function SearchStatus(props: { cleared: boolean; onRestore: () => void }) {
           case "mistake":
             return <span class="text-error">{s.message}</span>;
           case "failed":
-            return (
-              <span class="text-error">
-                {severalFiles() ? s.message : `The search stopped: ${s.message}`}
-              </span>
-            );
+            return <span class="text-error">The search stopped: {s.message}</span>;
           case "running": {
             const share = s.bytesTotal > 0 ? Math.floor((s.bytesDone / s.bytesTotal) * 100) : 0;
             return <span class="text-ink-2">Searching, {share}% read</span>;
@@ -387,10 +383,10 @@ function Found(props: { result: SearchResult }) {
         </span>
         <Show
           when={r().checked > 0}
-          fallback="Answered entirely from memory, without reading the file."
+          fallback={`Answered entirely from memory, without reading ${theFiles()}.`}
         >
-          {count(r().certain)} settled from memory; {count(r().checked)} records read from the
-          file and checked ({bytes(r().bytesRead)}).
+          {count(r().certain)} settled from memory; {count(r().checked)} records read from{" "}
+          {theFiles()} and checked ({bytes(r().bytesRead)}).
         </Show>
         <Show when={r().narrowed !== undefined}>
           {" Only the previous search's matches were checked."}
@@ -404,4 +400,9 @@ function Found(props: { result: SearchResult }) {
 function duration(ms: number): string {
   if (ms < 1000) return `${Math.max(1, Math.round(ms))} ms`;
   return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+}
+
+/** "the file", or with several open, "the files". */
+function theFiles(): string {
+  return severalFiles() ? "the files" : "the file";
 }
