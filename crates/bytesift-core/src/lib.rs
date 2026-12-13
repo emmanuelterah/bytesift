@@ -15,6 +15,7 @@ pub mod logfmt;
 pub mod merge;
 pub mod pages;
 pub mod query;
+pub mod saved;
 pub mod schema;
 pub mod search;
 pub mod time;
@@ -31,5 +32,6 @@ pub use index::{
 };
 pub use level::Level;
 pub use query::{Query, QueryError};
+pub use saved::{restore_shard, save_shard, SavedError, SAVED_VERSION};
 pub use schema::{choose_fields, chosen_specs, FieldSpec, StoredKind};
 pub use time::{format_timestamp, parse_timestamp};

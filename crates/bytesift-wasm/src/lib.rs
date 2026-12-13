@@ -106,6 +106,42 @@ impl Shard {
         })
     }
 
+    /// A shard saved by [`save`](Self::save), for a file in `format`, ready
+    /// at once with its index and stored fields. Throws if the bytes are
+    /// damaged or from another version of bytesift.
+    pub fn restore(bytes: &[u8], format: &str) -> Result<Shard, JsError> {
+        let format_parsed = Format::parse(format)
+            .ok_or_else(|| JsError::new(&format!("unknown log format: {format}")))?;
+        let (index, store) =
+            core::restore_shard(bytes).map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(Shard {
+            start: index.start,
+            format: format_parsed,
+            rule: RecordRule::for_format(format_parsed),
+            indexer: None,
+            index: Some(index),
+            fields_done: store.is_some(),
+            store,
+            filler: None,
+            active: None,
+            finished: Vec::new(),
+            streaming: None,
+        })
+    }
+
+    /// The index and stored fields as bytes, for [`restore`](Self::restore).
+    /// Throws until indexing, and storing any kept fields, is finished.
+    pub fn save(&self) -> Result<Vec<u8>, JsError> {
+        let index = self
+            .index
+            .as_ref()
+            .ok_or_else(|| JsError::new("this shard is still being indexed"))?;
+        if self.store.is_some() && !self.fields_done {
+            return Err(JsError::new("this shard's fields are still being stored"));
+        }
+        Ok(core::save_shard(index, self.store.as_ref()))
+    }
+
     /// Indexes the next chunk. Throws once finished.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), JsError> {
         self.indexer
@@ -1231,6 +1267,12 @@ pub fn next_record_start(buf: &[u8], in_quote: bool, format: &str) -> Result<f64
 #[wasm_bindgen(js_name = csvHeaderEnd)]
 pub fn csv_header_end(buf: &[u8], at_end: bool) -> f64 {
     csv::header_end(buf, at_end).map_or(-1.0, |p| p as f64)
+}
+
+/// The layout version of saved shards; saves of another version aren't used.
+#[wasm_bindgen(js_name = savedVersion)]
+pub fn saved_version() -> u32 {
+    core::SAVED_VERSION
 }
 
 /// `core::sniff`, as a format name.

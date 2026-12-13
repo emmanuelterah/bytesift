@@ -12,6 +12,7 @@ use crate::fields::{record_fields, Key, Value};
 use crate::format::Format;
 use crate::level::Level;
 use crate::pages::{Bits, Pages};
+use crate::saved::{Reader, SavedError, Writer};
 use crate::schema::{FieldSpec, StoredKind, MAX_STORED_FIELDS};
 use std::collections::HashMap;
 
@@ -368,6 +369,270 @@ impl ColumnStore {
             + self.blocks.len() * self.columns.len() * core::mem::size_of::<Option<(f64, f64)>>();
         columns + summaries
     }
+}
+
+impl ColumnStore {
+    /// Writes the whole store, for [`crate::saved`].
+    pub(crate) fn save(&self, w: &mut Writer) {
+        w.format(self.format);
+        w.len(self.columns.len());
+        for c in &self.columns {
+            w.bytes(c.spec.name.as_bytes());
+            w.u64(c.spec.column.map_or(u64::MAX, |n| n as u64));
+            w.u8(c.spec.kind as u8);
+        }
+        w.len(self.rows);
+        for c in &self.columns {
+            save_data(w, &c.data);
+            w.len(c.missing.len());
+            w.len(c.missing.words().count());
+            c.missing.words().for_each(|word| w.u64(word));
+            for n in [
+                c.stats.missing,
+                c.stats.out_of_range,
+                c.stats.distinct,
+                c.stats.overflowed,
+            ] {
+                w.len(n);
+            }
+        }
+        w.len(self.blocks.len());
+        for b in &self.blocks {
+            save_pair(w, None, b.time);
+            w.u8(b.levels);
+            for range in &b.ranges {
+                save_pair(w, *range, None);
+            }
+            w.u8(b.unstored);
+            w.u8(b.inexact);
+        }
+    }
+
+    /// Reads what [`save`](Self::save) wrote, checking that every column
+    /// holds one value per row and every summary one range per column.
+    pub(crate) fn restore(r: &mut Reader<'_>) -> Result<Self, SavedError> {
+        let format = r.format()?;
+        let n = r.len(10)?;
+        if n > MAX_STORED_FIELDS {
+            return Err(SavedError::Damaged);
+        }
+        let mut specs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let name = String::from_utf8(r.bytes()?.to_vec()).map_err(|_| SavedError::Damaged)?;
+            let column = r.u64()?;
+            let column = (column != u64::MAX)
+                .then(|| usize::try_from(column).map_err(|_| SavedError::Damaged))
+                .transpose()?;
+            let kind = StoredKind::from_u8(r.u8()?).ok_or(SavedError::Damaged)?;
+            specs.push(FieldSpec { name, column, kind });
+        }
+        let mut store = ColumnStore::new(&specs, format);
+        let rows = r.len(0)?;
+        for c in &mut store.columns {
+            c.data = restore_data(r, c.spec.kind, rows)?;
+            let bits = r.count()?;
+            let words = r.len(8)?;
+            let mut read = Vec::with_capacity(words);
+            for _ in 0..words {
+                read.push(r.u64()?);
+            }
+            c.missing = Bits::from_words(read, bits).ok_or(SavedError::Damaged)?;
+            if bits != rows {
+                return Err(SavedError::Damaged);
+            }
+            c.stats = ColumnStats {
+                missing: r.count()?,
+                out_of_range: r.count()?,
+                distinct: r.count()?,
+                overflowed: r.count()?,
+            };
+        }
+        let blocks = r.len(4)?;
+        if blocks != rows.div_ceil(BLOCK_RECORDS) {
+            return Err(SavedError::Damaged);
+        }
+        store.blocks.reserve_exact(blocks);
+        for _ in 0..blocks {
+            let time = restore_pair(r)?;
+            let levels = r.u8()?;
+            let mut ranges = Vec::with_capacity(n);
+            for _ in 0..n {
+                ranges.push(restore_pair(r)?.map(|(lo, hi, _)| (lo, hi)));
+            }
+            store.blocks.push(BlockSummary {
+                time: time.map(|(_, _, exact)| exact),
+                levels,
+                ranges,
+                unstored: r.u8()?,
+                inexact: r.u8()?,
+            });
+        }
+        store.rows = rows;
+        Ok(store)
+    }
+}
+
+/// Writes an optional pair of numbers; a time pair is written as whole
+/// milliseconds, passed as `exact`, so none is lost to a float.
+fn save_pair(w: &mut Writer, pair: Option<(f64, f64)>, exact: Option<(i64, i64)>) {
+    match (pair, exact) {
+        (_, Some((lo, hi))) => {
+            w.u8(2);
+            w.i64(lo);
+            w.i64(hi);
+        }
+        (Some((lo, hi)), None) => {
+            w.u8(1);
+            w.f64(lo);
+            w.f64(hi);
+        }
+        (None, None) => w.u8(0),
+    }
+}
+
+/// Reads a pair [`save_pair`] wrote, as floats and, for a time pair, exactly.
+#[allow(clippy::type_complexity)]
+fn restore_pair(r: &mut Reader<'_>) -> Result<Option<(f64, f64, (i64, i64))>, SavedError> {
+    Ok(match r.u8()? {
+        0 => None,
+        1 => {
+            let (lo, hi) = (r.f64()?, r.f64()?);
+            Some((lo, hi, (0, 0)))
+        }
+        2 => {
+            let (lo, hi) = (r.i64()?, r.i64()?);
+            Some((lo as f64, hi as f64, (lo, hi)))
+        }
+        _ => return Err(SavedError::Damaged),
+    })
+}
+
+/// Writes one column's values.
+fn save_data(w: &mut Writer, data: &Data) {
+    match data {
+        Data::Time {
+            block_base,
+            offsets,
+        } => {
+            w.len(block_base.len());
+            for base in block_base {
+                match base {
+                    Some(t) => {
+                        w.u8(1);
+                        w.i64(*t);
+                    }
+                    None => w.u8(0),
+                }
+            }
+            offsets.iter().for_each(|n| w.i32(n));
+        }
+        Data::Level { levels, spellings } => {
+            levels.iter().for_each(|n| w.u8(n));
+            for spelling in spellings.iter() {
+                match spelling {
+                    Spelling::Unseen => w.u8(0),
+                    Spelling::One(text) => {
+                        w.u8(1);
+                        w.bytes(text);
+                    }
+                    Spelling::Several => w.u8(2),
+                }
+            }
+        }
+        Data::SmallInt(p) => p.iter().for_each(|n| w.u16(n)),
+        Data::Number(p) => p.iter().for_each(|n| w.f32(n)),
+        Data::Category { codes, lookup, .. } => {
+            codes.iter().for_each(|n| w.u16(n));
+            // By code, so each value's code comes back the same.
+            let mut by_code: Vec<(&[u8], u16)> =
+                lookup.iter().map(|(k, &c)| (k.as_ref(), c)).collect();
+            by_code.sort_unstable_by_key(|&(_, c)| c);
+            w.len(by_code.len());
+            for (text, _) in by_code {
+                w.bytes(text);
+            }
+        }
+    }
+}
+
+/// Reads `rows` values of a column of `kind`, as [`save_data`] wrote them.
+fn restore_data(r: &mut Reader<'_>, kind: StoredKind, rows: usize) -> Result<Data, SavedError> {
+    fn pages<T: Copy + Default>(
+        r: &mut Reader<'_>,
+        rows: usize,
+        size: usize,
+        mut read: impl FnMut(&mut Reader<'_>) -> Result<T, SavedError>,
+    ) -> Result<Pages<T>, SavedError> {
+        if rows.checked_mul(size).is_none() {
+            return Err(SavedError::Damaged);
+        }
+        let mut out = Pages::new();
+        for _ in 0..rows {
+            out.push(read(r)?);
+        }
+        Ok(out)
+    }
+    Ok(match kind {
+        StoredKind::Time => {
+            let n = r.len(1)?;
+            if n != rows.div_ceil(BLOCK_RECORDS) {
+                return Err(SavedError::Damaged);
+            }
+            let mut block_base = Vec::with_capacity(n);
+            for _ in 0..n {
+                block_base.push(match r.u8()? {
+                    0 => None,
+                    1 => Some(r.i64()?),
+                    _ => return Err(SavedError::Damaged),
+                });
+            }
+            let offsets = pages(r, rows, 4, |r| r.i32())?;
+            Data::Time {
+                block_base,
+                offsets,
+            }
+        }
+        StoredKind::Level => {
+            let levels = pages(r, rows, 1, |r| r.u8())?;
+            let mut spellings: Box<[Spelling; 7]> = Box::default();
+            for spelling in spellings.iter_mut() {
+                *spelling = match r.u8()? {
+                    0 => Spelling::Unseen,
+                    1 => Spelling::One(r.bytes()?.into()),
+                    2 => Spelling::Several,
+                    _ => return Err(SavedError::Damaged),
+                };
+            }
+            Data::Level { levels, spellings }
+        }
+        StoredKind::SmallInt => Data::SmallInt(pages(r, rows, 2, |r| r.u16())?),
+        StoredKind::Number => Data::Number(pages(r, rows, 4, |r| r.f32())?),
+        StoredKind::Category => {
+            let codes = pages(r, rows, 2, |r| r.u16())?;
+            let n = r.len(8)?;
+            if n > usize::from(u16::MAX) + 1 {
+                return Err(SavedError::Damaged);
+            }
+            let mut lookup = HashMap::with_capacity(n);
+            let mut values = Vec::with_capacity(n);
+            for code in 0..n {
+                let text = r.bytes()?;
+                values.push(String::from_utf8_lossy(text).into());
+                lookup.insert(
+                    text.into(),
+                    u16::try_from(code).map_err(|_| SavedError::Damaged)?,
+                );
+            }
+            if codes.iter().any(|c| usize::from(c) >= n.max(1)) {
+                return Err(SavedError::Damaged);
+            }
+            Data::Category {
+                codes,
+                lookup,
+                values,
+            }
+        }
+    })
 }
 
 impl Column {

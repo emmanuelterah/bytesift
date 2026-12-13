@@ -140,6 +140,40 @@ impl Bits {
     pub fn heap_bytes(&self) -> usize {
         self.words.heap_bytes()
     }
+
+    /// Bits pushed.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Nothing pushed yet.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The words holding every bit, in order, for saving.
+    pub fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.words.iter()
+    }
+
+    /// `len` bits from the words [`words`](Self::words) gave, bits past `len`
+    /// cleared; `None` if there are too few or too many words.
+    pub fn from_words(words: impl IntoIterator<Item = u64>, len: usize) -> Option<Self> {
+        let mut out = Self::default();
+        for word in words {
+            out.words.push(word);
+        }
+        if out.words.len() != len.div_ceil(64) {
+            return None;
+        }
+        if len % 64 != 0 {
+            let last = out.words.len() - 1;
+            let w = out.words.get(last).unwrap_or(0);
+            out.words.set(last, w & ((1u64 << (len % 64)) - 1));
+        }
+        out.len = len;
+        Some(out)
+    }
 }
 
 #[cfg(test)]
