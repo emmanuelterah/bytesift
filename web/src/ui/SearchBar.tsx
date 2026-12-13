@@ -1,4 +1,5 @@
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { severalFiles } from "./files";
 import { engine, runSearch } from "../engine";
 import { STORED_KINDS, type SearchResult } from "../protocol/messages";
 import { bytes, count } from "./format";
@@ -347,7 +348,11 @@ function SearchStatus(props: { cleared: boolean; onRestore: () => void }) {
           case "mistake":
             return <span class="text-error">{s.message}</span>;
           case "failed":
-            return <span class="text-error">The search stopped: {s.message}</span>;
+            return (
+              <span class="text-error">
+                {severalFiles() ? s.message : `The search stopped: ${s.message}`}
+              </span>
+            );
           case "running": {
             const share = s.bytesTotal > 0 ? Math.floor((s.bytesDone / s.bytesTotal) * 100) : 0;
             return <span class="text-ink-2">Searching, {share}% read</span>;

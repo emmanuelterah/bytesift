@@ -17,6 +17,7 @@ import FieldPicker from "./FieldPicker";
 import { count, oneLine } from "./format";
 import { levelClass, levelWord } from "./levels";
 import CountsPanel from "./CountsPanel";
+import { fileColour, fileName, severalFiles } from "./files";
 import { closeCounts, counted, showCounts } from "./counting";
 import { asWritten } from "./searchTokens";
 import RecordDetail from "./RecordDetail";
@@ -332,7 +333,8 @@ export default function LogGrid() {
     const level = levelAt() >= 0 ? levelWord(view.fields[levelAt()]).name : "";
     const record = oneLine(view.text);
     const start = record.length > 200 ? `${record.slice(0, 200)}…` : record;
-    return `Row ${count(view.row + 1)}${level ? `, ${level}` : ""}: ${start}`;
+    const file = view.file === undefined ? "" : `, ${fileName(view.file)}`;
+    return `Row ${count(view.row + 1)}${file}${level ? `, ${level}` : ""}: ${start}`;
   });
 
   return (
@@ -391,6 +393,11 @@ export default function LogGrid() {
             <span class="w-[8ch] shrink-0 pr-1 text-right" aria-hidden="true">
               <Label>Row</Label>
             </span>
+            <Show when={severalFiles()}>
+              <span class="w-[18ch] shrink-0 truncate" aria-hidden="true">
+                <Label>File</Label>
+              </span>
+            </Show>
             <For each={columns()}>
               {(column) => (
                 <span class={`${column.width} shrink-0 truncate`}>
@@ -472,6 +479,9 @@ export default function LogGrid() {
                     <span class="w-[8ch] shrink-0 select-none pr-1 text-right text-ink-3">
                       {item().view ? count(item().view!.row + 1) : ""}
                     </span>
+                    <Show when={severalFiles()}>
+                      <FileCell file={item().view?.file} />
+                    </Show>
                     <Cells columns={columns()} fields={item().view?.fields} />
                     <span
                       class="min-w-0 flex-1 truncate pr-4"
@@ -517,6 +527,21 @@ export default function LogGrid() {
         </Show>
       </div>
     </section>
+  );
+}
+
+/**
+ * The file a line came from, with several files open: its colour, then its
+ * name, so the colour is never the only way to tell.
+ */
+function FileCell(props: { file: number | undefined }) {
+  return (
+    <span class="flex w-[18ch] shrink-0 items-center gap-2 font-sans text-meta text-ink-2">
+      <Show when={props.file !== undefined}>
+        <span class={`size-2 shrink-0 rounded-full ${fileColour(props.file!)}`} />
+        <span class="truncate">{fileName(props.file)}</span>
+      </Show>
+    </span>
   );
 }
 

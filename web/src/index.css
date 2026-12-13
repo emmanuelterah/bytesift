@@ -57,6 +57,12 @@
   --hover-tint: rgb(23 25 28 / 0.05);
   --tab-on: #ffffff;
   --tok-field: #2a5fb8;
+  /* Files, with several open: hues kept clear of the levels and the accent. */
+  --file-1: #3b6fd4;
+  --file-2: #7c4dcc;
+  --file-3: #16879c;
+  --file-4: #66801a;
+  --file-5: #5b6b85;
   --bar-cap: #7d838c;
   --thumb: #8e949c;
   --thumb-hover: #666b73;
@@ -94,6 +100,11 @@
     --hover-tint: rgb(255 255 255 / 0.05);
     --tab-on: #3d424a;
     --tok-field: #82b4ee;
+    --file-1: #7aa4ff;
+    --file-2: #b18cf2;
+    --file-3: #4fc1d6;
+    --file-4: #a5c04a;
+    --file-5: #8c9ab5;
     --bar-cap: #a3a8b0;
     --thumb: #737983;
     --thumb-hover: #a3a8b0;
@@ -131,6 +142,11 @@
   --hover-tint: rgb(255 255 255 / 0.05);
   --tab-on: #3d424a;
   --tok-field: #82b4ee;
+  --file-1: #7aa4ff;
+  --file-2: #b18cf2;
+  --file-3: #4fc1d6;
+  --file-4: #a5c04a;
+  --file-5: #8c9ab5;
   --bar-cap: #a3a8b0;
   --thumb: #737983;
   --thumb-hover: #a3a8b0;
@@ -196,6 +212,11 @@
   --color-fatal: var(--fatal);
   --color-level-quiet: var(--level-quiet);
   --color-level-info: var(--level-info);
+  --color-file-1: var(--file-1);
+  --color-file-2: var(--file-2);
+  --color-file-3: var(--file-3);
+  --color-file-4: var(--file-4);
+  --color-file-5: var(--file-5);
   /* One type scale: six sizes for the interface, and one for log text. */
   --text-caption: 11px;
   --text-meta: 12px;

@@ -3,6 +3,7 @@ import { engine, keptFields } from "../engine";
 import type { RowView } from "../protocol/messages";
 import { showCounts } from "./counting";
 import { count } from "./format";
+import { fileName } from "./files";
 import { CloseIcon } from "./icons";
 import { asWritten } from "./searchTokens";
 
@@ -17,14 +18,20 @@ export default function RecordDetail(props: {
   onClose: () => void;
 }) {
   const reading = () => engine.fields().status === "reading";
+  /** "Row 12", or with several files, "Row 12 of app.jsonl". */
+  const title = () => {
+    const file = props.view?.file;
+    const of = file === undefined ? "" : ` of ${fileName(file)}`;
+    return `Row ${count(props.row + 1)}${of}`;
+  };
   return (
     <aside
       class="arrive flex w-[26rem] shrink-0 flex-col border-l border-hairline bg-layer
         max-lg:w-80"
-      aria-label={`Row ${count(props.row + 1)} in full`}
+      aria-label={`${title()} in full`}
     >
       <header class="flex h-8 shrink-0 items-center gap-3 border-b border-hairline pr-2 pl-4">
-        <h2 class="text-meta font-semibold text-ink">Row {count(props.row + 1)}</h2>
+        <h2 class="min-w-0 truncate text-meta font-semibold text-ink">{title()}</h2>
         <span class="ml-auto truncate text-meta text-ink-3">Up and down move between rows</span>
         <button
           class="press flex size-6 shrink-0 items-center justify-center rounded-full text-ink-2

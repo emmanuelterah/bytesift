@@ -9,6 +9,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
+import { severalFiles } from "./files";
 import { engine, fetchHistogram, runSearch } from "../engine";
 import type { HistogramView } from "../protocol/messages";
 import { count } from "./format";
@@ -583,6 +584,9 @@ function Placeholder(props: { message: string }) {
 
 /** Why there's no timeline yet, or at all. */
 function placeholder(unavailable: string | null): string {
+  if (severalFiles()) {
+    return "The timeline of several files together comes next. Open one file to see its timeline.";
+  }
   if (unavailable) return `No timeline for this file: ${unavailable}`;
   const state = engine.fields();
   if (state.status === "failed") return "No timeline: the kept fields couldn't be read.";

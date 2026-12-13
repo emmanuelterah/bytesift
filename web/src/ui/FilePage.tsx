@@ -2,6 +2,7 @@ import { For, type JSX, Show } from "solid-js";
 import { engine, keptFields } from "../engine";
 import { STORED_KINDS } from "../protocol/messages";
 import FieldPicker from "./FieldPicker";
+import { fileColour, placementWords, severalFiles } from "./files";
 import { bytes, count, FORMAT_NAMES } from "./format";
 import { requestsSinceLoad } from "./networkAudit";
 import { showPage } from "./pages";
@@ -30,6 +31,13 @@ export default function FilePage() {
   const costs = (): [string, string][] => {
     const file = engine.info();
     if (!file) return [];
+    const placing: [string, string][] = file.placing
+      ? [
+          ["Put in time order in", `${count(Math.round(file.placing.ms))} ms`],
+          ["Lines whose times were read", count(file.placing.timesRead)],
+          ["Order memory", bytes(file.placing.orderBytes)],
+        ]
+      : [];
     const seconds = Math.max(file.indexMs / 1000, 1e-3);
     const state = engine.fields();
     const engineBytes = state.status === "ready" ? state.ready.wasmBytes : file.wasmBytes;
@@ -48,6 +56,7 @@ export default function FilePage() {
       ["Index memory", bytes(file.indexBytes)],
       ["Kept fields memory", fieldBytes],
       ["Engine memory", bytes(engineBytes)],
+      ...placing,
       ["Requests since the page loaded", count(requestsSinceLoad())],
     ];
   };
@@ -61,9 +70,19 @@ export default function FilePage() {
   return (
     <div class="min-h-0 flex-1 overflow-y-auto">
       <div class="arrive mx-auto flex max-w-3xl flex-col gap-6 pb-2">
-        <Panel title="This file">
-          <Facts rows={facts()} />
-        </Panel>
+        <Show when={severalFiles()} fallback={
+          <Panel title="This file">
+            <Facts rows={facts()} />
+          </Panel>
+        }>
+          <Panel
+            title="These files"
+            note="Shown as one list in time order: each line comes after every earlier line,
+              whichever file it's in. Files that can't be placed by time come after."
+          >
+            <Files />
+          </Panel>
+        </Show>
         <Panel title="What it costs">
           <Facts rows={costs()} />
         </Panel>
@@ -124,6 +143,41 @@ export default function FilePage() {
         </Panel>
       </div>
     </div>
+  );
+}
+
+/** Each open file: its colour, name, format, size and where its lines went. */
+function Files() {
+  return (
+    <ul class="flex flex-col">
+      <For each={engine.info()?.files ?? []}>
+        {(file, i) => (
+          <li class="flex items-center gap-3 border-b border-hairline py-2.5 last:border-b-0">
+            <span class={`size-2.5 shrink-0 rounded-full ${fileColour(i())}`} />
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-body font-medium text-ink">{file.name}</p>
+              <p
+                class="truncate text-meta"
+                classList={{
+                  "text-ink-3": file.placement.kind === "merged",
+                  "text-warn": file.placement.kind !== "merged",
+                }}
+              >
+                {placementWords(file.placement)}
+                {file.timestamp && file.placement.kind === "merged" ? `, by ${file.timestamp}` : ""}
+              </p>
+            </div>
+            <span class="shrink-0 text-meta text-ink-2">{FORMAT_NAMES[file.format]}</span>
+            <span class="w-28 shrink-0 text-right text-meta text-ink-2 tabular-nums">
+              {count(file.rows)} rows
+            </span>
+            <span class="w-20 shrink-0 text-right text-meta text-ink-3 tabular-nums">
+              {bytes(file.size)}
+            </span>
+          </li>
+        )}
+      </For>
+    </ul>
   );
 }
 
