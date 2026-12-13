@@ -43,6 +43,7 @@ name = "bytesift-wasm"
 version = "0.1.0"
 dependencies = [
  "bytesift-core",
+ "bytesift-gen",
  "wasm-bindgen",
 ]
 

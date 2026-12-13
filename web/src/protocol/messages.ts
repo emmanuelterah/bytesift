@@ -57,6 +57,19 @@ export const ROW_TEXT_LIMIT = 16 * 1024;
 export const MAX_ROWS_PER_REQUEST = 200;
 /** Finished searches the coordinator and shards keep, for reuse and narrowing. */
 export const KEPT_SEARCHES = 8;
+/** The sample outage to make: its format and about how big. */
+export interface SampleRequest {
+  format: "jsonl" | "csv" | "logfmt";
+  megabytes: number;
+}
+
+/** The sample outage's file name, by format; the page knows the sample by it. */
+export const SAMPLE_NAMES: Record<SampleRequest["format"], string> = {
+  jsonl: "sample-outage.jsonl",
+  csv: "sample-outage.csv",
+  logfmt: "sample-outage.log",
+};
+
 /** The most files open at once. */
 export const MAX_FILES = 16;
 /** The most values a count shows; the rest are added up as other. */
@@ -69,9 +82,10 @@ export type UiRequest =
   /**
    * Opens `files` (at most {@link MAX_FILES}), replacing whatever is open, or
    * with `add`, adding them to the files open. Several files are shown as one
-   * list in time order.
+   * list in time order. With `sample`, makes the sample outage in this
+   * browser and opens it instead.
    */
-  | { id: number; type: "open"; files: File[]; add?: boolean }
+  | { id: number; type: "open"; files: File[]; add?: boolean; sample?: SampleRequest }
   /**
    * Rows from position `from`: of the whole file, or with `search`, a
    * finished search's run, of its matches.
@@ -87,6 +101,11 @@ export type UiRequest =
    * a finished run, its matches. Replies with `histogram`.
    */
   | { id: number; type: "histogram"; buckets: number; search?: number }
+  /**
+   * Runs `text` once on every open file for the speed test: fresh, never
+   * reused or narrowed, and not kept. Refused while a search or count runs.
+   */
+  | { id: number; type: "timeSearch"; text: string }
   /**
    * Counts the values of `field`, named as in a search, among every row or,
    * with `search`, a finished run's matches, replacing any running count.
@@ -272,8 +291,11 @@ export interface FieldCounts {
 export type UiEvent =
   | {
       type: "progress";
-      /** `place`: reading several files' times, to put their lines in order. */
-      phase: "decompress" | "index" | "place";
+      /**
+       * `sample`: making the sample outage. `place`: reading several files'
+       * times, to put their lines in order.
+       */
+      phase: "sample" | "decompress" | "index" | "place";
       bytesDone: number;
       /** 0 while unpacking, as the final size isn't known yet. */
       bytesTotal: number;
@@ -296,6 +318,8 @@ export type UiEvent =
   | { type: "fieldsReady"; openId: number; run: number; ready: FieldsReady }
   | { type: "fieldsFailed"; openId: number; run: number; message: string }
   | { type: "rows"; id: number; from: number; rows: RowView[] }
+  /** A search timed for the speed test, from sending it to the last shard's answer. */
+  | { type: "searchTimed"; id: number; ms: number; result: SearchResult }
   /** Search messages carry the search's `run`; a newer run replaces older ones. */
   /** `unavailable` says why there is no histogram, such as no kept timestamp. */
   | { type: "histogram"; id: number; histogram: HistogramView | null; unavailable?: string }

@@ -790,6 +790,46 @@ pub fn field_problem(
     locate_field(field, &schema).map_or_else(|e| e.to_string(), |_| String::new())
 }
 
+/// Makes the sample outage (see `bytesift_gen::Scenario::Outage`) a piece at
+/// a time, so the whole file is never held in the engine's memory.
+#[wasm_bindgen]
+pub struct SampleMaker {
+    generator: bytesift_gen::Generator,
+    text: String,
+}
+
+#[wasm_bindgen]
+impl SampleMaker {
+    /// Starts about `megabytes` MB of the outage in `format`: `jsonl`, `csv`
+    /// or `logfmt`. Throws for any other format.
+    #[wasm_bindgen(constructor)]
+    pub fn new(format: &str, megabytes: u32) -> Result<SampleMaker, JsError> {
+        let format = match format {
+            "jsonl" => bytesift_gen::OutputFormat::Jsonl,
+            "csv" => bytesift_gen::OutputFormat::Csv,
+            "logfmt" => bytesift_gen::OutputFormat::Logfmt,
+            other => return Err(JsError::new(&format!("no sample in the format {other}"))),
+        };
+        Ok(SampleMaker {
+            generator: bytesift_gen::Generator::new(
+                format,
+                bytesift_gen::Scenario::Outage,
+                42,
+                u64::from(megabytes) * 1024 * 1024,
+            ),
+            text: String::new(),
+        })
+    }
+
+    /// The next piece of about `bytes` bytes, ending on a whole record; empty
+    /// once the sample is done.
+    pub fn next(&mut self, bytes: u32) -> Vec<u8> {
+        self.text.clear();
+        while self.text.len() < bytes as usize && self.generator.next_into(&mut self.text) {}
+        self.text.as_bytes().to_vec()
+    }
+}
+
 /// A time from JavaScript: NaN for none.
 fn time_from(t: f64) -> Option<i64> {
     (!t.is_nan()).then_some(t as i64)

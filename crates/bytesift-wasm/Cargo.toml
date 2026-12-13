@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bytesift-core.workspace = true
+# Makes the sample outage in the browser, with the same code as the command line.
+bytesift-gen.workspace = true
 wasm-bindgen = "0.2"
 
 [package.metadata.wasm-pack.profile.release]

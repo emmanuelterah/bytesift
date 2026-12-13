@@ -13,6 +13,7 @@ import {
   surveyFields,
   Merger,
   OrderSelector,
+  SampleMaker,
   fieldProblem,
   type LineOrder,
   csvHeaderEnd,
@@ -37,6 +38,8 @@ import {
   type Format,
   MAX_FILES,
   MAX_KEPT_FIELDS,
+  SAMPLE_NAMES,
+  type SampleRequest,
   type FieldsReady,
   type OpenedFile,
   type OpenedInfo,
@@ -252,7 +255,8 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
   const request = event.data;
   try {
     if (request.type === "open") {
-      const info = await openFiles(request.files, request.add === true);
+      const files = request.sample ? [await makeSample(request.sample)] : request.files;
+      const info = await openFiles(files, request.add === true);
       send({ type: "opened", id: request.id, info });
       latestOpenId = request.id;
       if (fileSet) {
@@ -280,6 +284,9 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
       send({ type: "histogram", id: request.id, ...reply });
     } else if (request.type === "count") {
       count(request.id, request.field, request.search);
+    } else if (request.type === "timeSearch") {
+      const { ms, result } = await timeSearch(request.text);
+      send({ type: "searchTimed", id: request.id, ms, result });
     } else {
       closeSession();
     }
@@ -332,6 +339,38 @@ async function openFiles(files: File[], add: boolean): Promise<OpenedInfo> {
   pendingSessions.clear();
   fileSet = set;
   return set.info;
+}
+
+/** The sample outage is made this many bytes at a time. */
+const SAMPLE_PIECE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Makes the sample outage in this browser, a piece at a time, as a file of
+ * `sample.megabytes` MB, reporting progress. Throws if another open starts
+ * meanwhile.
+ */
+async function makeSample(sample: SampleRequest): Promise<File> {
+  await enginePromise;
+  const generation = ++openGeneration;
+  const total = sample.megabytes * 1024 * 1024;
+  const maker = new SampleMaker(sample.format, sample.megabytes);
+  const parts: Uint8Array<ArrayBuffer>[] = [];
+  let done = 0;
+  try {
+    for (;;) {
+      const piece = maker.next(SAMPLE_PIECE_BYTES);
+      if (piece.length === 0) break;
+      parts.push(piece as Uint8Array<ArrayBuffer>);
+      done += piece.length;
+      send({ type: "progress", phase: "sample", bytesDone: done, bytesTotal: total, mbPerSec: 0 });
+      // Let other requests in between pieces.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (openGeneration !== generation) throw new SupersededError();
+    }
+  } finally {
+    maker.free();
+  }
+  return new File(parts, SAMPLE_NAMES[sample.format], { type: "text/plain" });
 }
 
 /**
@@ -1636,6 +1675,79 @@ async function matchOrder(set: FileSet, run: number, ranOn: boolean[]): Promise<
   } finally {
     selector.free();
   }
+}
+
+/**
+ * Runs `text` once on every open file and times it, for the speed test:
+ * never reused or narrowed, and dropped by the shards once timed, so the
+ * searches kept for the page are untouched. With several files, the time
+ * includes placing the matches in order. Throws if a search or count is
+ * running, or no file can run `text`.
+ */
+async function timeSearch(text: string): Promise<{ ms: number; result: SearchResult }> {
+  const host = currentHost();
+  if (!host) throw new Error("No file is open.");
+  const running = host.searchRun !== 0 && !host.searches.some((s) => s.run === host.searchRun);
+  if (running || host.countRun !== 0) throw new Error("Wait for the search to finish.");
+  const files = filesOf(host);
+  const ranOn = files.map((file) => {
+    const { format, header, timestamp } = file;
+    const check = checkSearch(text, format, header ?? undefined, timestamp ?? undefined);
+    try {
+      return check.isOk() ? check.standard() : null;
+    } finally {
+      check.free();
+    }
+  });
+  const standard = ranOn.find((s) => s !== null);
+  if (!standard) throw new Error(`No open file can run ${text}.`);
+  const run = ++lastSearchRun;
+  const keep = host.searches.map((s) => s.run);
+  const targets = shardsOf(host).filter((t) => ranOn[t.f] !== null);
+  const started = performance.now();
+  const done = await Promise.all(
+    targets.map(
+      ({ shard, file }) =>
+        new Promise<Extract<SearchMessage, { type: "searchDone" }>>((resolve, reject) => {
+          shard.onSearch = (message) => {
+            if (message.run !== run) return;
+            if (message.type === "searchDone") resolve(message);
+            else if (message.type === "searchFailed") reject(new Error(message.message));
+          };
+          const request: ShardRequest = {
+            type: "search",
+            run,
+            standard,
+            header: file.header,
+            timestamp: file.timestamp,
+            within: null,
+            keep,
+          };
+          shard.worker.postMessage(request);
+        }),
+    ),
+  );
+  const order = isSet(host) ? await matchOrder(host, run, ranOn.map((s) => s !== null)) : null;
+  const ms = performance.now() - started;
+  order?.free();
+  for (const { shard } of shardsOf(host)) {
+    shard.onSearch = undefined;
+    const request: ShardRequest = { type: "stopSearch", keep };
+    shard.worker.postMessage(request);
+  }
+  const sum = (pick: (d: (typeof done)[number]) => number) =>
+    done.reduce((total, d) => total + pick(d), 0);
+  return {
+    ms,
+    result: {
+      matches: sum((d) => d.matches),
+      certain: sum((d) => d.certain),
+      checked: sum((d) => d.checked),
+      bytesRead: sum((d) => d.bytesRead),
+      elapsedMs: ms,
+      reused: false,
+    },
+  };
 }
 
 /**

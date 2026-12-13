@@ -1,6 +1,7 @@
 import { createSignal, Match, Switch } from "solid-js";
 import { engine, openFiles } from "./engine";
-import { MAX_FILES } from "./protocol/messages";
+import { MAX_FILES, SAMPLE_NAMES } from "./protocol/messages";
+import SampleGuide from "./ui/SampleGuide";
 import { bytes } from "./ui/format";
 import { Logomark } from "./ui/icons";
 import FilePage from "./ui/FilePage";
@@ -10,6 +11,9 @@ import { page } from "./ui/pages";
 import ScrollTestPanel from "./ui/ScrollTest";
 import SearchBar from "./ui/SearchBar";
 import TopBar from "./ui/TopBar";
+
+/** Big enough to feel real, small enough to make in a second or two. */
+const SAMPLE_MEGABYTES = 64;
 
 /** Offered in the picker; other files can still be dropped. */
 const ACCEPTED_TYPES = ".jsonl,.ndjson,.json,.log,.txt,.csv,.gz,.logfmt";
@@ -34,6 +38,11 @@ export default function App() {
   };
   const choose = () => picker.click();
   const chooseMore = () => adder.click();
+  /** Makes the sample outage here and opens it. */
+  const openSample = () => {
+    setOpeningName(SAMPLE_NAMES.jsonl);
+    void openFiles([], false, { format: "jsonl", megabytes: SAMPLE_MEGABYTES });
+  };
 
   const onDrop = (event: DragEvent) => {
     event.preventDefault();
@@ -85,6 +94,7 @@ export default function App() {
           </Match>
           <Match
             when={
+              engine.phase() === "sample" ||
               engine.phase() === "decompress" ||
               engine.phase() === "index" ||
               engine.phase() === "place"
@@ -96,7 +106,7 @@ export default function App() {
             <Failed message={engine.error() ?? ""} onOpen={choose} />
           </Match>
           <Match when={engine.phase() === "idle"}>
-            <Welcome onOpen={choose} />
+            <Welcome onOpen={choose} onSample={openSample} />
           </Match>
         </Switch>
       </main>
@@ -115,6 +125,7 @@ function Workspace() {
       <div classList={{ hidden: page() === "file" }}>
         <SearchBar />
       </div>
+      <SampleGuide />
       <div
         class="flex min-h-0 flex-1 flex-col"
         classList={{ hidden: page() !== "lines" }}
@@ -144,8 +155,11 @@ function Workspace() {
   );
 }
 
-/** The empty screen: what bytesift is and the one thing to do. */
-function Welcome(props: { onOpen: () => void }) {
+/**
+ * The empty screen: what bytesift is and the one thing to do, with a sample
+ * for someone without a log to hand.
+ */
+function Welcome(props: { onOpen: () => void; onSample: () => void }) {
   return (
     <div class="flex flex-1 items-center justify-center overflow-y-auto">
       <div class="arrive flex w-full max-w-3xl flex-col items-center px-6 py-10 text-center">
@@ -167,6 +181,16 @@ function Welcome(props: { onOpen: () => void }) {
           </button>
           <span class="text-body text-ink-3">or drop one or more anywhere</span>
         </div>
+        <p class="mt-10 text-body text-ink-3">
+          No log to hand?{" "}
+          <button
+            class="rounded-sm font-medium text-accent underline-offset-2 hover:underline"
+            onClick={() => props.onSample()}
+          >
+            Open a sample outage
+          </button>
+          , written here in your browser, and find its cause in three searches.
+        </p>
       </div>
     </div>
   );
@@ -208,6 +232,7 @@ function Opening(props: { name: string }) {
     const of = p.bytesTotal ? ` of ${bytes(p.bytesTotal)}` : "";
     const speed = p.mbPerSec > 0 ? ` at ${p.mbPerSec.toFixed(0)} MB/s` : "";
     if (unpacking) return `Unpacking into this browser's storage: ${done}${speed}`;
+    if (engine.phase() === "sample") return `Writing the sample outage: ${done}${of}`;
     if (engine.phase() === "place") return `Reading times to put the lines in order: ${done}${of}`;
     return `Indexing ${done}${of}${speed}`;
   };

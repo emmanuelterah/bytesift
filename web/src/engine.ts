@@ -6,6 +6,7 @@
 import { createSignal } from "solid-js";
 import type {
   Candidate,
+  SampleRequest,
   FieldCounts,
   FieldsReady,
   HistogramView,
@@ -17,7 +18,7 @@ import type {
 } from "./protocol/messages";
 
 /** What the app is doing. */
-export type Phase = "idle" | "decompress" | "index" | "place" | "ready" | "error";
+export type Phase = "idle" | "sample" | "decompress" | "index" | "place" | "ready" | "error";
 
 /**
  * Where the open file's kept fields are; they fill in after it opens, and again
@@ -182,6 +183,9 @@ worker.onmessage = (event: MessageEvent<UiEvent>) => {
     case "rows":
       settle(message.id, message.rows);
       break;
+    case "searchTimed":
+      settle(message.id, { ms: message.ms, result: message.result });
+      break;
     case "histogram":
       settle(message.id, { histogram: message.histogram, unavailable: message.unavailable });
       break;
@@ -296,10 +300,15 @@ function send<T>(request: Request, id = nextId++): Promise<T> {
 
 /**
  * Opens `files`, replacing whatever is open, or with `add`, adding them to
- * the files open. Several files show as one list in time order. Progress,
- * the result and any failure arrive in the engine's signals.
+ * the files open. Several files show as one list in time order. With
+ * `sample`, the sample outage is made in this browser and opened instead.
+ * Progress, the result and any failure arrive in the engine's signals.
  */
-export async function openFiles(files: File[], add = false): Promise<void> {
+export async function openFiles(
+  files: File[],
+  add = false,
+  sample?: SampleRequest,
+): Promise<void> {
   const id = nextId++;
   latestOpenId = id;
   setError(null);
@@ -318,7 +327,7 @@ export async function openFiles(files: File[], add = false): Promise<void> {
   // changes nothing.
   navigator.storage?.persist?.().catch(() => undefined);
   try {
-    const opened = await send<OpenedInfo>({ type: "open", files, add }, id);
+    const opened = await send<OpenedInfo>({ type: "open", files, add, sample }, id);
     if (id !== latestOpenId) return;
     setInfo(opened);
     // Progress messages may already have arrived; only start the count if not.
@@ -338,6 +347,11 @@ export async function openFiles(files: File[], add = false): Promise<void> {
     setError(err instanceof Error ? err.message : String(err));
     setPhase("error");
   }
+}
+
+/** Runs `text` once, fresh, on every open file and says how long it took. */
+export function timeSearch(text: string): Promise<{ ms: number; result: SearchResult }> {
+  return send({ type: "timeSearch", text });
 }
 
 /**
