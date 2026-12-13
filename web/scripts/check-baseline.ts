@@ -517,20 +517,47 @@ function makeMergeSets(): MergeSet[] {
 }
 
 /**
+ * Searches run across every merge set: conditions on fields some files have
+ * and others don't, `@ts`, which a file without a timestamp can't run, and
+ * searches every file must refuse.
+ */
+const MERGE_SEARCHES = [
+  ...generatedAtoms("message").filter((_, i) => i % 3 === 0),
+  'msg CONTAINS "ok"',
+  'message == "ok" OR msg == "ok"',
+  '@ts >= "2026-11-28T10:00:00Z" AND level == "ERROR"',
+  "NOT @ts EXISTS",
+  '"plain line 1"',
+  "",
+  ...INVALID,
+];
+
+/** Each search's matches across a set: `[file, row]` in merged order, or null if refused. */
+type MergedMatches = ([number, number][] | null)[];
+
+/**
  * Merges each set with bytesift and with the baseline, and compares where
- * each file went and the whole order. Returns a line for the summary table
- * per set, and how many sets differed.
+ * each file went, the whole order, and every search's matches in that order.
+ * Returns a line for the summary table per set, and how many sets differed.
  */
 function checkMerges(sets: MergeSet[]): { table: string[]; failed: number } {
   const table: string[] = [];
   let failed = 0;
+  const list = join(DIR, "merge-searches.txt");
+  writeFileSync(list, MERGE_SEARCHES.join("\n") + "\n");
   for (const set of sets) {
     const started = performance.now();
     process.stdout.write(`Merging ${set.name}… `);
-    const out = run(join(BIN, `bytesift${exe}`), ["merge", ...set.files.map((f) => f.path)]);
+    const out = run(join(BIN, `bytesift${exe}`), [
+      "merge",
+      "--searches",
+      list,
+      ...set.files.map((f) => f.path),
+    ]);
     const placements: string[] = [];
     const timestamps: (string | null)[] = [];
     const order: number[] = [];
+    const theirMatches: MergedMatches = [];
     let given = 0;
     for (const line of out.split("\n")) {
       const parts = line.split(" ");
@@ -542,6 +569,12 @@ function checkMerges(sets: MergeSet[]): { table: string[]; failed: number } {
         for (let k = 0; k < lines; k++) order.push(file);
       } else if (parts[0] === "times") {
         given = Number(parts[1]);
+      } else if (parts[0] === "search") {
+        theirMatches.push(parts[1] === "refused" ? null : []);
+      } else if (parts[0] === "match") {
+        const [file, row, lines] = parts.slice(1).map(Number) as [number, number, number];
+        const now = theirMatches[theirMatches.length - 1]!;
+        for (let k = 0; k < lines; k++) now.push([file, row + k]);
       }
     }
     const opened = set.files.map((f, i) =>
@@ -550,6 +583,7 @@ function checkMerges(sets: MergeSet[]): { table: string[]; failed: number } {
     const mine = mergeFiles(opened);
     const placedAlike = mine.placements.every((p, i) => p === placements[i]);
     const at = mine.order.findIndex((f, i) => f !== order[i]);
+    const searchesDiffer = searchDifference(opened, mine.order, theirMatches);
     const why = !placedAlike
       ? `placed ${mine.placements.join(", ")} by the baseline, ${placements.join(", ")} by bytesift`
       : mine.order.length !== order.length
@@ -557,21 +591,71 @@ function checkMerges(sets: MergeSet[]): { table: string[]; failed: number } {
         : at >= 0
           ? `line ${at} of the order: file ${mine.order[at]} in the baseline, ` +
             `${order[at]} in bytesift`
-          : null;
+          : searchesDiffer;
     const secs = ((performance.now() - started) / 1000).toFixed(1);
     if (why === null) {
-      console.log(`same order of ${order.length} lines (${secs} s)`);
+      const searched = `${MERGE_SEARCHES.length} searches`;
+      console.log(`same order of ${order.length} lines, and ${searched} agree (${secs} s)`);
     } else {
       failed++;
       console.log(`\nDIFFERENT merge of ${set.name}: ${why}`);
     }
     table.push(
       `merge: ${set.name.padEnd(20)} ${String(order.length).padStart(9)} lines  ` +
-        `${placements.join(", ")}  ${why === null ? "same order" : "DIFFERENT"}  ` +
+        `${placements.join(", ")}  ${why === null ? "same order and matches" : "DIFFERENT"}  ` +
         `${given} times read  ${secs} s`,
     );
   }
   return { table, failed };
+}
+
+/**
+ * Why bytesift's matches across a set differ from the baseline's, or null if
+ * every search agrees. The baseline refuses a search only if every file
+ * refuses it; a file that refuses has no matches. Its matches are the
+ * merged order's lines that its files' searches match, in that order.
+ */
+function searchDifference(
+  files: OpenFile[],
+  order: number[],
+  theirs: MergedMatches,
+): string | null {
+  if (theirs.length !== MERGE_SEARCHES.length) {
+    return `bytesift answered ${theirs.length} of ${MERGE_SEARCHES.length} searches`;
+  }
+  for (const [i, text] of MERGE_SEARCHES.entries()) {
+    const perFile = files.map((file) => {
+      try {
+        return new Set(searchRows(file, text) ?? file.records.map((_, row) => row));
+      } catch (err) {
+        if (!(err instanceof SearchMistake)) throw err;
+        return null;
+      }
+    });
+    const mine: [number, number][] | null = perFile.every((m) => m === null) ? null : [];
+    if (mine) {
+      const rows = files.map(() => 0);
+      for (const f of order) {
+        const row = rows[f]!++;
+        if (perFile[f]?.has(row)) mine.push([f, row]);
+      }
+    }
+    const got = theirs[i] ?? null;
+    if (mine === null || got === null) {
+      if (mine !== got) {
+        return `${JSON.stringify(text)}: ${mine === null ? "refused" : "run"} by the baseline, ` +
+          `${got === null ? "refused" : "run"} by bytesift`;
+      }
+      continue;
+    }
+    const at = mine.findIndex(([f, r], k) => got[k]?.[0] !== f || got[k]?.[1] !== r);
+    if (mine.length !== got.length || at >= 0) {
+      const where = at >= 0 ? `, first different at match ${at}` : "";
+      return `${JSON.stringify(text)}: ${mine.length} matches in the baseline, ` +
+        `${got.length} in bytesift${where}`;
+    }
+  }
+  return null;
 }
 
 function main(): void {

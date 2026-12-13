@@ -16,9 +16,11 @@
 //! - `bytesift rows <file> <searches>`: answer each search in the file
 //!   `searches`, one per line, and print every matching row, for comparing
 //!   with the TypeScript baseline
-//! - `bytesift merge <file>...`: place several files' lines in one order by
-//!   time, as the browser does, and print where each file went and the order
-//!   as runs, for comparing with the baseline
+//! - `bytesift merge [--searches <list>] <file>...`: place several files'
+//!   lines in one order by time, as the browser does, and print where each
+//!   file went and the order as runs; with a list of searches, one a line,
+//!   also each search's matches across the files in that order, for
+//!   comparing with the baseline
 //! - `bytesift counts <file> <list>`: for each line of the file `list`, a field
 //!   name, a tab and a search (blank for every row), count the field's values
 //!   among the matches and print every one, for comparing with the baseline
@@ -51,7 +53,7 @@ const USAGE: &str = "usage:\n  bytesift index <file>\n  bytesift row <file> <n>\
                      bytesift sniff <file>\n  bytesift check <search>\n  \
                      bytesift search <file> <search> [--check-all]\n  \
                      bytesift rows <file> <searches>\n  bytesift counts <file> <list>\n  \
-                     bytesift merge <file>...";
+                     bytesift merge [--searches <list>] <file>...";
 /// Longer values are cut, so each field stays on one line.
 const SHOWN_VALUE_CHARS: usize = 100;
 
@@ -161,7 +163,10 @@ fn main() -> ExitCode {
         ["search", path, search, "--check-all"] => cmd_search(path, search, true),
         ["rows", path, searches] => cmd_rows(path, searches),
         ["counts", path, list] => cmd_counts(path, list),
-        ["merge", paths @ ..] if !paths.is_empty() => cmd_merge(paths),
+        ["merge", "--searches", list, paths @ ..] if !paths.is_empty() => {
+            cmd_merge(paths, Some(list))
+        }
+        ["merge", paths @ ..] if !paths.is_empty() => cmd_merge(paths, None),
         _ => Err(CliError::Usage("unknown command".to_string())),
     };
     match result {
@@ -787,8 +792,18 @@ fn cmd_counts(path: &str, list: &str) -> Result<(), CliError> {
 /// `file <placement> <rows> <timestamp>`, where placement is `merged`,
 /// `no-timestamp`, `no-times` or `out-of-order`; then `run <file> <first
 /// row> <lines>` for each run of the order; then `times <given>`, the lines
-/// whose times the merge asked for.
-fn cmd_merge(paths: &[&str]) -> Result<(), CliError> {
+/// whose times the merge asked for. With `searches`, a file of searches one a
+/// line, then per search either `search refused`, if no file can run it, or
+/// `search <matches>` and `match <file> <first row> <lines>` for each run of
+/// its matches in the merged order, and `end`. A file that can't run a search
+/// (as `@ts` without a timestamp field) has no matches for it.
+fn cmd_merge(paths: &[&str], searches: Option<&str>) -> Result<(), CliError> {
+    let searches = match searches {
+        Some(list) => {
+            std::fs::read_to_string(list).map_err(io_context(format!("could not read {list}")))?
+        }
+        None => String::new(),
+    };
     let mut indexed = Vec::new();
     for path in paths {
         indexed.push(build_index(path, true)?);
@@ -848,6 +863,56 @@ fn cmd_merge(paths: &[&str]) -> Result<(), CliError> {
         out.push_str(&format!("run {file} {first} {lines}\n"));
     }
     out.push_str(&format!("times {given}\n"));
+    for text in searches.lines() {
+        let mut matched: Vec<Option<search::RowSet>> = Vec::new();
+        for (file, path) in indexed.iter().zip(paths) {
+            let schema = Schema {
+                format: file.format,
+                header: file.header.as_ref(),
+                timestamp: file.timestamp.as_deref(),
+            };
+            let rows = match Query::parse(text) {
+                Ok(Some(query)) => match (search::plan(&query, &schema), &file.store) {
+                    (Ok(plan), Some(store)) => Some(matching_rows(path, file, store, &plan)?),
+                    _ => None,
+                },
+                Ok(None) => Some(search::RowSet::all(file.index.records as usize)),
+                Err(_) => None,
+            };
+            matched.push(rows);
+        }
+        if matched.iter().all(Option::is_none) {
+            out.push_str("search refused\n");
+            continue;
+        }
+        let keep: Vec<search::RowSet> = matched
+            .into_iter()
+            .zip(&indexed)
+            .map(|(rows, file)| {
+                rows.unwrap_or_else(|| search::RowSet::empty(file.index.records as usize))
+            })
+            .collect();
+        let rows: Vec<Vec<usize>> = keep.iter().map(|k| k.rows().collect()).collect();
+        let picked = order.select(&keep);
+        out.push_str(&format!("search {}\n", picked.len()));
+        // Each run counts a file's matches; turn them back into its rows.
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        for (file, first, n) in picked.runs(0, picked.len()) {
+            for k in first..first + n {
+                let Some(&row) = rows.get(file).and_then(|r| r.get(k)) else {
+                    continue;
+                };
+                match runs.last_mut() {
+                    Some((f, r, len)) if *f == file && *r + *len == row => *len += 1,
+                    _ => runs.push((file, row, 1)),
+                }
+            }
+        }
+        for (file, row, lines) in runs {
+            out.push_str(&format!("match {file} {row} {lines}\n"));
+        }
+        out.push_str("end\n");
+    }
     io::stdout()
         .write_all(out.as_bytes())
         .map_err(io_context("could not write output"))
