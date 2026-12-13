@@ -22,9 +22,24 @@ import {
   guessCsvRecordStart,
   isGzip,
   nextRecordStart,
+  savedVersion,
   sniffFormat,
 } from "../wasm/pkg/bytesift_wasm.js";
 import { compileEngine, startEngine } from "./wasm";
+import {
+  deleteStored,
+  fingerprint,
+  hasIndex,
+  indexKey,
+  listStored,
+  loadIndex,
+  saveIndex,
+  storageRoot,
+  unpackedKey,
+  withLock,
+  type SavedIndex,
+  type SavedMeta,
+} from "./storage";
 import {
   KEPT_SEARCHES,
   MAX_ROWS_PER_REQUEST,
@@ -48,6 +63,7 @@ import {
   type ShardRow,
   type ShardEvent,
   type ShardRequest,
+  type StoredItem,
   type UiEvent,
   type UiRequest,
 } from "../protocol/messages";
@@ -58,8 +74,6 @@ const SINGLE_SHARD_BELOW_BYTES = 32 * 1024 * 1024;
 const SNIFF_BYTES = 1024 * 1024;
 const SNAP_WINDOW_BYTES = 64 * 1024;
 const PROGRESS_EVERY_MS = 250;
-/** For another tab to finish unpacking the same file. */
-const UNPACK_LOCK_TIMEOUT_MS = 10 * 60 * 1000;
 /** Bump to make old stored copies invalid. */
 const STORED_COPY_VERSION = 1;
 
@@ -79,7 +93,9 @@ interface ShardRows {
 /** A shard's reply to a request with a `reqId`. */
 type ShardReply = Extract<
   ShardEvent,
-  { type: "rows" | "timeRange" | "histogram" | "timeSummary" | "rowTimes" | "matchBits" }
+  {
+    type: "rows" | "timeRange" | "histogram" | "timeSummary" | "rowTimes" | "matchBits" | "saved";
+  }
 >;
 
 /** A request awaiting a shard's reply. */
@@ -142,6 +158,8 @@ interface IndexedShard {
   indexBytes: number;
   wasmBytes: number;
   quotes: number;
+  /** For a shard restored from a saved index: its stored fields. */
+  restored?: Extract<ShardEvent, { type: "indexed" }>["restored"];
 }
 
 /**
@@ -181,6 +199,16 @@ interface Session {
   info: OpenedInfo;
   /** The fields of run `fieldsStored`, once stored. */
   stored: FieldsReady | null;
+  /** The file as chosen, before any unpacking: what a saved index is labelled by. */
+  original: File;
+  /** The unpacked copy it is read from, for gzip files; it can't be deleted while open. */
+  unpackedKey: string | null;
+  /** Whether its index is saved in this browser. */
+  remembered: boolean;
+  /** Whether it was opened from a saved index. */
+  restored: boolean;
+  /** False for the sample outage. */
+  rememberable: boolean;
 }
 
 /**
@@ -256,13 +284,19 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
   try {
     if (request.type === "open") {
       const files = request.sample ? [await makeSample(request.sample)] : request.files;
-      const info = await openFiles(files, request.add === true);
+      const info = await openFiles(files, request.add === true, request.sample !== undefined);
       send({ type: "opened", id: request.id, info });
       latestOpenId = request.id;
       if (fileSet) {
         // Several files' fields are stored before they open, to place their lines.
         const run = ++lastFieldsRun;
         send({ type: "fieldsReady", openId: request.id, run, ready: fileSet.ready });
+      } else if (session?.stored) {
+        // Restored from a saved index, fields and all.
+        const run = ++lastFieldsRun;
+        session.fieldsRun = run;
+        session.fieldsStored = run;
+        send({ type: "fieldsReady", openId: request.id, run, ready: session.stored });
       } else if (info.kept.length > 0) {
         storeFields(request.id, info.kept);
       }
@@ -287,6 +321,12 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
     } else if (request.type === "timeSearch") {
       const { ms, result } = await timeSearch(request.text);
       send({ type: "searchTimed", id: request.id, ms, result });
+    } else if (request.type === "remember" || request.type === "forget") {
+      const info = await rememberAll(request.type === "remember");
+      send({ type: "remembered", id: request.id, info });
+    } else if (request.type === "stored" || request.type === "deleteStored") {
+      if (request.type === "deleteStored") await deleteItems(request.keys);
+      send({ type: "stored", id: request.id, ...(await storedItems()) });
     } else {
       closeSession();
     }
@@ -308,7 +348,7 @@ onmessage = async (event: MessageEvent<UiRequest>) => {
  * time order before they show. Throws {@link SupersededError} if another open
  * starts first, or if more than {@link MAX_FILES} would be open.
  */
-async function openFiles(files: File[], add: boolean): Promise<OpenedInfo> {
+async function openFiles(files: File[], add: boolean, sample = false): Promise<OpenedInfo> {
   const kept = add ? (fileSet?.files ?? (session ? [session] : [])) : [];
   if (files.length === 0) throw new Error("No file was chosen.");
   if (kept.length + files.length > MAX_FILES) {
@@ -326,7 +366,9 @@ async function openFiles(files: File[], add: boolean): Promise<OpenedInfo> {
   const shares = shardShares(sizes, sizes.reduce((sum, n) => sum + n, 0));
   const indexing = progressReporter("index", sizes.reduce((sum, n) => sum + n, 0));
   const opened = await Promise.all(
-    files.map((file, i) => openOne(file, shares[i]!, (bytes) => indexing(i, bytes), stillCurrent)),
+    files.map((file, i) =>
+      openOne(file, shares[i]!, (bytes) => indexing(i, bytes), stillCurrent, !sample),
+    ),
   );
   stillCurrent();
   if (!several) {
@@ -419,6 +461,7 @@ async function openOne(
   wantedShards: number,
   report: (bytesDone: number) => void,
   stillCurrent: () => void,
+  rememberable: boolean,
 ): Promise<Session> {
   const mine: Session = {
     shards: [],
@@ -438,6 +481,11 @@ async function openOne(
     kept: [],
     info: undefined as unknown as OpenedInfo,
     stored: null,
+    original,
+    unpackedKey: null,
+    remembered: false,
+    restored: false,
+    rememberable,
   };
   pendingSessions.add(mine);
 
@@ -445,7 +493,23 @@ async function openOne(
   const head = new Uint8Array(await original.slice(0, 2).arrayBuffer());
   const gzipped = isGzip(head);
   const file = gzipped ? await unpackToStorage(original, stillCurrent) : original;
+  mine.unpackedKey = gzipped ? unpackedKey(original) : null;
   stillCurrent();
+
+  const saved = rememberable ? await loadIndex(original, file, savedVersion()) : null;
+  stillCurrent();
+  if (saved) {
+    const restored = await restoreOne(mine, module, file, saved, report).catch(async () => {
+      // A saved index that won't restore is no use: drop it and read the file.
+      await deleteStored(indexKey(original)).catch(() => undefined);
+      return null;
+    });
+    stillCurrent();
+    if (restored) return restored;
+    for (const worker of mine.workers) worker.terminate();
+    mine.workers.clear();
+  }
+  mine.remembered = rememberable && (await hasIndex(original));
 
   const sample = new Uint8Array(await file.slice(0, SNIFF_BYTES).arrayBuffer());
   const format = sniffFormat(sample) as Format;
@@ -512,6 +576,182 @@ async function openOne(
   return mine;
 }
 
+/**
+ * Opens `file` from `saved`: each shard restores its index and fields instead
+ * of reading its slice. Rejects if any saved shard doesn't check out.
+ */
+async function restoreOne(
+  mine: Session,
+  module: WebAssembly.Module,
+  file: File,
+  saved: SavedIndex,
+  report: (bytesDone: number) => void,
+): Promise<Session> {
+  const { meta } = saved;
+  const started = performance.now();
+  const format = meta.format as Format;
+  const done = await indexSlices(mine, module, file, meta.slices, {
+    averageBytes: 256,
+    format,
+    report,
+    saved: saved.shards,
+  });
+  report(file.size);
+  const indexMs = performance.now() - started;
+  mine.shards = done.map((d) => d.shard);
+  let firstRow = 0;
+  for (const [i, shard] of mine.shards.entries()) {
+    if (shard.records !== meta.records[i]) throw new Error("A saved shard doesn't match.");
+    shard.firstRow = firstRow;
+    firstRow += shard.records;
+  }
+  const candidates = meta.candidates as Candidate[];
+  const kept = meta.kept;
+  mine.ready = true;
+  mine.candidates = candidates;
+  mine.bytes = file.size - (meta.slices[0]?.[0] ?? 0);
+  mine.format = format;
+  mine.header = meta.header;
+  mine.timestamp = meta.timestamp;
+  mine.kept = kept;
+  mine.remembered = true;
+  mine.restored = true;
+  const restored = done.map((d) => d.restored);
+  const wasmBytes = done.reduce((sum, d) => sum + d.wasmBytes, 0);
+  if (kept.length > 0) {
+    const fields = meta.fields as FieldSpec[];
+    mine.stored = {
+      kept,
+      fields: fields.map((field, f) => ({
+        ...field,
+        kind: Math.max(field.kind, ...restored.map((r) => r?.storedKinds[f] ?? field.kind)),
+        missing: restored.reduce((sum, r) => sum + (r?.missing[f] ?? 0), 0),
+      })),
+      fieldBytes: restored.reduce((sum, r) => sum + (r?.fieldBytes ?? 0), 0),
+      wasmBytes,
+      fieldsMs: 0,
+    };
+  }
+  const info: OpenedInfo = {
+    name: mine.original.name,
+    size: file.size,
+    compressedSize: mine.unpackedKey ? mine.original.size : undefined,
+    format,
+    header: meta.header ?? undefined,
+    rows: firstRow,
+    shards: mine.shards.length,
+    repairedBoundaries: 0,
+    indexMs,
+    candidates,
+    sampled: meta.sampled,
+    kept,
+    indexBytes: done.reduce((sum, d) => sum + d.indexBytes, 0),
+    wasmBytes,
+    files: [],
+  };
+  info.files = [fileDetails(mine, info, { kind: "merged" })];
+  mine.info = info;
+  return mine;
+}
+
+/**
+ * Saves, or with `remember` false deletes, the index of every open file
+ * that can be remembered. Fields still being stored are waited for by
+ * refusing: the page offers this only once they are. Returns what's open,
+ * updated.
+ */
+async function rememberAll(remember: boolean): Promise<OpenedInfo> {
+  const host = currentHost();
+  if (!host) throw new Error("No file is open.");
+  const files = filesOf(host).filter((f) => f.rememberable);
+  if (files.length === 0) {
+    throw new Error("The sample outage is made afresh each time, so it isn't remembered.");
+  }
+  for (const file of files) {
+    if (remember) await rememberOne(file);
+    else await deleteStored(indexKey(file.original));
+    file.remembered = remember;
+  }
+  return refreshInfo(host);
+}
+
+/** Saves `file`'s index and stored fields. Throws if its fields aren't stored yet. */
+async function rememberOne(file: Session): Promise<void> {
+  if (file.fieldsStored !== file.fieldsRun) {
+    throw new Error(
+      `${file.info.name}'s fields are still being read. Try again once they're done.`,
+    );
+  }
+  const replies = await Promise.all(
+    file.shards.map((shard) => call(shard, (reqId) => ({ type: "save", reqId }))),
+  );
+  const shards = replies.map((reply) => {
+    if (reply.type !== "saved") throw new Error("A shard couldn't be saved.");
+    return reply.bytes;
+  });
+  const stored = file.stored;
+  const indexed = file.unpackedKey
+    ? await (await (await storageRoot("so its unpacked copy can't be read")).getFileHandle(
+        file.unpackedKey,
+      )).getFile()
+    : file.original;
+  const meta: SavedMeta = {
+    name: file.original.name,
+    fingerprint: await fingerprint(indexed),
+    format: file.format,
+    header: file.header,
+    candidates: file.candidates,
+    sampled: file.info.sampled,
+    kept: stored?.kept ?? [],
+    timestamp: file.timestamp,
+    fields: (stored?.fields ?? []).map(({ name, kind, column }) => ({ name, kind, column })),
+    slices: file.shards.map((s) => s.slice),
+    records: file.shards.map((s) => s.records),
+    savedAt: Date.now(),
+  };
+  await saveIndex(file.original, savedVersion(), meta, shards);
+}
+
+/** `host`'s details with each file's `remembered` brought up to date. */
+function refreshInfo(host: Host): OpenedInfo {
+  const files = filesOf(host);
+  host.info.files = host.info.files.map((details, i) => ({
+    ...details,
+    remembered: files[i]?.remembered ?? false,
+  }));
+  return host.info;
+}
+
+/** What's stored, with the space used and allowed. */
+async function storedItems(): Promise<{ items: StoredItem[]; usage?: number; quota?: number }> {
+  const inUse = new Set(
+    [...(fileSet?.files ?? []), ...(session ? [session] : []), ...pendingSessions].flatMap((f) =>
+      f.unpackedKey ? [f.unpackedKey] : [],
+    ),
+  );
+  const items = await listStored(inUse);
+  const { usage, quota } = await navigator.storage.estimate();
+  return { items, usage, quota };
+}
+
+/**
+ * Deletes the stored items `keys`. Refuses an unpacked copy an open file is
+ * read from. An open file whose saved index goes is no longer remembered.
+ */
+async function deleteItems(keys: string[]): Promise<void> {
+  const open = [...(fileSet?.files ?? []), ...(session ? [session] : []), ...pendingSessions];
+  for (const key of keys) {
+    const reader = open.find((f) => f.unpackedKey === key);
+    if (reader) {
+      throw new Error(`${reader.original.name} is open and read from this copy. Close it first.`);
+    }
+  }
+  for (const key of keys) {
+    await deleteStored(key);
+    for (const file of open) if (indexKey(file.original) === key) file.remembered = false;
+  }
+}
+
 /** One file's details for the page's file list. */
 function fileDetails(file: Session, info: OpenedInfo, placement: Placement): OpenedFile {
   return {
@@ -527,6 +767,9 @@ function fileDetails(file: Session, info: OpenedInfo, placement: Placement): Ope
     indexBytes: info.indexBytes,
     timestamp: file.timestamp,
     placement,
+    remembered: file.remembered,
+    restored: file.restored,
+    rememberable: file.rememberable,
   };
 }
 
@@ -904,6 +1147,13 @@ function storeFieldsOf(
           fieldsMs: performance.now() - started,
         };
         handlers.ready(run, current.stored);
+        // A remembered file is remembered with the fields kept now.
+        if (current.remembered) {
+          rememberOne(current).catch(() => {
+            current.remembered = false;
+            return deleteStored(indexKey(current.original)).catch(() => undefined);
+          });
+        }
       }
     };
     const request: ShardRequest = { type: "storeFields", run, fields };
@@ -1087,7 +1337,13 @@ function indexSlices(
   module: WebAssembly.Module,
   file: File,
   slices: Slice[],
-  how: { averageBytes: number; format: Format; report: (bytesDone: number) => void },
+  how: {
+    averageBytes: number;
+    format: Format;
+    report: (bytesDone: number) => void;
+    /** Saved shards to restore, one per slice, instead of reading the slices. */
+    saved?: ArrayBuffer[];
+  },
 ): Promise<IndexedShard[]> {
   const bytesDone = new Array<number>(slices.length).fill(0);
   const reportProgress = () => how.report(bytesDone.reduce((sum, b) => sum + b, 0));
@@ -1116,6 +1372,7 @@ function indexSlices(
                 indexBytes: message.indexBytes,
                 wasmBytes: message.wasmBytes,
                 quotes: message.quotes,
+                restored: message.restored,
               });
             } else if (
               message.type === "fieldsProgress" ||
@@ -1141,7 +1398,8 @@ function indexSlices(
               message.type === "histogram" ||
               message.type === "timeSummary" ||
               message.type === "rowTimes" ||
-              message.type === "matchBits"
+              message.type === "matchBits" ||
+              message.type === "saved"
             ) {
               shard.pending.get(message.reqId)?.resolve(message);
               shard.pending.delete(message.reqId);
@@ -1166,8 +1424,10 @@ function indexSlices(
             start,
             end,
             averageRecordBytes: how.averageBytes,
+            saved: how.saved?.[i],
           };
-          worker.postMessage(init);
+          const saved = how.saved?.[i];
+          worker.postMessage(init, saved ? [saved] : []);
         }),
     ),
   );
@@ -1929,49 +2189,24 @@ function addCounts(
  * copy. `stillCurrent` throws to stop early when a newer file is opened.
  */
 async function unpackToStorage(gz: File, stillCurrent: () => void): Promise<File> {
-  const root = await navigator.storage.getDirectory().catch((err: unknown) => {
-    // Private browsing and some embedded browsers refuse storage outright.
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `This browser won't give bytesift private storage, which it needs to unpack ` +
-        `${gz.name}. Unpack the file yourself and open the result. (${reason})`,
-    );
-  });
-  const key = `unpacked-${gz.size}-${gz.lastModified}-${gz.name.replace(/[^\w.-]/g, "_")}`;
+  const root = await storageRoot(
+    `which it needs to unpack ${gz.name}. Unpack the file yourself and open the result`,
+  );
+  const key = unpackedKey(gz);
   const markerName = `${key}.complete`;
 
   const reuse = await validStoredCopy(root, key, markerName);
   if (reuse) return reuse;
 
-  const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), UNPACK_LOCK_TIMEOUT_MS);
-  try {
-    return await navigator.locks.request(
-      `bytesift:${key}`,
-      { mode: "exclusive", signal: timeout.signal },
-      async () => {
-        clearTimeout(timer);
-        // Another tab may have finished the same file while this one waited.
-        return (
-          (await validStoredCopy(root, key, markerName)) ??
-          (await unpack(gz, root, key, markerName, stillCurrent))
-        );
-      },
+  return withLock(key, "exclusive", `unpacking ${gz.name}`, async () => {
+    // Another tab may have finished the same file while this one waited.
+    return (
+      (await validStoredCopy(root, key, markerName)) ??
+      (await unpack(gz, root, key, markerName, stillCurrent))
     );
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      throw new Error(
-        `Another tab has been unpacking ${gz.name} for over ten minutes. ` +
-          "Close other bytesift tabs and try again.",
-      );
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }
 
-/** The copy named `key` if its marker agrees on size and version, else null. */
 async function validStoredCopy(
   root: FileSystemDirectoryHandle,
   key: string,

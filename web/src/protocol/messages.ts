@@ -117,6 +117,17 @@ export type UiRequest =
    * The reply is `fieldsStarted`; fields that can't be kept are refused.
    */
   | { id: number; type: "setFields"; kept: number[] }
+  /**
+   * Saves the index and kept fields of every open file in this browser, so
+   * opening the same file again is nearly instant. Replies `remembered`.
+   */
+  | { id: number; type: "remember" }
+  /** Deletes the saved indexes of every open file. Replies `remembered`. */
+  | { id: number; type: "forget" }
+  /** Lists what is in the browser's private storage. Replies `stored`. */
+  | { id: number; type: "stored" }
+  /** Deletes the stored items `keys`, then replies `stored`. */
+  | { id: number; type: "deleteStored"; keys: string[] }
   | { id: number; type: "close" };
 
 // ---------- coordinator -> page ----------
@@ -150,6 +161,28 @@ export interface OpenedFile {
   /** The field its lines are placed by, if one was found. */
   timestamp: string | null;
   placement: Placement;
+  /** Whether its index is saved in this browser. */
+  remembered: boolean;
+  /** Whether it was opened from a saved index instead of being read. */
+  restored: boolean;
+  /** False for the sample outage, which is made afresh each time. */
+  rememberable: boolean;
+}
+
+/** One thing in the browser's private storage. */
+export interface StoredItem {
+  /** Its name in storage, for deleting it. */
+  key: string;
+  kind: "unpacked" | "index";
+  /** The file it was made from. */
+  name: string;
+  bytes: number;
+  /** When it was written, in ms since 1970. */
+  when: number;
+  /** False if writing it never finished; it isn't used, and can be deleted. */
+  complete: boolean;
+  /** An open file is read from it, so it can't be deleted until that file is closed. */
+  inUse: boolean;
 }
 
 /**
@@ -320,6 +353,10 @@ export type UiEvent =
   | { type: "rows"; id: number; from: number; rows: RowView[] }
   /** A search timed for the speed test, from sending it to the last shard's answer. */
   | { type: "searchTimed"; id: number; ms: number; result: SearchResult }
+  /** What's open, with each file's `remembered` up to date. */
+  | { type: "remembered"; id: number; info: OpenedInfo }
+  /** Largest first, with the space used and allowed, in bytes, if known. */
+  | { type: "stored"; id: number; items: StoredItem[]; usage?: number; quota?: number }
   /** Search messages carry the search's `run`; a newer run replaces older ones. */
   /** `unavailable` says why there is no histogram, such as no kept timestamp. */
   | { type: "histogram"; id: number; histogram: HistogramView | null; unavailable?: string }
@@ -353,7 +390,11 @@ export type ShardRequest =
       end: number;
       /** Measured from the start of the file. */
       averageRecordBytes: number;
+      /** A saved shard to restore instead of reading the slice. */
+      saved?: ArrayBuffer;
     }
+  /** The index and stored fields as bytes, for remembering the file. */
+  | { type: "save"; reqId: number }
   /** With `search`, a finished run, positions count its matches. */
   | { type: "rows"; reqId: number; localFrom: number; count: number; search?: number }
   /**
@@ -429,7 +470,10 @@ export type ShardEvent =
       wasmBytes: number;
       /** CSV only, else 0; shows whether the next shard starts inside quotes. */
       quotes: number;
+      /** When restored from a saved shard: its stored fields, as `fieldsStored` reports them. */
+      restored?: { fieldBytes: number; missing: number[]; storedKinds: number[] };
     }
+  | { type: "saved"; reqId: number; bytes: Uint8Array }
   | { type: "fieldsProgress"; shard: number; run: number; bytesDone: number }
   | {
       type: "fieldsStored";

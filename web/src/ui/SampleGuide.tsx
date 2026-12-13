@@ -1,6 +1,5 @@
 import { createSignal, For, Show } from "solid-js";
 import { engine, runSearch } from "../engine";
-import { SAMPLE_NAMES } from "../protocol/messages";
 import { CloseIcon } from "./icons";
 import { showPage, type Page } from "./pages";
 import { setSearchText } from "./searchText";
@@ -33,8 +32,9 @@ const STEPS: { search: string; page: Page; finds: string }[] = [
 export default function SampleGuide() {
   const [closedFor, setClosedFor] = createSignal(-1);
   const isSample = () => {
-    const info = engine.info();
-    return !!info && Object.values(SAMPLE_NAMES).includes(info.name);
+    // Only the sample can't be remembered: a file of the same name gets no guide.
+    const files = engine.info()?.files ?? [];
+    return files.length === 1 && !files[0]!.rememberable;
   };
   const run = (step: (typeof STEPS)[number]) => {
     setSearchText(step.search);

@@ -64,6 +64,11 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
     } else if (request.type === "timeSummary") {
       const values = state!.index.timeSummary(request.timestamp, request.header ?? undefined);
       send({ type: "timeSummary", reqId: request.reqId, values: Array.from(values) });
+    } else if (request.type === "save") {
+      const bytes = state!.index.save();
+      postMessage({ type: "saved", reqId: request.reqId, bytes } satisfies ShardEvent, [
+        bytes.buffer,
+      ]);
     } else if (request.type === "matchBits") {
       const bits = state!.index.matchBits(request.run);
       postMessage({ type: "matchBits", reqId: request.reqId, bits } satisfies ShardEvent, [
@@ -111,6 +116,10 @@ onmessage = async (event: MessageEvent<ShardRequest>) => {
 /** The first pass: indexes the whole range, so rows can be shown. */
 async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Promise<void> {
   const engine = await startEngine(request.module);
+  if (request.saved) {
+    restore(request, engine.memory);
+    return;
+  }
   const estimatedRecords = Math.ceil((request.end - request.start) / request.averageRecordBytes);
   const index = new Shard(
     request.start,
@@ -143,6 +152,37 @@ async function indexRange(request: Extract<ShardRequest, { type: "init" }>): Pro
     indexBytes: index.indexBytes(),
     wasmBytes: engine.memory.buffer.byteLength,
     quotes: index.quoteCount(),
+  });
+}
+
+/**
+ * Restores a saved shard instead of reading the slice, and reports it as
+ * indexed with its fields stored. Throws if the saved bytes don't check out.
+ */
+function restore(request: Extract<ShardRequest, { type: "init" }>, memory: WebAssembly.Memory) {
+  const index = Shard.restore(new Uint8Array(request.saved!), request.format);
+  state = {
+    id: request.shard,
+    index,
+    memory,
+    file: request.file,
+    format: request.format,
+    start: request.start,
+    end: request.end,
+    averageRecordBytes: request.averageRecordBytes,
+  };
+  send({
+    type: "indexed",
+    shard: request.shard,
+    records: index.recordCount(),
+    indexBytes: index.indexBytes(),
+    wasmBytes: memory.buffer.byteLength,
+    quotes: index.quoteCount(),
+    restored: {
+      fieldBytes: index.fieldBytes(),
+      missing: Array.from(index.missingCounts()),
+      storedKinds: Array.from(index.storedKinds()),
+    },
   });
 }
 

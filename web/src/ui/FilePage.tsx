@@ -8,6 +8,7 @@ import { requestsSinceLoad } from "./networkAudit";
 import { showPage } from "./pages";
 import { runScrollTest, scrollTestReady } from "./ScrollTest";
 import SpeedTest from "./SpeedTest";
+import StoragePanel, { RememberButton, rememberNote } from "./StoragePanel";
 
 /**
  * The File page: what bytesift knows about the open file and what it costs,
@@ -52,8 +53,12 @@ export default function FilePage() {
             : "None kept";
     return [
       ["Workers", String(file.shards)],
-      ["Indexed in", `${count(Math.round(file.indexMs))} ms`],
-      ["Indexing speed", `${(file.size / 1048576 / seconds).toFixed(0)} MB/s`],
+      ...((file.files.every((f) => f.restored)
+        ? [["Opened from saved index in", `${count(Math.round(file.indexMs))} ms`]]
+        : [
+            ["Indexed in", `${count(Math.round(file.indexMs))} ms`],
+            ["Indexing speed", `${(file.size / 1048576 / seconds).toFixed(0)} MB/s`],
+          ]) as [string, string][]),
       ["Index memory", bytes(file.indexBytes)],
       ["Kept fields memory", fieldBytes],
       ["Engine memory", bytes(engineBytes)],
@@ -72,7 +77,7 @@ export default function FilePage() {
     <div class="min-h-0 flex-1 overflow-y-auto">
       <div class="arrive mx-auto flex max-w-3xl flex-col gap-6 pb-2">
         <Show when={severalFiles()} fallback={
-          <Panel title="This file">
+          <Panel title="This file" note={rememberNote()} action={<RememberButton />}>
             <Facts rows={facts()} />
           </Panel>
         }>
@@ -80,6 +85,7 @@ export default function FilePage() {
             title="These files"
             note="Shown as one list in time order: each line comes after every earlier line,
               whichever file it's in. Files that can't be placed by time come after."
+            action={<RememberButton />}
           >
             <Files />
           </Panel>
@@ -110,6 +116,13 @@ export default function FilePage() {
               </For>
             </ul>
           </Show>
+        </Panel>
+        <Panel
+          title="Stored in this browser"
+          note="Saved indexes of files you chose to remember, and unpacked copies of gzip files.
+            They stay in this browser's private storage and never leave it."
+        >
+          <StoragePanel />
         </Panel>
         <Panel title="Measure">
           <div class="flex flex-col divide-y divide-hairline">
@@ -175,6 +188,9 @@ function Files() {
             </span>
             <span class="w-20 shrink-0 text-right text-meta text-ink-3 tabular-nums">
               {bytes(file.size)}
+            </span>
+            <span class="w-24 shrink-0 text-right text-meta text-ink-3">
+              {file.restored ? "From saved index" : file.remembered ? "Remembered" : ""}
             </span>
           </li>
         )}

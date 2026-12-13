@@ -13,6 +13,7 @@ import type {
   OpenedInfo,
   RowView,
   SearchResult,
+  StoredItem,
   UiEvent,
   UiRequest,
 } from "./protocol/messages";
@@ -186,6 +187,12 @@ worker.onmessage = (event: MessageEvent<UiEvent>) => {
     case "searchTimed":
       settle(message.id, { ms: message.ms, result: message.result });
       break;
+    case "remembered":
+      settle(message.id, message.info);
+      break;
+    case "stored":
+      settle(message.id, { items: message.items, usage: message.usage, quota: message.quota });
+      break;
     case "histogram":
       settle(message.id, { histogram: message.histogram, unavailable: message.unavailable });
       break;
@@ -352,6 +359,45 @@ export async function openFiles(
 /** Runs `text` once, fresh, on every open file and says how long it took. */
 export function timeSearch(text: string): Promise<{ ms: number; result: SearchResult }> {
   return send({ type: "timeSearch", text });
+}
+
+/**
+ * Saves, or with `remember` false deletes, the index and kept fields of
+ * every open file in this browser, and updates what's open to say so.
+ */
+export async function remember(remember: boolean): Promise<void> {
+  const generation = info();
+  const updated = await send<OpenedInfo>({ type: remember ? "remember" : "forget" });
+  // Only if the same files are still open.
+  if (info() === generation) setInfo({ ...updated });
+}
+
+/** What's in the browser's private storage, largest first. */
+export interface Stored {
+  items: StoredItem[];
+  /** Bytes used and allowed, if the browser says. */
+  usage?: number;
+  quota?: number;
+}
+
+/** Lists what's stored, after deleting the items `keys`, if any. */
+export async function storedItems(keys: string[] = []): Promise<Stored> {
+  const now = info();
+  const stored = await send<Stored>(
+    keys.length > 0 ? { type: "deleteStored", keys } : { type: "stored" },
+  );
+  // A deleted saved index of an open file means it's no longer remembered.
+  const deleted = new Set(keys);
+  if (now && info() === now && now.files.some((f) => f.remembered)) {
+    const kept = new Set(stored.items.filter((i) => i.kind === "index").map((i) => i.name));
+    if (deleted.size > 0) {
+      setInfo({
+        ...now,
+        files: now.files.map((f) => ({ ...f, remembered: f.remembered && kept.has(f.name) })),
+      });
+    }
+  }
+  return stored;
 }
 
 /**

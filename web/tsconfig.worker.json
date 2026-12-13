@@ -5,7 +5,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022", "WebWorker"],
+    "lib": ["ES2022", "WebWorker", "WebWorker.AsyncIterable"],
     "types": [],
     "strict": true,
     "noUnusedLocals": true,
