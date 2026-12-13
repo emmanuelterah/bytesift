@@ -17,6 +17,7 @@
 //! result, [`MergedOrder`], costs one byte per line.
 
 use crate::columns::{BlockValues, ColumnStore, BLOCK_RECORDS};
+use crate::search::RowSet;
 
 /// More files than this can't be merged: a line's file is held in a byte.
 pub const MAX_FILES: usize = 255;
@@ -560,6 +561,27 @@ impl MergedOrder {
         runs
     }
 
+    /// The order of only the lines in `keep`, one set of rows per file, in
+    /// file order: for a search, its matches in time order. A place in the
+    /// result holds a file's next kept line, so the rows that
+    /// [`runs`](Self::runs) gives count each file's kept lines from 0. A file
+    /// without a set keeps none.
+    pub fn select(&self, keep: &[RowSet]) -> MergedOrder {
+        let mut rows = vec![0usize; self.files];
+        let mut order = Vec::with_capacity(keep.iter().map(RowSet::count).sum());
+        for &f in &self.order {
+            let file = usize::from(f);
+            let Some(row) = rows.get_mut(file) else {
+                continue;
+            };
+            if keep.get(file).is_some_and(|k| k.contains(*row)) {
+                order.push(f);
+            }
+            *row += 1;
+        }
+        MergedOrder::new(order, self.files)
+    }
+
     /// The bytes the order takes in memory.
     pub fn memory_bytes(&self) -> usize {
         self.order.capacity() + self.checkpoints.capacity() * 4
@@ -787,6 +809,38 @@ mod tests {
             Merger::new(vec![no_field]).placements(),
             &[Placement::NoTimestamp]
         );
+    }
+
+    #[test]
+    fn selecting_keeps_the_order_of_the_lines_kept() {
+        // Files 0, 1, 0, 1, 1, 0, 2, ...
+        let order = MergedOrder::new((0..30_000u32).map(|i| (i * 7 % 3) as u8).collect(), 3);
+        let mut keep: Vec<RowSet> = (0..3).map(|_| RowSet::empty(10_000)).collect();
+        for row in (0..10_000).step_by(3) {
+            keep[0].insert(row);
+        }
+        for row in (5..10_000).step_by(5) {
+            keep[1].insert(row);
+        }
+        let picked = order.select(&keep[..2]);
+        assert_eq!(picked.len(), keep[0].count() + keep[1].count());
+        // Walk both: each place of the selection is the next kept line.
+        let mut seen = [0usize; 3];
+        let mut want = Vec::new();
+        for (f, first, n) in order.runs(0, order.len()) {
+            for row in first..first + n {
+                if keep.get(f).is_some_and(|k| f < 2 && k.contains(row)) {
+                    want.push((f, seen[f]));
+                    seen[f] += 1;
+                }
+            }
+        }
+        let got: Vec<(usize, usize)> = picked
+            .runs(0, picked.len())
+            .into_iter()
+            .flat_map(|(f, first, n)| (first..first + n).map(move |k| (f, k)))
+            .collect();
+        assert_eq!(got, want);
     }
 
     #[test]
