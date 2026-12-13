@@ -7,10 +7,11 @@ import { bytes, count, FORMAT_NAMES } from "./format";
 import { requestsSinceLoad } from "./networkAudit";
 import { showPage } from "./pages";
 import { runScrollTest, scrollTestReady } from "./ScrollTest";
+import SpeedTest from "./SpeedTest";
 
 /**
  * The File page: what bytesift knows about the open file and what it costs,
- * the fields kept in memory, and the two speed tests. It scrolls on its own
+ * the fields kept in memory, and the speed tests. It scrolls on its own
  * when the window is short.
  */
 export default function FilePage() {
@@ -126,6 +127,7 @@ export default function FilePage() {
                 Run scroll test
               </button>
             </Measure>
+            <SpeedTest />
             <Measure
               name="Reading speed"
               about="Measures how fast this browser reads a large file from your disk, on its
