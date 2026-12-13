@@ -53,6 +53,9 @@ function gitCommit(): string {
 }
 
 export default defineConfig({
+  // Relative paths, so the built site works from any folder of any host, such
+  // as https://<user>.github.io/bytesift/.
+  base: "./",
   plugins: [solid(), tailwindcss(), cspMeta()],
   define: { __BYTESIFT_COMMIT__: JSON.stringify(gitCommit()) },
   worker: { format: "es" },
