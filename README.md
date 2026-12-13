@@ -204,7 +204,7 @@ every edge case, are in [Searching](docs/ARCHITECTURE.md#6-searching) and the gr
 | M1 | Foundations | A browser can read a local file at close to native speed, on every core | Done |
 | M2 | Indexing and viewing | A 2 GB file scrolls with no missed frames, in a fixed memory budget | Done |
 | M3 | Searching | Searches give the same rows as a separate implementation, on every test file | Done |
-| M4 | Polish and proof | Several files merged by time, counts by field, gzip and all three browsers tested | Under way: counts by field and merged files done |
+| M4 | Polish and proof | Several files merged by time, counts by field, gzip and all three browsers tested | Under way: counts by field and several files done |
 
 Chromium and Firefox also pass the scrolling test in headless runs. WebKit's headless build
 misses it on painting, with bytesift's own work still under 1 ms a frame, so Firefox and Safari
@@ -217,7 +217,7 @@ replacement for a hosted log platform. Here's where it stands, plainly:
 
 | Area | Today | Planned |
 |---|---|---|
-| Files | Several at once, up to 16, merged by time | Searching, the timeline and counts across several files (M4) |
+| Files | Several at once, up to 16, merged by time, searched and counted as one | More than 16, or files placed by a field other than their time, aren't planned |
 | Analysis | Finding lines, counting them over time, and counting a field's values among them | Counting written into the search is [yet to decide](docs/ARCHITECTURE.md#15-yet-to-decide) |
 | Live logs | A file as it is when opened | Following a file as it grows isn't planned |
 | Formats | JSON lines, logfmt and CSV with commas and a header | Tabs, semicolons and headerless CSV are [yet to decide](docs/ARCHITECTURE.md#15-yet-to-decide) |

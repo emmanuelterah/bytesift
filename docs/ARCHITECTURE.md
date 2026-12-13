@@ -1,6 +1,6 @@
 # bytesift — Architecture
 
-- **Status:** M1 to M3 done, M4 under way: counting by field is done, and several files open as one list in time order (13 December 2026).
+- **Status:** M1 to M3 done, M4 under way: counting by field is done, and several files open, search and count as one list in time order (13 December 2026).
 - **Companion docs:** [`README.md`](../README.md) (the results and how to try it),
   [`CONTRIBUTING.md`](../CONTRIBUTING.md) (the rules every change follows) and
   [`benchmarks/README.md`](../benchmarks/README.md) (how the speed tests are run).
@@ -542,11 +542,20 @@ column and its level field the second, named after the first file's; other
 fields share a column when their names match, and a file without one shows
 it empty.
 
-Search, the timeline and counts work on one file for now; with several open
-they say so. In the next step a search will run on every file with the same
-text, each file reading it against its own fields, so a condition on a field
-one file doesn't have simply doesn't match there; matches will show in the
-same merged order, and the timeline and counts will add up every file's.
+A search runs on every file with the same text, each file reading it
+against its own fields (ADR-025). It's refused only if every file refuses
+it; a file that can't run it, as `@ts` without a timestamp field, has no
+matches, the same rule as a condition on a field a file doesn't have.
+Matches show in the same merged order: each shard sends its matches as bits,
+and the core picks those lines out of the merged order, a byte per match.
+The timeline spans every file's times on one scale and adds up their bars,
+with a file's lines counted as untimed if it has no kept times. Counts add up
+every file's, and a file that can't count the field named counts its lines
+as without it.
+
+Choose fields lists every file's fields by name. Keeping one keeps it in each
+file that has it; the time column keeps each file's own timestamp field and
+the level column its own level field, whatever they're called.
 ---
 
 ## 6. Searching
@@ -1023,7 +1032,7 @@ loads nothing.
 | File column | With several files open, a column after the row number: each line's file, as its colour and its name, so the colour is never the only way to tell. Row numbers count within each file |
 | Record inspector | Beside the rows: the selected record in full, with its real line breaks, and its kept fields. Clicking a field's name counts its values |
 | Counts panel | In the inspector's place: a field's most common values among the matches on screen, each with its lines and a bar for its share, then the lines without it, the other values, and what the count cost. For numbers, the smallest, largest and average too. Click a value to add it to the search; Escape closes it (§6.8) |
-| Field picker | Choose fields: every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Keep up to eight. Count, beside any field, counts its values |
+| Field picker | Choose fields: every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Keep up to eight. Count, beside any field, counts its values. With several files, every file's fields by name, kept in each file that has them (§5.5) |
 | Scroll test | Started from the File page; switches to Lines and measures scrolling there (`benchmarks/README.md` §3) |
 | File list (M4) | The files open together, each with its format, line count and colour, and why one couldn't be placed by time |
 | Speed test panel (M4) | Runs the benchmarks in your own browser |
@@ -1455,8 +1464,17 @@ pair the merger read the times of 8,192 of 67,454 lines, placing the rest by
 block. In headless Chrome on the two-core test machine, three files of
 704,762 lines in all (JSON lines, CSV and logfmt over the same hours) were
 put in time order in 458 ms, and the order took 0.7 MB. Searching, the
-timeline and counts across files are the second step. Saved indexes, the
-sample outage, the speed test panel and the browser tests are still to come.
+timeline and counts across files are the second step.
+
+In the second step search, the timeline, counts and the field picker span
+several files (ADR-025). The gate now also runs 39 searches on each of the
+five merge sets and compares every match, and its place in the merged order,
+with the baseline; all agree. To check the gate can fail, I shifted the
+core's pick of matches by one row; it named three sets. In the browser, on
+the three files above, `status >= 500` gave the same 7,049 matches in the
+same order as the command line, answered from memory in 16 ms. Saved
+indexes, the sample outage, the speed test panel and the browser tests are
+still to come.
 
 ## 14. Risks
 

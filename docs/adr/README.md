@@ -35,3 +35,4 @@ replaces it, and the old one's status says which. New records start from
 | [ADR-022](022-review-against-apples-guidelines.md) | A review against Apple's guidelines: selection, system appearance, one main action | Accepted |
 | [ADR-023](023-counting-groups-values-as-equals-does.md) | Counting groups values the way `==` compares them, from memory where it's exact | Accepted |
 | [ADR-024](024-several-files-one-order.md) | Several files in one order: take the earliest next line, a byte a line | Accepted |
+| [ADR-025](025-searching-several-files.md) | Searching several files: each reads the search, matches follow the merged order | Accepted |
