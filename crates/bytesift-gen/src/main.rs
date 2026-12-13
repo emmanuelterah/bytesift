@@ -1,16 +1,17 @@
-//! `bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv|logfmt] [--out FILE]`
+//! `bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv|logfmt]
+//! [--scenario traffic|outage] [--out FILE]`
 //!
-//! Writes sample logs (JSON lines unless `--format` says otherwise) to FILE, or to
-//! standard output.
+//! Writes sample logs (JSON lines unless `--format` says otherwise; ordinary
+//! traffic unless `--scenario` says outage) to FILE, or to standard output.
 
-use bytesift_gen::OutputFormat;
+use bytesift_gen::{OutputFormat, Scenario};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv|logfmt] [--out FILE]";
+const USAGE: &str = "usage: bytesift-gen [--size-mb N] [--seed N] [--format jsonl|csv|logfmt] \
+                     [--scenario traffic|outage] [--out FILE]";
 
 /// Settings from the command line.
 struct Options {
@@ -18,6 +19,7 @@ struct Options {
     size_mb: u64,
     seed: u64,
     format: OutputFormat,
+    scenario: Scenario,
     /// `None` for standard output.
     out: Option<String>,
 }
@@ -68,6 +70,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, GenE
         size_mb: 100,
         seed: 42,
         format: OutputFormat::Jsonl,
+        scenario: Scenario::Traffic,
         out: None,
     };
     while let Some(flag) = args.next() {
@@ -89,6 +92,13 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, GenE
                     "csv" => OutputFormat::Csv,
                     "logfmt" => OutputFormat::Logfmt,
                     _ => return Err(GenError::Usage(format!("unknown format {value}"))),
+                }
+            }
+            "--scenario" => {
+                options.scenario = match value.as_str() {
+                    "traffic" => Scenario::Traffic,
+                    "outage" => Scenario::Outage,
+                    _ => return Err(GenError::Usage(format!("unknown scenario {value}"))),
                 }
             }
             other => return Err(GenError::Usage(format!("unknown option {other}"))),
@@ -128,7 +138,8 @@ fn run(options: &Options) -> Result<u64, GenError> {
 
 /// Writes the logs to `out`, flushes it and returns the record count.
 fn write_all(mut out: impl Write, options: &Options, target_bytes: u64) -> io::Result<u64> {
-    let lines = bytesift_gen::generate(options.format, options.seed, target_bytes, &mut out)?;
+    let (format, scenario, seed) = (options.format, options.scenario, options.seed);
+    let lines = bytesift_gen::generate_scenario(format, scenario, seed, target_bytes, &mut out)?;
     out.flush()?;
     Ok(lines)
 }

@@ -1,7 +1,8 @@
 //! Realistic sample logs that come out identical for the same seed.
 //!
-//! Ordinary background traffic, as JSON lines or CSV, for the speed tests. The
-//! scripted `payments-502` incident in `docs/ARCHITECTURE.md` comes in M4.
+//! Ordinary background traffic, as JSON lines, CSV or logfmt, for the speed
+//! tests, and the same traffic with a scripted outage on top (see
+//! [`Scenario::Outage`] and §12 of `docs/ARCHITECTURE.md`) for trying bytesift.
 //!
 //! To stay identical on every platform it uses its own random number
 //! generator, never reads the clock and never iterates a hash map.
@@ -82,6 +83,44 @@ pub enum OutputFormat {
     Logfmt,
 }
 
+/// What happens in the six hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scenario {
+    /// Ordinary traffic with a scattering of errors, for the speed tests.
+    Traffic,
+    /// The same traffic, with an outage on top. Three hours and eight minutes
+    /// in, a new version of `ledger` rolls out; four minutes later its pool of
+    /// database connections runs out and it slows to about 3 seconds; a
+    /// minute after that, `payments` times out waiting for it and the gateway
+    /// returns 502 for payment requests. Thirty minutes later the release is
+    /// rolled back, and things recover over five minutes. The background
+    /// events are those of [`Scenario::Traffic`] with the same seed.
+    Outage,
+}
+
+/// Minutes into the window at which each part of the outage happens.
+const DEPLOY_MIN: i64 = 188;
+const POOL_MIN: i64 = 192;
+const TIMEOUT_MIN: i64 = 193;
+const ROLLBACK_MIN: i64 = 222;
+const RECOVERED_MIN: i64 = 227;
+const MINUTE_MS: i64 = 60_000;
+
+/// Lines `ledger` writes about its release and rollback: when, into the
+/// window, in milliseconds, and what.
+const MARKERS: [(i64, &str); 4] = [
+    (DEPLOY_MIN * MINUTE_MS, "deploy started: ledger v2.14.0"),
+    (
+        DEPLOY_MIN * MINUTE_MS + 40_000,
+        "deploy finished: ledger v2.14.0 on 6 of 6 hosts",
+    ),
+    (ROLLBACK_MIN * MINUTE_MS, "rollback started: ledger v2.13.4"),
+    (
+        ROLLBACK_MIN * MINUTE_MS + 50_000,
+        "rollback finished: ledger v2.13.4 on 6 of 6 hosts",
+    ),
+];
+
 /// Written before the first CSV record.
 pub const CSV_HEADER: &str = "ts,level,service,status,latency_ms,path,trace_id,message\n";
 
@@ -90,47 +129,205 @@ pub fn generate_jsonl<W: Write>(seed: u64, target_bytes: u64, out: &mut W) -> io
     generate(OutputFormat::Jsonl, seed, target_bytes, out)
 }
 
-/// Writes about `target_bytes` of logs to `out` and returns the record count,
-/// excluding a CSV header. Output depends only on the arguments, and both
-/// formats carry the same events for the same seed.
+/// Writes about `target_bytes` of ordinary traffic to `out`; see
+/// [`generate_scenario`].
 pub fn generate<W: Write>(
     format: OutputFormat,
     seed: u64,
     target_bytes: u64,
     out: &mut W,
 ) -> io::Result<u64> {
-    let mut rng = SplitMix64::new(seed);
+    generate_scenario(format, Scenario::Traffic, seed, target_bytes, out)
+}
+
+/// Writes about `target_bytes` of logs of `scenario` to `out` and returns the
+/// record count, excluding a CSV header. Output depends only on the
+/// arguments, and every format carries the same events for the same seed.
+pub fn generate_scenario<W: Write>(
+    format: OutputFormat,
+    scenario: Scenario,
+    seed: u64,
+    target_bytes: u64,
+    out: &mut W,
+) -> io::Result<u64> {
+    let mut generator = Generator::new(format, scenario, seed, target_bytes);
+    let mut text = String::with_capacity(320);
+    while generator.next_into(&mut text) {
+        out.write_all(text.as_bytes())?;
+        text.clear();
+    }
+    Ok(generator.records())
+}
+
+/// Writes logs a step at a time, for callers that can't hold them all, such
+/// as the web app making the sample. Gives exactly the bytes of
+/// [`generate_scenario`] with the same arguments.
+#[derive(Debug, Clone)]
+pub struct Generator {
+    format: OutputFormat,
+    scenario: Scenario,
+    rng: SplitMix64,
     // Choices of one format use their own generator, so events match JSONL's.
-    let mut csv_rng = SplitMix64::new(seed ^ 0xC5F0_0000_0000_0001);
-    let mut logfmt_rng = SplitMix64::new(seed ^ 0x106F_0000_0000_0001);
-    let average = match format {
-        OutputFormat::Jsonl => AVERAGE_LINE_BYTES,
-        OutputFormat::Csv => AVERAGE_CSV_RECORD_BYTES,
-        OutputFormat::Logfmt => AVERAGE_LOGFMT_RECORD_BYTES,
-    };
-    let expected_lines = (target_bytes / average).max(1);
-    let step_ms = WINDOW_MS as f64 / expected_lines as f64;
-    let mut line = String::with_capacity(320);
-    let mut written = 0u64;
-    if format == OutputFormat::Csv {
-        out.write_all(CSV_HEADER.as_bytes())?;
-        written += CSV_HEADER.len() as u64;
-    }
-    let mut lines = 0u64;
-    while written < target_bytes {
-        line.clear();
-        let ts = EPOCH_MS + (lines as f64 * step_ms) as i64;
-        let event = next_event(&mut rng, ts);
-        match format {
-            OutputFormat::Jsonl => write_jsonl(&event, &mut line),
-            OutputFormat::Csv => write_csv(&event, &mut csv_rng, &mut line),
-            OutputFormat::Logfmt => write_logfmt(&event, &mut logfmt_rng, &mut line),
+    csv_rng: SplitMix64,
+    logfmt_rng: SplitMix64,
+    // The outage's choices use their own generator, so the background events
+    // stay those of ordinary traffic.
+    outage_rng: SplitMix64,
+    /// The next of [`MARKERS`] to write.
+    marker: usize,
+    step_ms: f64,
+    /// Background events so far, which set the next one's time.
+    events: u64,
+    records: u64,
+    written: u64,
+    target_bytes: u64,
+    header_written: bool,
+}
+
+impl Generator {
+    /// Starts writing about `target_bytes` of logs of `scenario`.
+    pub fn new(format: OutputFormat, scenario: Scenario, seed: u64, target_bytes: u64) -> Self {
+        let average = match format {
+            OutputFormat::Jsonl => AVERAGE_LINE_BYTES,
+            OutputFormat::Csv => AVERAGE_CSV_RECORD_BYTES,
+            OutputFormat::Logfmt => AVERAGE_LOGFMT_RECORD_BYTES,
+        };
+        let expected_lines = (target_bytes / average).max(1);
+        Generator {
+            format,
+            scenario,
+            rng: SplitMix64::new(seed),
+            csv_rng: SplitMix64::new(seed ^ 0xC5F0_0000_0000_0001),
+            logfmt_rng: SplitMix64::new(seed ^ 0x106F_0000_0000_0001),
+            outage_rng: SplitMix64::new(seed ^ 0x0A7A_6E00_0000_0001),
+            marker: 0,
+            step_ms: WINDOW_MS as f64 / expected_lines as f64,
+            events: 0,
+            records: 0,
+            written: 0,
+            target_bytes,
+            header_written: false,
         }
-        out.write_all(line.as_bytes())?;
-        written += line.len() as u64;
-        lines += 1;
     }
-    Ok(lines)
+
+    /// Appends the next piece to `out`: a CSV file's header first, then one
+    /// event with any outage markers due before it. False once about
+    /// `target_bytes` are written, with nothing appended.
+    pub fn next_into(&mut self, out: &mut String) -> bool {
+        if self.format == OutputFormat::Csv && !self.header_written {
+            self.header_written = true;
+            out.push_str(CSV_HEADER);
+            self.written += CSV_HEADER.len() as u64;
+            return true;
+        }
+        if self.written >= self.target_bytes {
+            return false;
+        }
+        let before = out.len();
+        let ts = EPOCH_MS + (self.events as f64 * self.step_ms) as i64;
+        let mut events = Vec::with_capacity(2);
+        if self.scenario == Scenario::Outage {
+            while let Some(&(at, message)) = MARKERS.get(self.marker) {
+                if EPOCH_MS + at > ts {
+                    break;
+                }
+                self.marker += 1;
+                events.push(marker(&mut self.outage_rng, EPOCH_MS + at, message));
+            }
+        }
+        let mut event = next_event(&mut self.rng, ts);
+        if self.scenario == Scenario::Outage {
+            disrupt(&mut event, &mut self.outage_rng);
+        }
+        events.push(event);
+        for event in &events {
+            match self.format {
+                OutputFormat::Jsonl => write_jsonl(event, out),
+                OutputFormat::Csv => write_csv(event, &mut self.csv_rng, out),
+                OutputFormat::Logfmt => write_logfmt(event, &mut self.logfmt_rng, out),
+            }
+        }
+        self.written += (out.len() - before) as u64;
+        self.events += 1;
+        self.records += events.len() as u64;
+        true
+    }
+
+    /// Records written so far, excluding a CSV header.
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+}
+
+/// How strongly the outage shows at `ts_ms`: 0 before the pool runs out, 1
+/// until the rollback, then falling to 0 over the recovery.
+fn intensity(ts_ms: i64) -> f64 {
+    let into = ts_ms - EPOCH_MS;
+    let (pool, rollback, recovered) = (
+        POOL_MIN * MINUTE_MS,
+        ROLLBACK_MIN * MINUTE_MS,
+        RECOVERED_MIN * MINUTE_MS,
+    );
+    if into < pool || into >= recovered {
+        0.0
+    } else if into < rollback {
+        1.0
+    } else {
+        1.0 - (into - rollback) as f64 / (recovered - rollback) as f64
+    }
+}
+
+/// Turns `event` into part of the outage, if the dice say so at its time:
+/// ledger's exhausted pool and slow queries, payments timing out on ledger,
+/// and the gateway's 502s for payment requests.
+fn disrupt(event: &mut Event, rng: &mut SplitMix64) {
+    let p = intensity(event.ts_ms);
+    let roll = rng.next_f64();
+    let jitter = rng.next_u64() % 400;
+    let timing_out = event.ts_ms - EPOCH_MS >= TIMEOUT_MIN * MINUTE_MS;
+    if p == 0.0 {
+        return;
+    }
+    match event.service {
+        "ledger" if roll < p * 0.6 => {
+            event.level = "ERROR";
+            event.status = 503;
+            event.message = "pool exhausted: 50/50 in use";
+            event.latency_ms = 2_800 + jitter;
+        }
+        "ledger" if roll < p => {
+            event.level = "WARN";
+            event.message = "slow query: waited for a database connection";
+            event.latency_ms = 1_500 + jitter * 4;
+        }
+        "payments" if timing_out && roll < p * 0.7 => {
+            event.level = "ERROR";
+            event.status = 504;
+            event.message = "upstream timeout after 3000ms (ledger)";
+            event.latency_ms = 3_000 + jitter / 8;
+        }
+        "api-gateway" if timing_out && event.path.contains("/payments/") && roll < p * 0.6 => {
+            event.level = "ERROR";
+            event.status = 502;
+            event.message = "bad gateway: payments upstream timed out";
+            event.latency_ms = 3_001 + jitter / 4;
+        }
+        _ => {}
+    }
+}
+
+/// A line `ledger` writes about a release or rollback at `ts_ms`.
+fn marker(rng: &mut SplitMix64, ts_ms: i64, message: &'static str) -> Event {
+    Event {
+        ts_ms,
+        level: "INFO",
+        service: "ledger",
+        status: 200,
+        latency_ms: 0,
+        path: "/internal/deploy",
+        trace_id: rng.next_u64(),
+        message,
+    }
 }
 
 /// One log event, before it is written in a format.
@@ -357,6 +554,76 @@ mod tests {
         assert!(last_csv.starts_with("2026-11-28T1"), "{last_csv}");
         assert!(n > 0 && m > 0);
     }
+
+    fn outage(format: OutputFormat, bytes: u64) -> String {
+        let mut v = Vec::new();
+        generate_scenario(format, Scenario::Outage, 42, bytes, &mut v).unwrap();
+        String::from_utf8(v).unwrap()
+    }
+
+    #[test]
+    fn the_outage_tells_its_story_in_order() {
+        let text = outage(OutputFormat::Jsonl, 4_000_000);
+        let at = |needle: &str| text.find(needle).unwrap_or(usize::MAX);
+        // The release, then the pool, then the timeouts and 502s, then the rollback.
+        let order = [
+            at("deploy started: ledger v2.14.0"),
+            at("deploy finished"),
+            at("pool exhausted: 50/50 in use"),
+            at("upstream timeout after 3000ms (ledger)"),
+            at("bad gateway: payments upstream timed out"),
+            at("rollback started"),
+            at("rollback finished"),
+        ];
+        assert!(order.iter().all(|&i| i != usize::MAX), "{order:?}");
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // The 502s are a spike: none before 11:13 or after 11:47.
+        for line in text.lines().filter(|l| l.contains("\"status\":502")) {
+            if line.contains("bad gateway: payments") {
+                assert!(
+                    line.contains("T11:1")
+                        || line.contains("T11:2")
+                        || line.contains("T11:3")
+                        || line.contains("T11:4"),
+                    "{line}"
+                );
+            }
+        }
+        let spike = text
+            .lines()
+            .filter(|l| l.contains("bad gateway: payments"))
+            .count();
+        assert!(spike > 50, "{spike} gateway errors");
+    }
+
+    #[test]
+    fn the_outage_keeps_the_ordinary_traffic_around_it() {
+        let mut traffic = Vec::new();
+        generate_jsonl(42, 2_000_000, &mut traffic).unwrap();
+        let traffic = String::from_utf8(traffic).unwrap();
+        let with_outage = outage(OutputFormat::Jsonl, 2_000_000);
+        // The first three hours are identical.
+        let before = |t: &str| t.lines().take_while(|l| !l.contains("T11:08")).count();
+        let n = before(&traffic);
+        assert!(n > 1000);
+        assert!(traffic.lines().take(n).eq(with_outage.lines().take(n)));
+        // Every format carries the outage.
+        for format in [OutputFormat::Csv, OutputFormat::Logfmt] {
+            assert!(outage(format, 2_000_000).contains("pool exhausted: 50/50 in use"));
+        }
+    }
+
+    #[test]
+    fn the_outage_matches_its_pinned_fingerprint() {
+        let v = outage(OutputFormat::Jsonl, 300_000).into_bytes();
+        let fnv = v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        assert_eq!((v.len(), fnv), PINNED_OUTAGE_FINGERPRINT);
+    }
+
+    /// Length and FNV-1a hash of the outage as JSON lines, seed 42, 300,000 bytes.
+    const PINNED_OUTAGE_FINGERPRINT: (usize, u64) = (300_049, 12_130_511_269_912_801_191);
 
     /// Length and FNV-1a hash of `generate_jsonl(42, 100_000)`.
     const PINNED_FINGERPRINT: (usize, u64) = (100_013, 484_638_791_454_252_681);
