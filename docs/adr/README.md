@@ -36,3 +36,6 @@ replaces it, and the old one's status says which. New records start from
 | [ADR-023](023-counting-groups-values-as-equals-does.md) | Counting groups values the way `==` compares them, from memory where it's exact | Accepted |
 | [ADR-024](024-several-files-one-order.md) | Several files in one order: take the earliest next line, a byte a line | Accepted |
 | [ADR-025](025-searching-several-files.md) | Searching several files: each reads the search, matches follow the merged order | Accepted |
+| [ADR-026](026-saved-indexes-only-when-asked.md) | Saved indexes, only when asked, checked before they're used | Accepted |
+| [ADR-027](027-sample-and-speed-test-in-the-page.md) | The sample outage and the speed test run in the page | Accepted |
+| [ADR-028](028-checking-three-browser-engines.md) | Checking the built site in three browser engines against the baseline | Accepted |

@@ -184,7 +184,8 @@ bytesift/
 │  ├─ src/bench/         the file-reading speed test page (bench.html)
 │  ├─ src/baseline/      a plain TypeScript version of searching: the check on
 │  │                     bytesift's answers, and (M4) for fair speed tests
-│  └─ scripts/           the engine build, and the gate that compares answers
+│  └─ scripts/           the engine build, the gate that compares answers, and
+│                        the check of the built site in three browser engines
 ├─ scripts/              checks run by CI, like the line-length check
 ├─ benchmarks/           speed tests and their results
 └─ docs/                 this document
@@ -493,11 +494,41 @@ record of generated JSON lines and CSV files, along with every block summary.
 In the browser, the values each engine shows match the command line's on
 every row checked, in Chromium, Firefox and WebKit.
 
-### 5.4 Saved indexes (M4)
+### 5.4 Saved indexes
 
-A shard will be able to save its index and stored fields into the browser's
-private storage, labelled so that the same file is recognised later. Reopening
-the file then takes moments instead of re-reading it.
+A file can be remembered: each shard's index and stored fields are saved in
+the browser's private storage, and opening the same file again restores them
+instead of reading it (ADR-026). Nothing is saved unless someone asks, with
+"Remember this file" on the File page, because the stored fields are real
+values from the log. "Forget this file" and the storage panel (§9) delete
+them.
+
+The core writes a shard as bytes and reads them back
+(`bytesift_core::saved`): its index, then each kept column with its missing
+markers and statistics, then the block summaries, after a tag and a version
+and before a checksum. Restoring refuses bytes of another version, bytes that
+fail the checksum, and any length larger than the bytes left, so damaged bytes
+can't ask for huge memory. A test saves and restores a store with every kind of
+column, a widened number column and values that couldn't be stored, compares
+every cell, summary and statistic, and checks that damaged, cut short and
+foreign bytes are refused.
+
+A saved index is labelled by the file's name, size and modification time,
+like an unpacked copy, and used only if a hash of the file's first and last
+64 KB still matches. It's written under a named lock: each shard's bytes, then
+the file's details, each flushed, then a "complete" marker with every part's
+size. It's read under the same lock, shared, and used only if the marker, the
+sizes, the versions and the hash all check out. A saved index that won't
+restore is deleted, and the file is read as usual. Choosing other fields for a
+remembered file saves it again.
+
+On a 500 MB file of JSON lines (2,912,227 lines), in headless Chrome on two
+cores, opening and storing its fields took 2.4 s; remembering it wrote
+44.5 MB in 0.9 s; reopening it took 0.4 s, 139 ms of that restoring its two
+shards, and every search gave the same matches. Restoring has one cost:
+each shard copies the saved bytes into its engine before building the columns,
+so the engine reserved 91.9 MB instead of 51.8 MB. Later work reuses that
+memory, but it's never given back. Restoring a column at a time would avoid it.
 
 ### 5.5 Several files at once
 
@@ -1034,9 +1065,11 @@ loads nothing.
 | Counts panel | In the inspector's place: a field's most common values among the matches on screen, each with its lines and a bar for its share, then the lines without it, the other values, and what the count cost. For numbers, the smallest, largest and average too. Click a value to add it to the search; Escape closes it (§6.8) |
 | Field picker | Choose fields: every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Keep up to eight. Count, beside any field, counts its values. With several files, every file's fields by name, kept in each file that has them (§5.5) |
 | Scroll test | Started from the File page; switches to Lines and measures scrolling there (`benchmarks/README.md` §3) |
-| File list (M4) | The files open together, each with its format, line count and colour, and why one couldn't be placed by time |
-| Speed test panel (M4) | Runs the benchmarks in your own browser |
-| Sample loader (M4) | Creates the sample outage file and opens it |
+| File list | The files open together, each with its format, line count and colour, why one couldn't be placed by time, and whether it's remembered |
+| Remember this file | On the File page, beside the file's details: saves its index and kept fields in this browser, or with Forget this file, deletes them (§5.4). Offered once the fields are read, and never for the sample |
+| Storage panel | On the File page: every saved index and unpacked copy in this browser, with its size and date, each with Delete, and Delete all (§9) |
+| Speed test panel | On the File page: times four searches on the files open and saves the results (§11) |
+| Sample loader | Open a sample outage, on the welcome screen: makes the sample outage in the page and opens it, then shows the guide's three searches above its lines (§12) |
 
 ### 8.3 Reading records
 
@@ -1147,9 +1180,12 @@ Everything the app needs is part of the build, and (M4) it will keep working
 offline after the first visit.
 
 The only things bytesift ever writes are in the browser's private storage:
-unpacked gzip files, sample files, and (M4) saved indexes. A storage panel
-(M4) will show how much space each one uses and let you delete them. Log
-content is never written to the browser console or included in error messages.
+unpacked copies of gzip files, and the saved indexes of files you chose to
+remember (§5.4). The sample outage is made in memory and never written. The
+File page's storage panel lists everything stored, with its size and date, and
+deletes any of it, or all of it. An unpacked copy that an open file is read from
+can only be deleted once the file is closed. Log content is never written to
+the browser console or included in error messages.
 
 ---
 
@@ -1167,6 +1203,7 @@ caniuse in November 2026:
 | Built-in gzip decompression | Opening gzipped files | 80 | 113 | 16.4 |
 | Writing private storage from a worker, with synchronous calls | Unpacked copies, samples, saved indexes | 108 | 111 | 16.4 |
 | Named locks (Web Locks) | One writer at a time for stored copies | 69 | 96 | 15.4 |
+| Listing a folder of private storage | The storage panel | 86 | 111 | 15.2 |
 
 So the minimums are **Chrome and Edge 108, Firefox 114 and Safari 16.4**.
 
@@ -1186,7 +1223,9 @@ minimum for the features and not yet as a promise for the whole app. If it
 turns out to fail, the fix is for the page to start the shards and hand each
 one a direct line to the coordinator.
 
-From M4, automated tests run in all three browser engines.
+`npm run check-browsers` drives the built site in Playwright's Chromium,
+Firefox and WebKit and compares what each shows with the baseline (ADR-028,
+§13.4). Those are current engines, not the minimum versions above.
 
 I've left some things out on purpose: shared memory between workers (it needs
 special server headers), Chrome's own file-picker API (other browsers don't
@@ -1234,6 +1273,12 @@ typical (median) result and the slow end (95th percentile). Every saved result
 records the machine, the browser and version, and the exact code version, and
 lives in `benchmarks/results/`.
 
+Searches 2 to 5 can be timed by anyone, on their own files, from the File
+page's search speed test (ADR-027). It runs each on every open file, fresh
+each time, never reused or narrowed, shows the typical time and the slow end,
+and saves a report with the browser and the files. It leaves the search on
+screen as it was.
+
 ---
 
 ## 12. The sample outage
@@ -1242,7 +1287,7 @@ lives in `benchmarks/results/`.
 byte, every time you give it the same seed. I wrote it for two reasons: the
 speed tests need repeatable files, and anyone trying bytesift should be able to
 load a sample and solve a realistic incident in three searches. The same Rust
-code runs on the command line and (M4) inside the web app.
+code runs on the command line and inside the web app.
 
 To keep the output identical everywhere, it uses its own small random number
 generator (SplitMix64) rather than a library that might change between
@@ -1251,8 +1296,8 @@ time, 2026-11-28 at 08:00 UTC. And it never relies on anything whose order
 could vary between runs. A test checks that the same seed always produces the
 same bytes.
 
-Today it produces six hours of ordinary background traffic. In M4 it will
-tell a story. Over a six-hour window, five services (`api-gateway`,
+By default it produces six hours of ordinary background traffic. With
+`--scenario outage` it tells a story. Over a six-hour window, five services (`api-gateway`,
 `payments`, `ledger`, `auth` and `healthcheck`) handle normal daily traffic
 with the usual scattering of errors. Three hours and eight minutes in, a new
 version of `ledger` starts rolling out. Four minutes later, ledger's pool of
@@ -1262,14 +1307,16 @@ responses go from about 40 milliseconds to 3 seconds. A minute after that,
 gateway starts returning 502 errors for payment requests. Half an hour later
 the release is rolled back, and things recover over about five minutes.
 
-After loading the sample, the app will suggest three searches that walk you to
-the cause:
+The welcome screen offers "Open a sample outage". The page makes it with the
+same Rust code, in the coordinator, as 64 MB of JSON lines from seed 42, held
+in memory and never written to storage (ADR-027). A guide above its lines then
+offers three searches, each run with a click, that walk you to the cause:
 
-1. `status == 502` shows the spike on the timeline.
-2. `service == "payments" level == "ERROR"` shows the payment errors all
-   blaming ledger.
-3. Looking at `ledger` just before the spike shows the deployment, then the
-   exhausted connection pool. That's the cause.
+1. `status == 502` shows the spike on the timeline, from 11:13 to about 11:47.
+2. `service == "payments" AND level == "ERROR"` shows the payment errors,
+   nearly all timing out on ledger.
+3. `ledger`'s release and errors between 11:07 and 11:14 show the deployment at
+   11:08, then the exhausted connection pool. That's the cause.
 
 The sample generator writes the same events as JSON lines, CSV or logfmt, at
 any size; a gzipped file is one of them compressed with `gzip`.
@@ -1288,7 +1335,7 @@ else depends on the answer.
 | M1 | Foundations | Project set-up, the coordinator and shards, the line index, gzip support, custom scrolling | File reading speed is measured in Chrome, Firefox and Safari | Done in Chrome and Edge (§13.1) |
 | M2 | Indexing and viewing | Stored field values, block summaries, logfmt and CSV, safe CSV splitting, the field picker | A 2 GB file scrolls smoothly in all three browsers | Done in Chrome and Edge (§13.2) |
 | M3 | Searching | Reading searches, answering from memory, the quick text check, result sets, the timeline | Searches give the same answers as the TypeScript baseline on every test file | Done (§13.3) |
-| M4 | Polish and proof | Several files at once, counting by field, the sample outage, a speed test panel, saved indexes, a storage panel, tests in three browsers, gzip in all three | Measured results are published in the README, and merged files and counts agree with the baseline | Under way: counting and merged files done (§13.4) |
+| M4 | Polish and proof | Several files at once, counting by field, the sample outage, a speed test panel, saved indexes, a storage panel, tests in three browsers, gzip in all three | Measured results are published in the README, and merged files and counts agree with the baseline | Built and checked in three engines (§13.4); Firefox and Safari still to measure on real machines |
 
 Firefox and Safari still have to be measured on real machines for M1 and M2;
 the headless runs so far are in §13.2.
@@ -1472,9 +1519,26 @@ five merge sets and compares every match, and its place in the merged order,
 with the baseline; all agree. To check the gate can fail, I shifted the
 core's pick of matches by one row; it named three sets. In the browser, on
 the three files above, `status >= 500` gave the same 7,049 matches in the
-same order as the command line, answered from memory in 16 ms. Saved
-indexes, the sample outage, the speed test panel and the browser tests are
-still to come.
+same order as the command line, answered from memory in 16 ms.
+
+The sample outage is made in the page (§12). In headless Chrome on the
+two-core machine, it was written and opened in 1.2 s, and its three guided
+searches showed the 502 spike and ledger's release followed by its exhausted
+pool. The search speed test panel (§11) ran on two files of 564,080 lines in
+all and left the search on screen as it was.
+
+Saved indexes and the storage panel are built (§5.4, §9): reopening a
+remembered 500 MB file took 0.4 s instead of 2.4 s.
+
+The browser check (ADR-028) runs the built site in Playwright's Chromium,
+Firefox and WebKit. In each engine it checks 43 answers against the baseline:
+line counts, a field's counts, four searches' matches and first rows on JSON
+lines, CSV, logfmt and gzipped logfmt files of 20 MB, the same searches on two
+of them merged, the sample made in the page, and a remembered file reopened
+after a reload; and that no request was made and no error logged. All 43
+agree in all three engines, which took 21 to 29 s each on two cores. To check
+it can fail, I made restored text columns give each value the next value's
+code; it named the remembered file's search on `service`.
 
 ## 14. Risks
 
@@ -1517,12 +1581,6 @@ means guessing the separator and whether the first row is a header, and both
 guesses can be wrong in ways that are hard to notice: a wrong separator
 gives every row the wrong columns. I'll decide once I've seen how often real
 exports need it.
-
-**Whether saved indexes are on by default.** Saving an index makes reopening a
-file nearly instant, but it leaves a summary of the file in the browser's
-storage. That's convenient for most people and unwelcome for some. Turning it
-on by default with a clear way to delete it, or off by default with a clear way
-to enable it, are both reasonable. I'll decide when I build it in M4.
 
 **Whether counting becomes part of the search language.** For now, counting
 is picked on screen, next to the search. Writing it into the search, as in

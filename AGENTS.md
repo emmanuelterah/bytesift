@@ -74,6 +74,7 @@ npm run typecheck
 npm run build       # production build, with the security policy applied
 npm run preview     # serve that build locally
 npm run check-baseline   # bytesift's answers against the TypeScript baseline
+npm run check-browsers   # the built site in three browser engines, against the baseline
 
 # Sample data
 cargo run --release -p bytesift-gen -- --size-mb 100 --seed 42 --out sample.jsonl
@@ -92,6 +93,7 @@ cargo run --release -p bytesift-gen -- --size-mb 100 --seed 42 --out sample.json
   `npm run preview` (not `npm run dev`, which doesn't apply the security
   policy). Lines must load at the top, the middle and the end. The browser
   console must have no errors. The top bar must show no request warning.
+  For changes to the workers or browser storage, also `npm run check-browsers`.
 
 Report what you actually ran and what it showed. If a check couldn't be run,
 say so; don't describe it as passing.

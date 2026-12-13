@@ -220,6 +220,7 @@ merged until they pass. One check is too slow for every push and is run by hand.
 | TypeScript is type-correct, and the site builds | `tsc` in strict mode, as part of `npm run build` | Every push |
 | No known vulnerable dependencies | `cargo audit`, and `npm audit` at high severity | Every push |
 | Searches give the same rows as the TypeScript baseline | `npm run check-baseline` in `web/` | By hand, for any change to what a search matches |
+| The built site gives the baseline's answers in Chromium, Firefox and WebKit | `npm run check-browsers` in `web/`, after `npm run build` | By hand, for any change to the web app's workers, storage or what it shows |
 
 The rest (the architecture, accurate descriptions, plain language, no races,
 batching) are checked by reading the change carefully before it's merged.

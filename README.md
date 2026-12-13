@@ -9,7 +9,7 @@ every CPU core. The file stays on your disk the whole time, and the page is lock
 send anything anywhere. I built bytesift to prove those claims with measurements, and its
 answers with an independent second implementation.
 
-**Rust → WebAssembly · SolidJS · strict TypeScript · hexagonal core · MIT · M1–M3 done**
+**Rust → WebAssembly · SolidJS · strict TypeScript · hexagonal core · MIT · M1–M3 done, M4 built**
 
 ---
 
@@ -33,6 +33,8 @@ has the full write-up of each milestone.
 | The same searches in Chromium, Firefox and WebKit, 700,000 records | From memory in **0.01 s**, text in **0.2–0.3 s**, alike in all three |
 | 1,071 searches on 6 files, against a separate TypeScript version | **0** differences in **32.4 M** rows compared |
 | One rule broken in the engine on purpose (`!=`) | Caught by the comparison, both searches named |
+| Reopening a remembered 500 MB file, two cores (headless Chrome) | **0.4 s** instead of 2.4 s, the same answers |
+| The built site in Chromium, Firefox and WebKit: counts, searches, merged files, gzip, the sample, a reopened file | **0** of 43 answers differ from the TypeScript version, in each engine |
 
 ## The idea in one picture
 
@@ -82,7 +84,8 @@ npm run dev                                              # open http://localhost
 
 Open `sample.jsonl` in the page, then try `level == "ERROR"`, drag across the timeline to
 search a stretch of time, or type `"connection reset"`. The same seed always makes the same
-file.
+file. Or choose "Open a sample outage" on the welcome screen: the page makes a 64 MB incident
+itself and offers three searches that find its cause.
 
 <details>
 <summary><b>Make other sample files</b></summary>
@@ -125,6 +128,22 @@ npm run check-baseline -- awkward                        # only the files with "
 
 It makes three generated files and three deliberately awkward ones, runs every search through
 both versions, and prints the first differing rows if any search disagrees.
+
+</details>
+
+<details>
+<summary><b>Check the built site in Chromium, Firefox and WebKit</b></summary>
+
+```sh
+cd web
+npx playwright-core install chromium firefox webkit      # once
+npm run build
+npm run check-browsers                                   # all three engines, about 30 s each
+npm run check-browsers -- firefox                        # one engine
+```
+
+It opens test files in each engine as a person would, and compares line counts, counts,
+searches, merged files, the sample outage and a remembered file with the TypeScript version.
 
 </details>
 
@@ -204,7 +223,7 @@ every edge case, are in [Searching](docs/ARCHITECTURE.md#6-searching) and the gr
 | M1 | Foundations | A browser can read a local file at close to native speed, on every core | Done |
 | M2 | Indexing and viewing | A 2 GB file scrolls with no missed frames, in a fixed memory budget | Done |
 | M3 | Searching | Searches give the same rows as a separate implementation, on every test file | Done |
-| M4 | Polish and proof | Several files merged by time, counts by field, gzip and all three browsers tested | Under way: counts by field and several files done |
+| M4 | Polish and proof | Several files merged by time, counts by field, gzip and all three browsers tested | Built and checked in three engines; Firefox and Safari to measure on real machines |
 
 Chromium and Firefox also pass the scrolling test in headless runs. WebKit's headless build
 misses it on painting, with bytesift's own work still under 1 ms a frame, so Firefox and Safari
@@ -222,8 +241,8 @@ replacement for a hosted log platform. Here's where it stands, plainly:
 | Live logs | A file as it is when opened | Following a file as it grows isn't planned |
 | Formats | JSON lines, logfmt and CSV with commas and a header | Tabs, semicolons and headerless CSV are [yet to decide](docs/ARCHITECTURE.md#15-yet-to-decide) |
 | Free-form text | Plain text search only | Describing your own line format, later |
-| Reopening | Each open re-reads the file | Saved indexes, so reopening takes moments (M4) |
-| Browsers | Measured in Chrome and Edge | Firefox and Safari on real machines, tests in all three (M4) |
+| Reopening | A file you choose to remember reopens from its saved index in this browser | Nothing is saved unless asked; old saves aren't cleared on their own |
+| Browsers | Measured in Chrome and Edge; answers checked in Chromium, Firefox and WebKit | Firefox and Safari speed on real machines |
 
 ## Project layout
 
@@ -238,10 +257,10 @@ web/
   src/workers/     the coordinator and the shards
   src/ui/          the top bar, search field, and the Lines, Timeline and File pages
   src/baseline/    the plain TypeScript version that checks the engine's answers
-  scripts/         the engine build and the answer check
+  scripts/         the engine build, the answer check, and the check in three browsers
 benchmarks/        the speed tests and their saved results
 docs/              the full design, with every measurement
-docs/adr/          twenty decision records, one per significant choice
+docs/adr/          twenty-eight decision records, one per significant choice
 scripts/           checks that run on every push, like the line-length check
 ```
 
@@ -260,14 +279,14 @@ it's handed, and everything that touches the outside world sits in the thin laye
   or in error messages.
 - **Strict checks on every push.** `rustfmt`, `cargo clippy` with warnings as errors (for the
   browser target too), TypeScript in strict mode, every public item documented, lines of at most
-  100 characters, and 102 engine tests. The full rules are in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+  100 characters, and 117 engine tests. The full rules are in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Read more
 
 | Document | What's in it |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | The whole design: every decision, its reasons, the measurements and the risks |
-| [`docs/adr/`](docs/adr/README.md) | Twenty short decision records: each choice, its context and what it costs |
+| [`docs/adr/`](docs/adr/README.md) | Twenty-eight short decision records: each choice, its context and what it costs |
 | [`benchmarks/README.md`](benchmarks/README.md) | How the speed tests work, and how to run them in your own browser |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | The rules every change follows, and which of them are checked automatically |
 | [`AGENTS.md`](AGENTS.md) | A short guide for coding assistants working on the repository |
