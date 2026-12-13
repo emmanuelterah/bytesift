@@ -12,6 +12,7 @@ pub mod index;
 pub mod json;
 pub mod level;
 pub mod logfmt;
+pub mod merge;
 pub mod pages;
 pub mod query;
 pub mod schema;
