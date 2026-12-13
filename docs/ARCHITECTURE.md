@@ -1,6 +1,6 @@
 # bytesift — Architecture
 
-- **Status:** M1 to M3 done, M4 next (29 November 2026).
+- **Status:** M1 to M3 done, M4 under way: counting by field is done (13 December 2026).
 - **Companion docs:** [`README.md`](../README.md) (the results and how to try it),
   [`CONTRIBUTING.md`](../CONTRIBUTING.md) (the rules every change follows) and
   [`benchmarks/README.md`](../benchmarks/README.md) (how the speed tests are run).
@@ -831,26 +831,42 @@ says so instead of reading the file, in a placeholder of the same height so
 nothing below it moves. Lines without a time are counted and shown as a
 number beside the date.
 
-### 6.8 Counting by field (M4)
+### 6.8 Counting by field
 
-Searching finds the lines; counting says what they have in common. Picking a
-field, from the field picker or by clicking one in a record's details, shows
-its most common values among the current search's matches, with how many
-lines have each, such as errors by service. Twenty values are shown at most,
-with the rest added up as "other". Clicking a value adds it to the search,
-so `level == error` becomes `level == error AND service == "ledger"`.
+Searching finds the lines; counting says what they have in common. Clicking a
+column's name above the rows, a field's name in a record's details, or Count
+beside any field in Choose fields shows that field's most common values among
+the matches on screen (or every line, with no search), with how many lines
+have each, such as errors by service. Twenty values are shown at most, with
+the rest added up as "other", and lines without the field as "No value".
+Clicking a value adds it to the search, so `level == "ERROR"` becomes
+`level == "ERROR" AND service == "ledger"`; clicking No value adds
+`NOT service EXISTS`. While the panel is open, the field is counted again
+each time a search finishes or is cleared, so the counts always describe the
+lines beside them.
 
-A kept field is counted from memory. Each shard counts the codes of its
-matching rows, which takes a few milliseconds even for millions of lines,
-and the coordinator adds the counts up and turns the codes back into text.
-For a kept number field, bytesift shows the smallest, largest and average
-value instead, since counting every distinct number rarely helps.
+Values are grouped the way `==` compares them (ADR-023): a value that reads as
+a number is that number, so `500`, `"500"` and `5e2` are one value, and any
+other value is its decoded text. That way the search a click adds finds the
+lines that were counted. Values that read as times are the exception: they're
+grouped by their text, while `==` compares them as times, so a click can find
+a few more lines than were counted.
 
-A field that isn't kept has to be read from each matching record, the same
-way the raw text is searched, with the same progress line and the same
-limits on memory. Each shard keeps at most 100,000 distinct values; past
-that, the counts are marked as partial rather than growing without limit.
-The gate checks every count against the baseline, as it does for searches.
+A kept field is counted from memory wherever memory holds the value exactly:
+text and small numbers always, 32-bit floats in blocks where none was rounded,
+and levels that were written one way only. Each shard counts the codes of its
+matching rows, which takes a few milliseconds even for millions of lines.
+The rest of the rows (all of them for a field that isn't kept, or a time
+field) have their records read, the same way a search reads the rows it can't
+settle, with a progress line. For numbers, the panel also shows the smallest,
+largest and average value, when at least half the lines with the field hold a
+number.
+
+Each shard counts at most 100,000 distinct values; past that, lines with a new
+value are added up as uncounted and the panel says the counts are partial,
+rather than letting memory grow without limit. Shards send every value they
+counted, and the coordinator adds them up. The gate checks every value of
+every count against the baseline, as it does for searches (§13.3).
 
 ---
 
@@ -874,13 +890,17 @@ the same one.
 | `rows` | Up to 200 rows from a position, in the file or in a finished search's matches | `rows` |
 | `search` | Run this text, replacing any search still running | `searchStarted`, `searchCleared` or `searchMistake`; then `searchProgress` and `searchDone` |
 | `histogram` | Rows, or a search's matches, over time in at most this many bars | `histogram`, or why there is none |
+| `count` | Count a field's values among every row or a search's matches, replacing any running count | `countStarted`; then `countProgress` and `countDone` |
 | `setFields` | Keep these fields instead | `fieldsStarted`, then the field messages again |
 | `close` | Close the file | — |
 
-Anything that fails replies with `error`, or `searchFailed` and
-`fieldsFailed` for work already under way. Field and search messages also
-carry a `run` number: each set of fields stored, and each search, is a new
-run, and the page ignores messages from runs it has replaced.
+Anything that fails replies with `error`, or `searchFailed`, `countFailed`
+and `fieldsFailed` for work already under way. Field, search and count
+messages also carry a `run` number: each set of fields stored, each search
+and each count is a new run, and the page ignores messages from runs it has
+replaced. Searches and counts share one numbering, since a shard holds one of
+either at a time: a new search stops a count, and a count waits for a search
+to finish.
 
 **Coordinator to shard.**
 
@@ -890,13 +910,15 @@ run, and the page ignores messages from runs it has replaced.
 | `storeFields` | Read the slice again and store these fields; a newer run stops an older one |
 | `rows` | Rows from a shard-local position, in the slice or in a finished search's matches |
 | `search` | Run this standard form, narrowing an earlier run if given, and keep these finished runs |
-| `stopSearch` | Stop any unfinished search |
+| `stopSearch` | Stop any unfinished search or count |
+| `count` | Count a field's values among the slice's rows or a finished search's matches |
 | `timeRange` | The first and last time in the kept timestamp field |
 | `histogram` | Count rows, or a search's matches, into bars of this width |
 
 A shard answers with `progress` and `indexed`, `fieldsProgress` and
-`fieldsStored`, `rows`, `searchProgress` and `searchDone`, `timeRange` and
-`histogram`, or one of `fieldsFailed`, `searchFailed` and `error`. `indexed`
+`fieldsStored`, `rows`, `searchProgress` and `searchDone`, `countProgress`
+and `countDone`, `timeRange` and `histogram`, or one of `fieldsFailed`,
+`searchFailed`, `countFailed` and `error`. `indexed`
 carries the shard's quote count for CSV, which the check in §4.2 needs.
 
 A few habits keep this fast and predictable. Showing a page of lines costs one
@@ -973,12 +995,12 @@ loads nothing.
 | File page | Everything bytesift knows about the file and what it costs (size, format, rows, workers, indexing time and speed, memory, the request count), the kept fields with Choose fields, and the scroll test and speed test |
 | Search field | Where searches are typed. Enter searches, Escape clears, and the line below then offers Restore search until something else is typed or searched; `/` jumps here from anywhere. Field names, keywords, operators and values are each set in their own tone as they're typed. While a field name is being typed, a list offers the kept and found fields that fit: the arrows choose, Tab completes, Escape closes. A mistake is underlined under the exact word, with the reason below. The field shows the matches and the time; the line below says what it cost to find them |
 | Timeline page | Lines or matches over time, with errors in their own lane, filling the page (§6.7). Hover, or use the arrow keys, to read a bar; drag, or press Enter, to search its time; Show the matching lines goes to Lines |
-| Lines page | The log table: the scrolling rows: a level bar, the row number, a column for each kept field, then the record as written. After a search, only the matches, each with its row number in the file |
-| Record inspector | Beside the rows: the selected record in full, with its real line breaks, and its kept fields |
-| Field picker | Choose fields: every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Keep up to eight |
+| Lines page | The log table: the scrolling rows: a level bar, the row number, a column for each kept field, then the record as written. After a search, only the matches, each with its row number in the file. Clicking a column's name counts its values |
+| Record inspector | Beside the rows: the selected record in full, with its real line breaks, and its kept fields. Clicking a field's name counts its values |
+| Counts panel | In the inspector's place: a field's most common values among the matches on screen, each with its lines and a bar for its share, then the lines without it, the other values, and what the count cost. For numbers, the smallest, largest and average too. Click a value to add it to the search; Escape closes it (§6.8) |
+| Field picker | Choose fields: every field found when the file opened, how often it appears and how it would be stored, or why it can't be. Keep up to eight. Count, beside any field, counts its values |
 | Scroll test | Started from the File page; switches to Lines and measures scrolling there (`benchmarks/README.md` §3) |
 | File list (M4) | The files open together, each with its format, line count and colour, and why one couldn't be placed by time |
-| Counts panel (M4) | A field's most common values among the current matches, with counts. Click a value to add it to the search |
 | Speed test panel (M4) | Runs the benchmarks in your own browser |
 | Sample loader (M4) | Creates the sample outage file and opens it |
 
@@ -1232,7 +1254,7 @@ else depends on the answer.
 | M1 | Foundations | Project set-up, the coordinator and shards, the line index, gzip support, custom scrolling | File reading speed is measured in Chrome, Firefox and Safari | Done in Chrome and Edge (§13.1) |
 | M2 | Indexing and viewing | Stored field values, block summaries, logfmt and CSV, safe CSV splitting, the field picker | A 2 GB file scrolls smoothly in all three browsers | Done in Chrome and Edge (§13.2) |
 | M3 | Searching | Reading searches, answering from memory, the quick text check, result sets, the timeline | Searches give the same answers as the TypeScript baseline on every test file | Done (§13.3) |
-| M4 | Polish and proof | Several files at once, counting by field, the sample outage, a speed test panel, saved indexes, a storage panel, tests in three browsers, gzip in all three | Measured results are published in the README, and merged files and counts agree with the baseline | Next |
+| M4 | Polish and proof | Several files at once, counting by field, the sample outage, a speed test panel, saved indexes, a storage panel, tests in three browsers, gzip in all three | Measured results are published in the README, and merged files and counts agree with the baseline | Under way: counting done (§13.4) |
 
 Firefox and Safari still have to be measured on real machines for M1 and M2;
 the headless runs so far are in §13.2.
@@ -1385,6 +1407,19 @@ Three things the gate doesn't cover:
   M4.
 
 ---
+
+### 13.4 Milestone 4 so far
+
+Counting by field (§6.8) is built and passes its part of the gate: on the six
+test files, 222 counts agree with the baseline, value for value, including
+fields the baseline refuses and counts past the limit of distinct values. To
+check the gate can fail, I stopped the engine reading whole numbers as
+numbers when counting; it named 25 counts that differed. On a 60 MB sample of
+349,484 lines, in headless Chrome on a two-core test machine, counting a kept
+field among 3,482 matches took 7 ms from memory, and counting a field that
+isn't kept, over every line, read all 349,484 records in 433 ms. Several
+files at once, saved indexes, the sample outage, the speed test panel and the
+browser tests are still to come.
 
 ## 14. Risks
 

@@ -33,3 +33,4 @@ replaces it, and the old one's status says which. New records start from
 | [ADR-020](020-a-page-for-each-part.md) | A page each for the lines, the timeline and the file | Accepted |
 | [ADR-021](021-finishing-pass.md) | Headline figures, a search field that helps, a welcome screen | Accepted |
 | [ADR-022](022-review-against-apples-guidelines.md) | A review against Apple's guidelines: selection, system appearance, one main action | Accepted |
+| [ADR-023](023-counting-groups-values-as-equals-does.md) | Counting groups values the way `==` compares them, from memory where it's exact | Accepted |
