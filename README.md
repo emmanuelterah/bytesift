@@ -11,6 +11,15 @@ answers with an independent second implementation.
 
 **Rust → WebAssembly · SolidJS · strict TypeScript · hexagonal core · MIT · M1–M3 done, M4 built**
 
+**[Try it in your browser](https://emmanuelterah.github.io/bytesift/)** · nothing to install,
+nothing uploaded · [how it compares](docs/COMPARISON.md) · [changes](CHANGELOG.md)
+
+![Solving the sample outage in three searches: the 502 spike on the timeline, payments failing
+on ledger, then ledger's release and its exhausted connection pool](docs/media/sample-outage.gif)
+
+No log at hand? Choose **Open a sample outage** on the welcome screen. The page writes a 64 MB
+incident itself and offers three searches that walk from the symptom to the cause.
+
 ---
 
 ## The results
@@ -35,6 +44,22 @@ has the full write-up of each milestone.
 | One rule broken in the engine on purpose (`!=`) | Caught by the comparison, both searches named |
 | Reopening a remembered 500 MB file, two cores (headless Chrome) | **0.4 s** instead of 2.4 s, the same answers |
 | The built site in Chromium, Firefox and WebKit: counts, searches, merged files, gzip, the sample, a reopened file | **0** of 43 answers differ from the TypeScript version, in each engine |
+
+## How it compares
+
+| | bytesift | lnav | klogg | Other browser viewers |
+|---|---|---|---|---|
+| Runs in | A browser tab, nothing to install | A terminal | A desktop app | A browser tab |
+| Searches on fields | A search language, answered from memory | SQL | Regular expressions on text | Mostly text |
+| Timeline and counts | Yes | With SQL | Not described | Some |
+| Several files merged by time | Up to 16 | Yes | Not described | Not described |
+| Follows a growing file | No | Yes | Yes | Not described |
+| Answers checked against a second implementation | Yes | Not published | Not published | Not published |
+
+bytesift is built for the moment you're holding a large structured log you can't upload. For a
+live file, logs on a server, or your own line formats, lnav or klogg may suit you better.
+[The full comparison](docs/COMPARISON.md) covers seven tools, and where each one wins; "not
+described" means it isn't in that tool's own feature list.
 
 ## The idea in one picture
 
@@ -156,7 +181,9 @@ npm run build                                            # the finished site, in
 npm run preview                                          # serve it, with the security policy
 ```
 
-Use the preview to check the security policy; the development server doesn't apply it. The
+Use the preview to check the security policy; the development server doesn't apply it. The built
+site is plain files that work from any folder of any static host; every push to `main` publishes
+it on GitHub Pages through `.github/workflows/deploy.yml`. The
 speed test page, linked from the app's header, measures how fast your browser reads a local
 file. [`benchmarks/README.md`](benchmarks/README.md) explains how to run it and save results.
 
@@ -288,7 +315,11 @@ it's handed, and everything that touches the outside world sits in the thin laye
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | The whole design: every decision, its reasons, the measurements and the risks |
 | [`docs/adr/`](docs/adr/README.md) | Twenty-eight short decision records: each choice, its context and what it costs |
 | [`benchmarks/README.md`](benchmarks/README.md) | How the speed tests work, and how to run them in your own browser |
+| [`docs/COMPARISON.md`](docs/COMPARISON.md) | bytesift beside lnav, klogg, Toolong, LogViewPlus and other browser tools |
+| [`CHANGELOG.md`](CHANGELOG.md) | What each release added |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | The rules every change follows, and which of them are checked automatically |
+| [`SECURITY.md`](SECURITY.md) | How to report a weakness privately, and what counts as one |
+| [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | How everyone taking part is expected to behave |
 | [`AGENTS.md`](AGENTS.md) | A short guide for coding assistants working on the repository |
 
 ## Browsers
@@ -296,6 +327,14 @@ it's handed, and everything that touches the outside world sits in the thin laye
 bytesift works in desktop Chrome and Edge 108 or later, Firefox 114 or later, and Safari 16.4 or
 later, and uses only features all four support. It needs no special server set-up and runs from
 any static web host.
+
+## Taking part
+
+Bug reports, ideas and pull requests are welcome. Questions and ideas to talk through go in
+[Discussions](https://github.com/emmanuelterah/bytesift/discussions), and bugs in
+[Issues](https://github.com/emmanuelterah/bytesift/issues), without real log data, please. Issues
+labelled **good first issue** are a good place to start, and [`CONTRIBUTING.md`](CONTRIBUTING.md)
+has the rules every change follows. To report a security weakness, see [`SECURITY.md`](SECURITY.md).
 
 ## License
 

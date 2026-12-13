@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A question, or an idea to talk through
+    url: https://github.com/emmanuelterah/bytesift/discussions
+    about: Ask in Discussions, where answers help the next person too.
+  - name: A security weakness
+    url: https://github.com/emmanuelterah/bytesift/security/advisories/new
+    about: Report it privately, never in a public issue. See SECURITY.md.

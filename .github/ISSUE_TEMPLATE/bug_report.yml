@@ -1,0 +1,56 @@
+name: Something's wrong
+description: bytesift crashed, hung, gave a wrong answer, or looks broken.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. **Please don't paste real log data here**: describe its
+        shape instead, or reproduce the problem with a file from `bytesift-gen` or one you
+        made up.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      description: Step by step, from opening the page. Include the search you typed, if any.
+      placeholder: |
+        1. Open a 2 GB JSON lines file made with `bytesift-gen --size-mb 2000 --seed 42`
+        2. Search `status >= 500`
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      placeholder: Chrome 131 on Windows 11
+    validations:
+      required: true
+  - type: input
+    id: file
+    attributes:
+      label: The file
+      description: Its format, size and roughly how many lines, and whether it's gzipped.
+      placeholder: CSV, 1.4 GB, about 9 million lines, not gzipped
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where you saw it
+      options:
+        - The published site
+        - My own build (npm run preview)
+        - The development server (npm run dev)
+        - The command-line tool
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: >-
+        Error messages, a screenshot with any log text blurred, or the File page's figures.

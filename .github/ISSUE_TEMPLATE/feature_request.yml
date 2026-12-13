@@ -1,0 +1,29 @@
+name: An idea
+description: Something bytesift could do, or do better.
+labels: [idea]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you were trying to do
+      description: The task or the moment where bytesift fell short. Start from the problem,
+        not the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: How you imagine it working. A search you'd like to type is a great example.
+  - type: textarea
+    id: today
+    attributes:
+      label: What you do today instead
+      description: Another tool, a script, or putting up with it.
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Before you send it
+      options:
+        - label: I looked at "What it doesn't do yet" in the README and the open issues.
+          required: true
