@@ -16,6 +16,9 @@
 //! - `bytesift rows <file> <searches>`: answer each search in the file
 //!   `searches`, one per line, and print every matching row, for comparing
 //!   with the TypeScript baseline
+//! - `bytesift merge <file>...`: place several files' lines in one order by
+//!   time, as the browser does, and print where each file went and the order
+//!   as runs, for comparing with the baseline
 //! - `bytesift counts <file> <list>`: for each line of the file `list`, a field
 //!   name, a tab and a search (blank for every row), count the field's values
 //!   among the matches and print every one, for comparing with the baseline
@@ -23,8 +26,11 @@
 //! Files are read 4 MB at a time, as in the browser, so the two can be timed
 //! against each other.
 
+use bytesift_core::columns::BLOCK_RECORDS;
 use bytesift_core::csv::header_end;
+use bytesift_core::merge;
 use bytesift_core::schema::{chosen_specs, survey_sample, timestamp_field};
+use bytesift_core::search::histogram::time_column;
 use bytesift_core::search::{self, Schema};
 use bytesift_core::{
     find_records, format_timestamp, record_fields, sniff, ColumnStore, CsvHeader, FieldError,
@@ -44,7 +50,8 @@ const USAGE: &str = "usage:\n  bytesift index <file>\n  bytesift row <file> <n>\
                      bytesift fields <file> <n>\n  bytesift columns <file> [n]\n  \
                      bytesift sniff <file>\n  bytesift check <search>\n  \
                      bytesift search <file> <search> [--check-all]\n  \
-                     bytesift rows <file> <searches>\n  bytesift counts <file> <list>";
+                     bytesift rows <file> <searches>\n  bytesift counts <file> <list>\n  \
+                     bytesift merge <file>...";
 /// Longer values are cut, so each field stays on one line.
 const SHOWN_VALUE_CHARS: usize = 100;
 
@@ -72,6 +79,11 @@ enum CliError {
     Disagree {
         row: usize,
     },
+    /// Merging asked for times past the end of a file: a bug.
+    MergeStuck {
+        file: usize,
+        row: usize,
+    },
 }
 
 impl fmt::Display for CliError {
@@ -93,6 +105,11 @@ impl fmt::Display for CliError {
             CliError::Disagree { row } => write!(
                 f,
                 "row {row} matches differently when its record is checked; \
+                 this is a bug in bytesift, please report it"
+            ),
+            CliError::MergeStuck { file, row } => write!(
+                f,
+                "merging asked for file {file}'s times from row {row}, which it doesn't have; \
                  this is a bug in bytesift, please report it"
             ),
             CliError::BadSearch { search, error } => {
@@ -144,6 +161,7 @@ fn main() -> ExitCode {
         ["search", path, search, "--check-all"] => cmd_search(path, search, true),
         ["rows", path, searches] => cmd_rows(path, searches),
         ["counts", path, list] => cmd_counts(path, list),
+        ["merge", paths @ ..] if !paths.is_empty() => cmd_merge(paths),
         _ => Err(CliError::Usage("unknown command".to_string())),
     };
     match result {
@@ -759,6 +777,77 @@ fn cmd_counts(path: &str, list: &str) -> Result<(), CliError> {
         }
         out.push_str("end\n");
     }
+    io::stdout()
+        .write_all(out.as_bytes())
+        .map_err(io_context("could not write output"))
+}
+
+/// Places the lines of the files at `paths` in one order by time, each
+/// file's times read from its kept timestamp field. Prints, per file,
+/// `file <placement> <rows> <timestamp>`, where placement is `merged`,
+/// `no-timestamp`, `no-times` or `out-of-order`; then `run <file> <first
+/// row> <lines>` for each run of the order; then `times <given>`, the lines
+/// whose times the merge asked for.
+fn cmd_merge(paths: &[&str]) -> Result<(), CliError> {
+    let mut indexed = Vec::new();
+    for path in paths {
+        indexed.push(build_index(path, true)?);
+    }
+    let columns: Vec<Option<(&ColumnStore, usize)>> = indexed
+        .iter()
+        .map(|file| {
+            let store = file.store.as_ref()?;
+            let name = file.timestamp.as_deref()?;
+            let csv_column = match &file.header {
+                Some(header) => Some(header.column(name)?),
+                None => None,
+            };
+            Some((store, time_column(store, name, csv_column)?))
+        })
+        .collect();
+    let files = indexed
+        .iter()
+        .zip(&columns)
+        .map(|(file, column)| merge::MergeFile {
+            rows: file.index.records as usize,
+            times: column
+                .map(|(store, c)| merge::FileTimes::from_shards(&[merge::shard_times(store, c)])),
+        })
+        .collect();
+    let mut merger = merge::Merger::new(files);
+    while let merge::Step::Need { file, row } = merger.run() {
+        let times = columns
+            .get(file)
+            .copied()
+            .flatten()
+            .map_or_else(Vec::new, |(store, c)| {
+                merge::row_times(store, c, row, BLOCK_RECORDS)
+            });
+        if times.is_empty() {
+            return Err(CliError::MergeStuck { file, row });
+        }
+        merger.give_times(file, row, times);
+    }
+    let mut out = String::new();
+    for ((placement, file), path) in merger.placements().iter().zip(&indexed).zip(paths) {
+        let word = match placement {
+            merge::Placement::Merged => "merged",
+            merge::Placement::NoTimestamp => "no-timestamp",
+            merge::Placement::NoTimes => "no-times",
+            merge::Placement::OutOfOrder { .. } => "out-of-order",
+        };
+        let timestamp = file.timestamp.as_deref().unwrap_or("-");
+        out.push_str(&format!(
+            "file {word} {} {timestamp} {path}\n",
+            file.index.records
+        ));
+    }
+    let given = merger.times_given();
+    let order = merger.finish();
+    for (file, first, lines) in order.runs(0, order.len()) {
+        out.push_str(&format!("run {file} {first} {lines}\n"));
+    }
+    out.push_str(&format!("times {given}\n"));
     io::stdout()
         .write_all(out.as_bytes())
         .map_err(io_context("could not write output"))

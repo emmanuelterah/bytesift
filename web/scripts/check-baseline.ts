@@ -9,8 +9,12 @@
  * matches, and compares every value's count. Searches and fields that aren't
  * valid must be refused by both. Exits with 1 if any answer differs.
  *
+ * Then opens sets of files together and compares the merged order, line by
+ * line, with the baseline's merge.
+ *
  * Run from `web/`: `npm run check-baseline`, or `npm run check-baseline -- awkward`
- * for only the files whose names contain `awkward`. A search must fit on one
+ * for only the files whose names contain `awkward`, or `-- merge` for only the
+ * merges. A search must fit on one
  * line, since the command-line tool reads them one per line.
  */
 
@@ -18,6 +22,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { mergeFiles } from "../src/baseline/merge";
 import {
   countValues,
   openFile,
@@ -411,6 +416,164 @@ function checkCounts(file: TestFile, open: OpenFile, onFailure: () => boolean): 
   return [agreed, asks.length];
 }
 
+/** Size of each file in the merge sets: big enough for many blocks. */
+const MERGE_MB = "4";
+
+/** A set of files to open together, and what each is. */
+interface MergeSet {
+  name: string;
+  files: { path: string; format: Format }[];
+}
+
+/** Writes `lines` to `name` in the test folder, returning its path. */
+function writeLines(name: string, lines: string[]): string {
+  const path = join(DIR, name);
+  writeFileSync(path, lines.join("\n") + "\n");
+  return path;
+}
+
+/** The merge sets, made from small generated files and changed copies of them. */
+function makeMergeSets(): MergeSet[] {
+  const make = (format: Format, seed: number, name: string) => {
+    const path = join(DIR, name);
+    run(join(BIN, `bytesift-gen${exe}`), [
+      "--size-mb", MERGE_MB, "--seed", String(seed), "--format", format, "--out", path,
+    ]);
+    return path;
+  };
+  const jsonl = make("jsonl", 41, "merge-a.jsonl");
+  const csv = make("csv", 42, "merge-b.csv");
+  const logfmt = make("logfmt", 43, "merge-c.log");
+  const lines = (path: string) => readFileSync(path, "utf8").split("\n").filter((l) => l !== "");
+
+  // A copy: every line ties with the same line of the original.
+  const copy = writeLines("merge-a2.jsonl", lines(jsonl));
+  const nextDay = writeLines(
+    "merge-d.jsonl",
+    lines(jsonl).map((l) => l.replace("2026-11-28T", "2026-11-29T")),
+  );
+  // Every 37th line loses its time, and every 250th swaps with the one before.
+  const rough = lines(logfmt).map((l, i) => (i % 37 === 5 ? l.replace(/^ts=\S+ /, "") : l));
+  for (let i = 250; i < rough.length; i += 250) {
+    [rough[i - 1], rough[i]] = [rough[i]!, rough[i - 1]!];
+  }
+  const roughPath = writeLines("merge-e.log", rough);
+  const rng = random(44);
+  const shuffled = lines(jsonl).slice(0, 3000);
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(rng.next() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j]!, shuffled[i]!];
+  }
+  const shuffledPath = writeLines("merge-f.jsonl", shuffled);
+  const plain = writeLines(
+    "merge-g.txt",
+    Array.from({ length: 5000 }, (_, i) => `plain line ${i} with no fields`),
+  );
+  const junk = writeLines(
+    "merge-h.jsonl",
+    lines(jsonl).slice(0, 2000).map((l) => l.replace(/"ts":"[^"]*"/, '"ts":"junk"')),
+  );
+  return [
+    {
+      name: "overlapping formats",
+      files: [
+        { path: jsonl, format: "jsonl" },
+        { path: csv, format: "csv" },
+        { path: logfmt, format: "logfmt" },
+      ],
+    },
+    {
+      name: "back to back",
+      files: [
+        { path: nextDay, format: "jsonl" },
+        { path: csv, format: "csv" },
+      ],
+    },
+    {
+      name: "untimed and jittered",
+      files: [
+        { path: roughPath, format: "logfmt" },
+        { path: jsonl, format: "jsonl" },
+      ],
+    },
+    {
+      name: "placed after",
+      files: [
+        { path: shuffledPath, format: "jsonl" },
+        { path: plain, format: "text" },
+        { path: csv, format: "csv" },
+        { path: junk, format: "jsonl" },
+      ],
+    },
+    {
+      name: "tied times",
+      files: [
+        { path: copy, format: "jsonl" },
+        { path: jsonl, format: "jsonl" },
+        { path: csv, format: "csv" },
+      ],
+    },
+  ];
+}
+
+/**
+ * Merges each set with bytesift and with the baseline, and compares where
+ * each file went and the whole order. Returns a line for the summary table
+ * per set, and how many sets differed.
+ */
+function checkMerges(sets: MergeSet[]): { table: string[]; failed: number } {
+  const table: string[] = [];
+  let failed = 0;
+  for (const set of sets) {
+    const started = performance.now();
+    process.stdout.write(`Merging ${set.name}… `);
+    const out = run(join(BIN, `bytesift${exe}`), ["merge", ...set.files.map((f) => f.path)]);
+    const placements: string[] = [];
+    const timestamps: (string | null)[] = [];
+    const order: number[] = [];
+    let given = 0;
+    for (const line of out.split("\n")) {
+      const parts = line.split(" ");
+      if (parts[0] === "file") {
+        placements.push(parts[1]!);
+        timestamps.push(parts[3] === "-" ? null : parts[3]!);
+      } else if (parts[0] === "run") {
+        const [file, , lines] = parts.slice(1).map(Number) as [number, number, number];
+        for (let k = 0; k < lines; k++) order.push(file);
+      } else if (parts[0] === "times") {
+        given = Number(parts[1]);
+      }
+    }
+    const opened = set.files.map((f, i) =>
+      openFile(new Uint8Array(readFileSync(f.path)), f.format, timestamps[i] ?? null),
+    );
+    const mine = mergeFiles(opened);
+    const placedAlike = mine.placements.every((p, i) => p === placements[i]);
+    const at = mine.order.findIndex((f, i) => f !== order[i]);
+    const why = !placedAlike
+      ? `placed ${mine.placements.join(", ")} by the baseline, ${placements.join(", ")} by bytesift`
+      : mine.order.length !== order.length
+        ? `${mine.order.length} lines in the baseline's order, ${order.length} in bytesift's`
+        : at >= 0
+          ? `line ${at} of the order: file ${mine.order[at]} in the baseline, ` +
+            `${order[at]} in bytesift`
+          : null;
+    const secs = ((performance.now() - started) / 1000).toFixed(1);
+    if (why === null) {
+      console.log(`same order of ${order.length} lines (${secs} s)`);
+    } else {
+      failed++;
+      console.log(`\nDIFFERENT merge of ${set.name}: ${why}`);
+    }
+    table.push(
+      `merge: ${set.name.padEnd(20)} ${String(order.length).padStart(9)} lines  ` +
+        `${placements.join(", ")}  ${why === null ? "same order" : "DIFFERENT"}  ` +
+        `${given} times read  ${secs} s`,
+    );
+  }
+  return { table, failed };
+}
+
 function main(): void {
   console.log("Building bytesift's command-line tool and sample generator…");
   execFileSync("cargo", ["build", "--release", "-q", "-p", "bytesift-cli", "-p", "bytesift-gen"], {
@@ -479,12 +642,15 @@ function main(): void {
         `${String(matched).padStart(10)} rows  ${counted}/${counts} counts agree  ${secs} s`,
     );
   }
-  console.log(`\n${table.join("\n")}`);
-  if (failures > 0) {
-    console.log(`\n${failures} searches or counts gave different answers.`);
+  const merges =
+    only === "" || only === "merge" ? checkMerges(makeMergeSets()) : { table: [], failed: 0 };
+  console.log(`\n${[...table, ...merges.table].join("\n")}`);
+  if (failures > 0 || merges.failed > 0) {
+    const merged = `${merges.failed} merges`;
+    console.log(`\n${failures} searches or counts, and ${merged}, gave different answers.`);
     process.exit(1);
   }
-  console.log("\nEvery search and count gave the same answer on every file.");
+  console.log("\nEvery search, count and merge gave the same answer.");
 }
 
 main();
